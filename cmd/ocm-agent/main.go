@@ -1,0 +1,473 @@
+// Copyright (C) 2024 OpenCloudOS
+// License: GPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	dc "github.com/yi-nology/manage-agent/internal/datachan/server"
+	"github.com/yi-nology/manage-agent/internal/plugin"
+	"github.com/yi-nology/manage-agent/internal/protect"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"go.uber.org/zap"
+
+	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
+	"github.com/yi-nology/manage-agent/internal/action"
+	"github.com/yi-nology/manage-agent/internal/agentlog"
+	"github.com/yi-nology/manage-agent/internal/cgroup"
+	"github.com/yi-nology/manage-agent/internal/command"
+	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/yi-nology/manage-agent/internal/data"
+	"github.com/yi-nology/manage-agent/internal/filepull"
+	"github.com/yi-nology/manage-agent/internal/fingerprint"
+	"github.com/yi-nology/manage-agent/internal/heartbeat"
+	"github.com/yi-nology/manage-agent/internal/identity"
+	"github.com/yi-nology/manage-agent/internal/register"
+	"github.com/yi-nology/manage-agent/internal/taskrunner"
+	"github.com/yi-nology/manage-agent/internal/upgrade"
+)
+
+const (
+	BasePath       = "/opt/ocm-agent"
+	VarPath        = BasePath + "/var"
+	UnixSocketPath = VarPath + "/chan.sock"
+)
+
+func initFolder() error {
+	return initFolders(BasePath, VarPath)
+}
+
+func initFolders(paths ...string) error {
+	var errs []error
+	for _, path := range paths {
+		if _, statErr := os.Stat(path); statErr == nil {
+			continue
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("stat %s: %w", path, statErr))
+			continue
+		}
+		if err := os.MkdirAll(path, 0755); err != nil {
+			errs = append(errs, fmt.Errorf("create %s: %w", path, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "ocm-agent: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// run 执行 agent 的完整启动与运行流程。所有可能因致命错误终止的路径
+// 都通过返回 error 退出，使 main 在 os.Exit 之前能执行 run 中已注册的
+// defer（如 agentlog.Sync、store.Close、protect.Unprotect 等），从而
+// 保证日志刷新、mTLS 资源释放等清理流程不被跳过。
+func run() error {
+	if err := initFolder(); err != nil {
+		fmt.Printf("init folder failed, error: %v\n", err)
+	}
+
+	configPath := flag.String("config", "/opt/ocm-agent/config.yaml", "path to config file")
+	showVersion := flag.Bool("version", false, "show version and exit")
+	showShortVersion := flag.Bool("v", false, "show short version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("ocm-agent", version.String())
+		os.Exit(0)
+	}
+
+	if *showShortVersion {
+		fmt.Println(version.Version)
+		os.Exit(0)
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	log := agentlog.Init(agentlog.Config{
+		Level:  cfg.Log.Level,
+		Module: "agent",
+		Output: cfg.Log.Output,
+	})
+	defer agentlog.Sync()
+
+	log.Info("starting ocm-agent", zap.String("version", version.String()))
+
+	// cgroup 资源限制
+	if cfg.CGroup.Enabled {
+		if err := cgroup.Apply(cfg.CGroup.CGroupPath, cfg.CGroup.CPUPercent, cfg.CGroup.MemoryMB); err != nil {
+			log.Warn("cgroup apply failed", zap.Error(err))
+		} else {
+			log.Info("cgroup limits applied",
+				zap.Int("cpu_percent", cfg.CGroup.CPUPercent),
+				zap.Int("memory_mb", cfg.CGroup.MemoryMB))
+		}
+	}
+
+	// 创建连接器。
+	conn := connector.New(cfg.GatewayAddrs, cfg.DataDir, log)
+	reconnector := connector.NewReconnector(conn, log)
+
+	// 信号处理。
+	quit := make(chan struct{})
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		<-sigCh
+		log.Info("received shutdown signal")
+		close(quit)
+	}()
+
+	// 连接到网关。
+	if !reconnector.ReconnectLoop(quit) {
+		log.Info("shutdown during connection")
+		return nil
+	}
+
+	// 注册流程（仅在尚无客户端证书时执行）。
+	// 已注册分支：从 client.crt 的 Subject.CommonName 把 agent_id 还原出来 —
+	// 这是 P0-A：旧实现里跳过注册时 agentID 一直是 0，下游 heartbeat / reporter /
+	// command handler 全程使用 0 → 控制面与 small-data ack 全链路失效。
+	var agentID uint64
+	if !conn.HasClientCert() {
+		uuid := getUUID()
+		localIP := conn.LocalIP()
+		fp, err := fingerprint.DetectByIP(localIP, fingerprint.Options{
+			PreferIface: cfg.Fingerprint.PreferIface,
+			Logger:      log,
+		})
+		if err != nil {
+			log.Error("fingerprint detection failed", zap.Error(err))
+			return fmt.Errorf("fingerprint detection: %w", err)
+		}
+		// 成功探测后打出指纹日志；ipv6 空串表示未探测到合法 v6。
+		// 注意：REGISTER 帧仅携 v4，fp.IPv6 在本 change 中仅用于日志观测，
+		// 待后续联动修改 common.proto / asset-manager 后再上报。
+		log.Info("fingerprint detected",
+			zap.String("iface", fp.Iface),
+			zap.String("ip", fp.IP),
+			zap.String("ipv6", fp.IPv6),
+			zap.String("mac", fp.MAC))
+		reg := register.New(conn, cfg.DataDir, uuid, fp.IP, fp.MAC, log)
+		agentID, err = reg.Execute()
+		if err != nil {
+			log.Error("registration failed", zap.Error(err))
+			return fmt.Errorf("registration: %w", err)
+		}
+		// 注册完成后，使用 mTLS 重新建立连接。
+		conn.Close()
+		if !reconnector.ReconnectLoop(quit) {
+			return nil
+		}
+	} else {
+		id, err := identity.LoadAgentID(cfg.DataDir)
+		if err != nil {
+			log.Error("recover agent_id from client cert failed",
+				zap.String("data_dir", cfg.DataDir), zap.Error(err))
+			return fmt.Errorf("recover agent_id from client cert: %w", err)
+		}
+		agentID = id
+		log.Info("agent_id recovered from client cert", zap.Uint64("agent_id", agentID))
+	}
+
+	// 初始化 ongoing-tasks 的 SQLite 存储（跨 epoch 共享，生命周期跟随进程）。
+	ongoingDB := cfg.LargeData.OngoingDBPath
+	if ongoingDB == "" {
+		ongoingDB = filepath.Join(cfg.DataDir, "ongoing.db")
+	}
+	store, err := data.NewOngoingStore(ongoingDB)
+	if err != nil {
+		log.Error("failed to open ongoing-tasks DB; large-data reports will be rejected",
+			zap.String("path", ongoingDB), zap.Error(err))
+	}
+	if store != nil {
+		defer store.Close()
+	}
+
+	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
+	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
+	// 通过 epoch-scoped context 控制生命周期。
+	go connectionSupervisor(conn, reconnector, agentID, cfg, *configPath, store, quit, log)
+
+	// 任务工作目录清理器：跟随进程生命周期周期性 sweep
+	// <DataDir>/tasks/ 下按 task 划分的子目录，按 mtime 删除超过 TTL
+	// 的，避免大量历史任务堆积占用磁盘。TTL/interval 由
+	// cfg.Taskrunner 控制，缺省 24h / ttl4 兜底见 taskrunner 包。
+	tasksDir := filepath.Join(cfg.DataDir, "tasks")
+	cleanerCtx, cleanerCancel := context.WithCancel(context.Background())
+	defer cleanerCancel()
+	go func() {
+		<-quit
+		cleanerCancel()
+	}()
+	taskrunner.NewWorkDirCleaner(
+		tasksDir,
+		time.Duration(cfg.Taskrunner.WorkDirTTLSec)*time.Second,
+		time.Duration(cfg.Taskrunner.WorkDirCleanupIntervalSec)*time.Second,
+		log,
+	).Start(cleanerCtx)
+	log.Info("taskrunner workdir cleaner started",
+		zap.String("tasks_dir", tasksDir),
+		zap.Int("ttl_sec", cfg.Taskrunner.WorkDirTTLSec),
+		zap.Int("interval_sec", cfg.Taskrunner.WorkDirCleanupIntervalSec))
+
+	// 目录保护
+	installDir := BasePath
+	protect.Protect(installDir, log)
+	defer protect.Unprotect(installDir, log)
+
+	log.Info("agent running", zap.Uint64("agent_id", agentID))
+
+	// 主循环：等待关闭信号。
+	<-quit
+	log.Info("agent shutting down")
+	return nil
+}
+
+// connectionSupervisor 管理连接的生命周期。每个 epoch 代表一次成功连接
+// 及其上的所有 goroutine（ReadLoop / heartbeat / reporter / largeReporter 等）。
+// 当任何组件触发 TriggerReconnect 时，supervisor 取消当前 epoch，关闭连接，
+// 通过 ReconnectLoop 重连，然后启动新 epoch。
+func connectionSupervisor(
+	conn *connector.Connector,
+	reconnector *connector.Reconnector,
+	agentID uint64,
+	cfg *config.Config,
+	configPath string,
+	store *data.OngoingStore,
+	quit <-chan struct{},
+	log *zap.Logger,
+) {
+	epoch := 0
+	for {
+		epoch++
+		log.Info("starting connection epoch", zap.Int("epoch", epoch), zap.Uint64("agent_id", agentID))
+
+		// 创建 epoch-scoped context。
+		epochCtx, epochCancel := context.WithCancel(context.Background())
+
+		// --- 启动依赖 conn 的组件 ---
+
+		// 心跳
+		hbReporter := heartbeat.New(conn, cfg.HeartbeatInterval, agentID, log)
+		hbReporter.Start()
+
+		// 小数据上报器
+		reporter := data.NewReporter(conn, agentID, log)
+		reporter.Start()
+
+		// 帧调度器
+		dispatcher := connector.NewDispatcher(log)
+		dispatcher.Register(protocol.TypeDataSmallResp, reporter.HandleAck)
+
+		// 控制面 CMD_* handler
+		reloadFn := func(b []byte) error {
+			_, err := config.Load(configPath)
+			return err
+		}
+		dispatcher.Register(protocol.TypeCmdRestart,
+			command.NewRestartHandler(conn, log).Handle)
+		dispatcher.Register(protocol.TypeCmdConfigFetch,
+			command.NewConfigFetchHandler(conn, configPath, log).Handle)
+		dispatcher.Register(protocol.TypeCmdConfigPush,
+			command.NewConfigPushHandler(conn, configPath, reloadFn, log).Handle)
+		dispatcher.Register(protocol.TypeCmdUpgrade,
+			command.NewUpgradeHandler(conn, log).Handle)
+
+		// --- TASK_PUSH (0x03) action router 接线 ---
+		artifactClient := upgrade.NewArtifactClient(conn, dispatcher, log)
+		artifactUploader := filepull.NewArtifactUploader(conn, dispatcher, log)
+
+		upRep := &upgradeReporter{fw: conn, log: log}
+		fpRep := &filepullReporter{fw: conn, log: log}
+		rnRep := &runnerReporter{fw: conn, log: log}
+
+		upgrader := upgrade.NewUpgrader(artifactClient, upRep, upgrade.Config{
+			AgentID: agentID,
+		}, log)
+
+		puller := filepull.NewFilePuller(artifactUploader, fpRep, filepull.Config{
+			AgentID: agentID,
+		}, log)
+
+		runner, runnerErr := taskrunner.NewRunner(taskrunner.Config{
+			AgentID:  agentID,
+			TasksDir: filepath.Join(cfg.DataDir, "tasks"),
+			Download: func(ctx context.Context, md5, artifactID string, w io.Writer) error {
+				return artifactClient.DownloadChunks(ctx, md5, artifactID, w)
+			},
+			Reporter:   rnRep,
+			WorkDirTTL: time.Duration(cfg.Taskrunner.WorkDirTTLSec) * time.Second,
+		}, log)
+		if runnerErr != nil {
+			log.Error("taskrunner.NewRunner failed; run_artifact tasks will be rejected",
+				zap.Error(runnerErr))
+		}
+
+		actionRouter := action.NewRouter(action.Options{
+			Upgrader:       upgrader,
+			Puller:         puller,
+			Runner:         runner,
+			Reporter:       upRep,
+			FileReporter:   fpRep,
+			RunnerReporter: rnRep,
+			AgentID:        agentID,
+			Log:            log,
+			// 用 epoch 作用域 context 作为后台分派 goroutine 的生命周期：
+			// agent 收到 SIGTERM/SIGINT 触发 quit 时，connectionSupervisor
+			// 会调用 epochCancel()，使在途的 upgrade / file_pull /
+			// run_artifact 能感知取消并退出，避免 goroutine 与资源泄漏。
+			Ctx: epochCtx,
+		})
+		actionRouter.Register(dispatcher)
+
+		// 大数据上报器
+		lrCfg := largeReporterConfigFrom(&cfg.LargeData)
+		var largeReporter *data.LargeReporter
+		if store != nil {
+			largeReporter = data.NewLargeReporter(conn, store, agentID, lrCfg, log)
+			largeReporter.RegisterHandlers(dispatcher)
+			reporter.SetLargeReporter(largeReporter)
+		}
+
+		// 启动 ReadLoop
+		go dispatcher.ReadLoop(epochCtx, conn)
+
+		// 恢复大数据进行中会话
+		if largeReporter != nil {
+			go largeReporter.Resume(quit)
+		}
+
+		// 数据通道服务器
+		dataChanServer := dc.NewServer(UnixSocketPath, log, reporter)
+		if err := dataChanServer.Start(); err != nil {
+			log.Error("failed to start data channel server", zap.Error(err))
+		}
+
+		// 插件管理器
+		pluginManager, pluginErr := plugin.NewPluginManager(cfg, log)
+		if pluginErr != nil {
+			log.Error("failed to start plugin manager", zap.Error(pluginErr))
+		} else {
+			pluginManager.Start()
+		}
+
+		// 内置数据采集器
+		collector := data.NewCollector(collectorConfigFrom(&cfg.Collector), reporter, agentID, log)
+		collector.RunWithContext(epochCtx)
+
+		log.Info("epoch components started", zap.Int("epoch", epoch))
+
+		// --- 等待断连信号或关闭信号 ---
+		select {
+		case <-conn.Notify():
+			log.Warn("connection lost, stopping epoch components", zap.Int("epoch", epoch))
+		case <-quit:
+			log.Info("shutdown signal received, stopping epoch", zap.Int("epoch", epoch))
+			epochCancel()
+			hbReporter.Stop()
+			reporter.Stop()
+			collector.Stop()
+			dataChanServer.Stop()
+			if pluginManager != nil {
+				pluginManager.Stop()
+			}
+			return
+		}
+
+		// --- 停止当前 epoch 的所有组件 ---
+		epochCancel()
+		hbReporter.Stop()
+		reporter.Stop()
+		collector.Stop()
+		dataChanServer.Stop()
+		if pluginManager != nil {
+			pluginManager.Stop()
+		}
+		conn.Close()
+
+		// --- 重连 ---
+		log.Info("starting reconnect loop", zap.Int("epoch", epoch))
+		if !reconnector.ReconnectLoop(quit) {
+			log.Info("shutdown during reconnect")
+			return
+		}
+		conn.ResetForNewEpoch()
+		log.Info("reconnect succeeded, starting new epoch", zap.Int("epoch", epoch+1))
+	}
+}
+
+// largeReporterConfigFrom 把 YAML 中的 LargeDataConfig 转换为运行时使用的
+// data.LargeReporterConfig；用户未在 YAML 中显式覆盖的字段，沿用
+// DefaultLargeReporterConfig 中的默认值。
+func largeReporterConfigFrom(y *config.LargeDataConfig) data.LargeReporterConfig {
+	cfg := data.DefaultLargeReporterConfig()
+	if y.MaxDataSizeMB > 0 {
+		cfg.MaxDataSize = uint64(y.MaxDataSizeMB) * 1024 * 1024
+	}
+	if y.PerFragmentTimeoutMs > 0 {
+		cfg.PerFragmentTimeout = time.Duration(y.PerFragmentTimeoutMs) * time.Millisecond
+	}
+	if y.PerFragmentRetries > 0 {
+		cfg.PerFragmentRetries = y.PerFragmentRetries
+	}
+	if y.SessionTimeoutSec > 0 {
+		cfg.SessionTimeout = time.Duration(y.SessionTimeoutSec) * time.Second
+	}
+	if y.ReqNewWaitTimeoutMs > 0 {
+		cfg.ReqNewWaitTimeout = time.Duration(y.ReqNewWaitTimeoutMs) * time.Millisecond
+	}
+	if y.RestartRetries > 0 {
+		cfg.RestartRetries = y.RestartRetries
+	}
+	if y.ResumeSkipOnMissing != nil {
+		cfg.ResumeSkipOnMissing = *y.ResumeSkipOnMissing
+	}
+	return cfg
+}
+
+// collectorConfigFrom 把 YAML 中的 CollectorConfig 映射为 data 包内使用
+// 的运行时配置；未显式填写时沿用 DefaultCollectorConfig 的关闭态。
+func collectorConfigFrom(y *config.CollectorConfig) data.CollectorConfig {
+	cfg := data.DefaultCollectorConfig()
+	if y == nil {
+		return cfg
+	}
+	cfg.Enabled = y.Enabled
+	if y.IntervalSec > 0 {
+		cfg.Interval = time.Duration(y.IntervalSec) * time.Second
+	}
+	if y.PayloadBytes > 0 {
+		cfg.PayloadSize = y.PayloadBytes
+	}
+	return cfg
+}
+
+func getUUID() string {
+	data, err := os.ReadFile("/sys/class/dmi/id/product_uuid")
+	if err != nil {
+		data, _ = os.ReadFile("/etc/machine-id")
+	}
+	if len(data) > 0 {
+		return strings.TrimSpace(string(data))
+	}
+	return "unknown"
+}

@@ -1,0 +1,40 @@
+# os-monitor 配置文件
+
+# 应用配置
+app:
+  # 采集间隔（秒）
+  tick_interval: 10
+  # 推送间隔（秒）
+  push_interval: 60
+  # 日志级别: debug, info, warn, error
+  log_level: "info"
+
+# CPU配置
+cpu:
+  usage:
+    # CPU使用率采集间隔（秒）
+    interval: 10
+  loadavg:
+    # 负载平均值采集间隔（秒）
+    interval: 10
+
+# 内存配置
+mem:
+  usage:
+    # 内存使用率采集间隔（秒）
+    interval: 10
+
+# 网络配置
+net:
+  flow:
+    # 网络流量采集间隔（秒）
+    interval: 10
+
+# 磁盘配置
+disk:
+  usage:
+    # 磁盘使用率采集间隔（秒）
+    interval: 30
+  util:
+    # 磁盘IO采集间隔（秒）
+    interval: 30

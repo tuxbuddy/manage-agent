@@ -1,0 +1,361 @@
+package plugin
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/yi-nology/manage-agent/internal/config"
+)
+
+// writePluginYAML 在指定目录下写入一个插件 yaml 文件。
+func writePluginYAML(t *testing.T, dir, fileName, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(content), 0o644); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+}
+
+func TestNewPluginManager_LoadValidPlugin(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	exec := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(exec, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	yaml := `name: demo
+version: v1.0.0
+cron: "*/5 * * * * *"
+exec_path: ` + exec + `
+args: "--foo"
+timeout: 60
+enable: true
+run_on_boot: false
+`
+	writePluginYAML(t, confDir, "demo.yaml", yaml)
+
+	cfg := &config.Config{PluginsConfDir: confDir}
+	mgr, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	if got := len(mgr.Plugins); got != 1 {
+		t.Fatalf("Plugins size = %d, want 1", got)
+	}
+	if mgr.Plugins["demo"] == nil {
+		t.Errorf("plugin demo missing in Plugins map")
+	}
+}
+
+func TestNewPluginManager_SkipDisabledPlugin(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	exec := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(exec, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	yaml := `name: demo
+version: v1.0.0
+cron: "*/5 * * * * *"
+exec_path: ` + exec + `
+timeout: 60
+enable: false
+run_on_boot: false
+`
+	writePluginYAML(t, confDir, "demo.yaml", yaml)
+
+	cfg := &config.Config{PluginsConfDir: confDir}
+	mgr, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	if got := len(mgr.Plugins); got != 0 {
+		t.Errorf("disabled plugin should not be loaded, got %d", got)
+	}
+}
+
+func TestNewPluginManager_InvalidPluginIsSkipped(t *testing.T) {
+	// 缺少 exec_path 的插件 Validate 会失败，但应被跳过而不是中止整个加载流程。
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	validExec := filepath.Join(execDir, "ok.sh")
+	if err := os.WriteFile(validExec, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	bad := `name: bad
+cron: "*/5 * * * * *"
+enable: true
+`
+	good := `name: good
+cron: "*/5 * * * * *"
+exec_path: ` + validExec + `
+enable: true
+`
+	writePluginYAML(t, confDir, "bad.yaml", bad)
+	writePluginYAML(t, confDir, "good.yaml", good)
+
+	cfg := &config.Config{PluginsConfDir: confDir}
+	mgr, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	if mgr.Plugins["bad"] != nil {
+		t.Errorf("invalid plugin should not be loaded")
+	}
+	if mgr.Plugins["good"] == nil {
+		t.Errorf("valid plugin should still be loaded after invalid one")
+	}
+}
+
+func TestNewPluginManager_DuplicatePluginReturnsError(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	exec := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(exec, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	yaml := `name: demo
+cron: "*/5 * * * * *"
+exec_path: ` + exec + `
+enable: true
+`
+	writePluginYAML(t, confDir, "a.yaml", yaml)
+	writePluginYAML(t, confDir, "b.yaml", yaml)
+
+	cfg := &config.Config{PluginsConfDir: confDir}
+	if _, err := NewPluginManager(cfg, newTestLogger()); err == nil {
+		t.Fatalf("expected duplicate plugin error, got nil")
+	}
+}
+
+func TestNewPluginManager_MissingConfDir(t *testing.T) {
+	cfg := &config.Config{PluginsConfDir: filepath.Join(t.TempDir(), "no-such-dir")}
+	if _, err := NewPluginManager(cfg, newTestLogger()); err == nil {
+		t.Fatalf("expected error for missing dir")
+	}
+}
+
+func TestNewPluginManager_IgnoresSubdir(t *testing.T) {
+	// 子目录应被跳过而不会引发错误（file.IsDir 分支）。
+	confDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(confDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	cfg := &config.Config{PluginsConfDir: confDir}
+	mgr, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	if got := len(mgr.Plugins); got != 0 {
+		t.Errorf("expected no plugins, got %d", got)
+	}
+}
+
+func TestRunningPlugin_IsTimeout(t *testing.T) {
+	cases := []struct {
+		name      string
+		timeout   int
+		startedAt time.Time
+		want      bool
+	}{
+		{"resident never times out", -1, time.Now().Add(-24 * time.Hour), false},
+		{"within timeout", 60, time.Now(), false},
+		{"already timed out", 1, time.Now().Add(-2 * time.Second), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rp := &RunningPlugin{
+				Plugin:    &Plugin{Name: "demo", Timeout: c.timeout},
+				StartTime: c.startedAt,
+			}
+			if got := rp.IsTimeout(); got != c.want {
+				t.Errorf("IsTimeout = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestRunningPlugin_IsExited(t *testing.T) {
+	t.Run("not exited", func(t *testing.T) {
+		rp := &RunningPlugin{doneCh: make(chan error)}
+		if rp.IsExited() {
+			t.Errorf("IsExited should be false before doneCh closed")
+		}
+	})
+	t.Run("exited after channel closed", func(t *testing.T) {
+		ch := make(chan error)
+		close(ch)
+		rp := &RunningPlugin{doneCh: ch}
+		if !rp.IsExited() {
+			t.Errorf("IsExited should be true after doneCh closed")
+		}
+	})
+	t.Run("exited after value sent", func(t *testing.T) {
+		ch := make(chan error, 1)
+		ch <- nil
+		rp := &RunningPlugin{doneCh: ch}
+		if !rp.IsExited() {
+			t.Errorf("IsExited should be true when doneCh has pending value")
+		}
+	})
+}
+
+func TestRunningPlugin_GetAbsPath(t *testing.T) {
+	t.Run("cached value returned directly", func(t *testing.T) {
+		rp := &RunningPlugin{AbsPath: "/already/abs", Plugin: &Plugin{ExecPath: "ignored"}}
+		if got := rp.GetAbsPath(); got != "/already/abs" {
+			t.Errorf("got %q, want cached value", got)
+		}
+	})
+
+	t.Run("computes absolute path and caches", func(t *testing.T) {
+		dir := t.TempDir()
+		exec := filepath.Join(dir, "demo.sh")
+		if err := os.WriteFile(exec, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		rp := &RunningPlugin{Plugin: &Plugin{ExecPath: exec}}
+		got := rp.GetAbsPath()
+		if !filepath.IsAbs(got) {
+			t.Errorf("expected abs path, got %q", got)
+		}
+		if rp.AbsPath != got {
+			t.Errorf("AbsPath should be cached, AbsPath=%q got=%q", rp.AbsPath, got)
+		}
+		// 二次调用直接读取缓存
+		if again := rp.GetAbsPath(); again != got {
+			t.Errorf("second call returned %q, want cached %q", again, got)
+		}
+	})
+}
+
+// startScriptPlugin 以 RunPlugin 相同的方式（独立进程组）启动一个脚本进程，
+// 并构造对应的 RunningPlugin；脚本阻塞在 read 上，等待 Stop 回收。
+func startScriptPlugin(t *testing.T, name, shebang string) *RunningPlugin {
+	t.Helper()
+	// 识别脚本插件依赖 /proc/<pid>/exe 与 /proc/<pid>/fd，仅 Linux 可用
+	if runtime.GOOS != "linux" {
+		t.Skip("script plugin stop detection requires /proc")
+	}
+	// /proc/<pid>/fd 给出的是解析过符号链接的路径，这里先把临时目录解析一遍，
+	// 保证与 GetAbsPath 的结果可比。
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	// 脚本只阻塞在内建命令 read 上，不派生子进程：cmd.Wait 只等解释器退出，
+	// 如果脚本里还有 sleep 之类的子进程，它被 SIGKILL 后要等 1 号进程回收，
+	// 断言进程组消失时就会偶发失败。
+	script := filepath.Join(dir, name+".sh")
+	if err := os.WriteFile(script, []byte(shebang+"\nread line\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	// 标准输入接到一个既没有数据、也不会关闭的管道，让 read 一直阻塞
+	stdin, stdinWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdin pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = stdin.Close(); _ = stdinWriter.Close() })
+	cmd := exec.Command(script)
+	cmd.Stdin = stdin
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start %s: %v", script, err)
+	}
+	rp := &RunningPlugin{
+		Plugin:    &Plugin{Name: name, ExecPath: script},
+		Pid:       cmd.Process.Pid,
+		StartTime: time.Now(),
+		Cmd:       cmd,
+		doneCh:    make(chan error),
+		log:       zap.NewNop(),
+	}
+	go func() {
+		rp.doneCh <- rp.Cmd.Wait()
+		close(rp.doneCh)
+	}()
+	t.Cleanup(func() { _ = syscall.Kill(-rp.Pid, syscall.SIGKILL) })
+	// 等解释器打开脚本文件，而不是固定睡眠：机器负载高时解释器启动可能较慢
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := rp.readScriptPath(); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("interpreter of %s did not open the script within 5s", script)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return rp
+}
+
+// processGroupAlive 报告进程组是否还有成员。
+func processGroupAlive(pgid int) bool {
+	return syscall.Kill(-pgid, 0) == nil
+}
+
+func TestRunningPlugin_Stop_KillsScriptPlugins(t *testing.T) {
+	cases := []struct {
+		name        string
+		interpreter string // 解释器的可执行文件名；系统上没有时跳过该用例
+	}{
+		// bash 把脚本保存在 fd 255
+		{"bash 脚本", "bash"},
+		// RHEL 系的 sh 就是 bash；Debian 系的 sh 是 dash；Alpine 的 sh 是 busybox，
+		// 后两者把脚本保存在 fd 10
+		{"sh 脚本", "sh"},
+		{"dash 脚本", "dash"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			interpreter, err := exec.LookPath(c.interpreter)
+			if err != nil {
+				t.Skipf("%s is not installed on this system", c.interpreter)
+			}
+			rp := startScriptPlugin(t, "stopme", "#!"+interpreter)
+			if !processGroupAlive(rp.Pid) {
+				t.Fatalf("plugin process group %d should be running before Stop", rp.Pid)
+			}
+
+			if err := rp.Stop(); err != nil {
+				t.Fatalf("Stop() error = %v", err)
+			}
+			if processGroupAlive(rp.Pid) {
+				t.Fatalf("plugin process group %d is still alive after Stop", rp.Pid)
+			}
+			// Stop 已经取走了退出结果；这里等通道关闭，确认回收协程也已结束
+			select {
+			case <-rp.doneCh:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("doneCh should be closed after Stop")
+			}
+		})
+	}
+}
+
+func TestRunningPlugin_Stop_SkipsOtherScriptProcess(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("sh is not installed on this system")
+	}
+	rp := startScriptPlugin(t, "other", "#!"+sh)
+	// 进程的实际脚本与插件声明的路径不一致：不能误杀
+	rp.Plugin.ExecPath = rp.Plugin.ExecPath + ".declared"
+
+	if err := rp.Stop(); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if !processGroupAlive(rp.Pid) {
+		t.Fatalf("plugin process group %d was killed although it is not the target", rp.Pid)
+	}
+}

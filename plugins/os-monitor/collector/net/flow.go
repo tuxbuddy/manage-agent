@@ -1,0 +1,180 @@
+package net
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/task"
+	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
+	"github.com/yi-nology/manage-agent/plugins/os-monitor/utils"
+)
+
+// FlowTask 网络流量采集任务
+type FlowTask struct {
+	task.BaseTask
+	cfg       *config.AppConfig
+	lastStats map[string]*NetStats
+	lastTime  time.Time
+}
+
+// NetStats 网络统计信息
+type NetStats struct {
+	RxBytes   uint64
+	TxBytes   uint64
+	RxPackets uint64
+	TxPackets uint64
+	RxDropped uint64
+	TxDropped uint64
+}
+
+// NewFlowTask 创建网络流量采集任务
+func NewFlowTask(cfg *config.AppConfig) *FlowTask {
+	return &FlowTask{
+		BaseTask: task.BaseTask{
+			Name:        "net_flow",
+			Interval:    cfg.Net.Flow.Interval,
+			LastRunTime: time.Time{},
+		},
+		cfg:       cfg,
+		lastStats: make(map[string]*NetStats),
+	}
+}
+
+// DoCollect 收集网络流量数据
+func (f *FlowTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
+	devices, err := f.getTargetNetDevice()
+	if err != nil {
+		return nil, err
+	}
+
+	currentStats, err := f.getFlows(devices)
+	if err != nil {
+		return nil, err
+	}
+
+	if f.lastTime.IsZero() {
+		// 第一次运行，只记录当前状态
+		f.lastStats = currentStats
+		f.lastTime = ts
+		return nil, fmt.Errorf("first run, skip")
+	}
+
+	// 计算时间差(秒)
+	duration := ts.Sub(f.lastTime).Seconds()
+	if duration <= 0 {
+		return nil, fmt.Errorf("invalid time duration")
+	}
+
+	var metrics []*agent.Metric
+	tsNs := uint64(ts.UnixNano())
+
+	for iface, current := range currentStats {
+		last, exists := f.lastStats[iface]
+		if !exists {
+			continue
+		}
+
+		rxBytes := float64(current.RxBytes - last.RxBytes)
+		txBytes := float64(current.TxBytes - last.TxBytes)
+		rxDroped := float64(current.RxDropped - last.RxDropped)
+		txDroped := float64(current.TxDropped - last.TxDropped)
+
+		tags := map[string]string{"name": iface}
+		metrics = append(metrics,
+			&agent.Metric{Name: "rx_bytes", NumValue: &rxBytes, TsNs: tsNs, Tags: tags},
+			&agent.Metric{Name: "tx_bytes", NumValue: &txBytes, TsNs: tsNs, Tags: tags},
+			&agent.Metric{Name: "rx_dropped", NumValue: &rxDroped, TsNs: tsNs, Tags: tags},
+			&agent.Metric{Name: "tx_dropped", NumValue: &txDroped, TsNs: tsNs, Tags: tags},
+		)
+	}
+
+	// 更新上次统计信息
+	f.lastStats = currentStats
+	f.lastTime = ts
+
+	if len(metrics) == 0 {
+		return nil, fmt.Errorf("no network metrics collected")
+	}
+
+	return metrics, nil
+}
+
+func (f *FlowTask) getFlows(devices []string) (map[string]*NetStats, error) {
+	if len(devices) == 0 {
+		return nil, fmt.Errorf("no device")
+	}
+	res := make(map[string]*NetStats)
+
+	for _, device := range devices {
+		if !utils.IsFileExist(fmt.Sprintf("/sys/class/net/%v", device)) {
+			continue
+		}
+		rxBytes, err := f.readDevStatDmi(device, "rx_bytes")
+		if err != nil {
+			continue
+		}
+		rxPackets, err := f.readDevStatDmi(device, "rx_packets")
+		if err != nil {
+			continue
+		}
+		rxDropped, err := f.readDevStatDmi(device, "rx_dropped")
+		if err != nil {
+			continue
+		}
+
+		txBytes, err := f.readDevStatDmi(device, "tx_bytes")
+		if err != nil {
+			continue
+		}
+		txPackets, err := f.readDevStatDmi(device, "tx_packets")
+		if err != nil {
+			continue
+		}
+		txDropped, err := f.readDevStatDmi(device, "tx_dropped")
+		if err != nil {
+			continue
+		}
+
+		res[device] = &NetStats{
+			RxBytes:   rxBytes,
+			TxBytes:   txBytes,
+			RxPackets: rxPackets,
+			TxPackets: txPackets,
+			RxDropped: rxDropped,
+			TxDropped: txDropped,
+		}
+	}
+	return res, nil
+}
+
+func (f *FlowTask) getTargetNetDevice() ([]string, error) {
+	var res []string
+	files, err := os.ReadDir("/sys/class/net")
+	if err != nil {
+		return res, err
+	}
+
+	for _, file := range files {
+		name := file.Name()
+		if !strings.HasPrefix(name, "lo") {
+			res = append(res, name)
+		}
+	}
+	return res, nil
+}
+
+func (f *FlowTask) readDevStatDmi(device string, dmi string) (uint64, error) {
+	path := fmt.Sprintf("/sys/class/net/%v/statistics/%v", device, dmi)
+	if !utils.IsFileExist(path) {
+		return 0, fmt.Errorf("path '%v' not exist", path)
+	}
+	ok, content, err := utils.ReadFileWithDefaultRet(path, "")
+	if !ok {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(content), 10, 64)
+}

@@ -1,0 +1,42 @@
+gateway_addrs:
+  - "127.0.0.1:8989"
+
+heartbeat_interval_sec: 60
+
+data_dir: /opt/ocm-agent/data
+plugins_conf_dir: /opt/ocm-agent/plugin-conf
+cgroup:
+  enabled: false
+  cpu_percent: 50
+  memory_mb: 256
+  cgroup_path: /sys/fs/cgroup/ocm-agent
+
+log:
+  level: info
+  output: stdout
+
+# 内置数据采集器（可选，默认关闭）。
+# 打开后 Agent 会按周期调用 Reporter.Report 发送占位数据，用于
+# 验证 Agent→Gateway→DataProxy→Kafka 的小包上报链路端到端可用。
+# 生产上建议保持关闭，由业务采集模块自行接入 Reporter.Report。
+collector:
+  enabled: false
+  interval_sec: 30
+  payload_bytes: 0
+
+# 身份指纹探测（仅首次注册时用于向 asset-manager 白名单上报 IP/MAC）。
+# prefer_iface 留空则按 "RFC1918/CGNAT 内网优先 → 任意 UP 网卡兜底" 的
+# 瀑布顺序自动选择；设为网卡名（如 "eth1"）可强制使用指定网卡。
+fingerprint:
+  prefer_iface: ""
+
+# 任务工作目录清理（run_artifact 任务落盘）。
+# Agent 在 <data_dir>/tasks/<task_id>/ 下保存 artifact.tar.gz 与 work/ 解压
+# 目录，进程内有一个周期性 sweep 协程按 mtime 清理超过 TTL 的子目录，
+# 避免大量历史任务堆积占用磁盘。Runner 每次写文件都会刷新 mtime，
+# 因此"近 TTL 内仍有活动"的任务不会被误删。
+# - workdir_ttl_sec：保留秒数；<=0 走默认 86400（24h）。
+# - workdir_cleanup_interval_sec：sweep 周期秒数；<=0 走默认 ttl/4（≥60s）。
+taskrunner:
+  workdir_ttl_sec: 86400
+  workdir_cleanup_interval_sec: 0

@@ -1,0 +1,180 @@
+> 本服务是 旧系统 重构后的受管节点 agent，与 `manage-service`（控制面）、`manage-frontend`（管理台）组成三件套。
+
+# manage-agent — 主机采集与执行 Agent（原 ocm-agent）
+
+`ocm-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它与 `gateway` 之间通过 TCP + mTLS 长连接保持双向通信，负责把本机指标 / 资产 / 事件推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
+
+## 迁移说明（从 ocm-agent 到 manage-agent）
+
+- **已改名**：Go module 为 `github.com/yi-nology/manage-agent`；子模块为 `.../plugins/{sdk,os-monitor,sysinfo-collector}`，插件通过 `replace ... => ../sdk` 引用本地 sdk。
+- **刻意保留的运行时标识**：二进制名 `ocm-agent`、安装目录 `/opt/ocm-agent`、systemd 单元 `ocm-agent.service`、配置路径与 `/opt/ocm-agent/data` 数据目录。这些标识与现有控制面的安装包、升级流程、监控项绑定，改名会破坏存量节点的升级路径；如需统一为 `manage-agent`，建议与 `manage-service` 的 agent 接入协议改造一起做（见下文）。
+- **跨仓协议依赖**：仍引用 `gitee.com/OpenCloudOS/ocmanager/tms/{pkg,proto}` 与 `.../manager/backend/protocol`（帧协议、任务 proto、指标 proto）。协议重新归位属于第二阶段：控制面侧先实现 agent 接入，再同步替换这两处依赖。
+- **与旧仓库的差异**：本仓包含多发行版适配（Debian 系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建），改动明细见 `docs/deployment.md` 与 git 历史。
+
+## 角色与边界
+
+- **上游**：仅连接 `gateway`；**不直连** 任何其他后台服务。
+- **下游**：操作系统本体（进程、文件、cgroup、网络）。
+- **协议**：自研帧协议（长度前缀 + 类型标识 + payload），详见 `../pkg/protocol/`。
+- **不承担**：任何服务端逻辑；Agent 只是"听话的执行器 + 诚实的采集器"。
+
+## 拓扑
+
+```
+   ┌──────────────── CVM 内部（主机侧） ──────────────┐
+   │                                                  │
+   │     本机 OS  ──采集──▶  [ ocm-agent ]  ◀──指令── │
+   │                            │  ▲                  │
+   └────────────────────────────┼──┼──────────────────┘
+                                │  │
+                                ▼  │  TCP + mTLS (TLS 1.3, 自定义帧)
+                              ┌────┴───┐
+                              │ gateway│
+                              └────────┘
+```
+
+## 关键特性
+
+- **双向长连接**：支持心跳保活、服务端主动推送；断链自动重连（指数退避）。
+- **mTLS 身份**：首次启动向 `asset-manager` 发起注册 + 证书签发；后续连接全部携带客户端证书。
+- **自保护**：使用 Linux cgroup 限制自身的 CPU / 内存占用，避免"运维代理反而成为事故源头"。
+- **热升级**：收到 `ACTION_UPGRADE` 后拉取新版本二进制、优雅退出、由 systemd 拉起新进程。
+- **指纹识别**：启动时采集主机指纹（MAC + uuid + hostname）用于唯一标识；实现位于 `internal/fingerprint/`。
+
+## 端口与接口
+
+`ocm-agent` **不监听任何对外端口**——它只作为客户端发起一条到 `gateway:8989` 的长连接。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
+
+## 目录结构
+
+```
+agent/
+├── cmd/ocm-agent/            # 进程入口（main.go）
+├── config.yaml.example       # 配置示例（gateway 地址 / mTLS 证书路径 / 心跳周期）
+├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
+├── internal/
+│   ├── agentlog/             # 日志门面
+│   ├── action/               # 运维动作执行：upgrade/restart/config/artifact
+│   ├── cgroup/               # 自身资源限制
+│   ├── config/               # 配置解析与热更新
+│   ├── connector/            # TCP + mTLS 连接管理、断线重连
+│   ├── data/                 # 采集数据上报（小包 / 大包分流）
+│   ├── datachan/             # 创建unixsocket，接收插件数据并上报至后端服务
+│   ├── filepull/             # 从 file-svc 拉取物料
+│   ├── fingerprint/          # 主机指纹
+│   ├── heartbeat/            # 心跳周期与上报
+│   ├── plugin/               # 插件管理，负责拉起插件
+│   ├── protect/              # 自保护（cgroup 封装 + 崩溃恢复）
+│   ├── register/             # 首次注册 / 证书申请
+│   ├── task/                 # 任务生命周期（ack / status_rpt）
+│   ├── taskrunner/           # 任务调度与并发控制
+│   └── upgrade/              # 热升级流程
+├── scripts/
+│   ├── build-tar.sh          # 打包离线安装包
+│   ├── install.sh            # 一键安装
+│   ├── ocm-agent.service     # systemd unit
+│   └── uninstall.sh          # 一键卸载
+└── docs/
+    ├── agent-v3.md           # 架构与运行时模型
+    └── deployment.md         # 部署与运维手册
+```
+
+## 配置要点
+
+- `config.yaml.example` 示例涵盖：`gateway.addr`、`gateway.tls.ca_file/cert_file/key_file`、`heartbeat.interval`、`data.chunk_size`、`plugins_conf_dir` 等。
+- 生产环境下 **mTLS 证书必须由 asset-manager 签发**，不要使用示例证书。
+- `cgroup` 相关参数（CPU / 内存上限）默认开启保守值，可按宿主机资源调高。
+
+## 受管节点操作系统
+
+Agent 按**操作系统家族**适配，不针对单一发行版写死逻辑：
+
+| 家族 | 识别方式 | 包管理器 | 软件包 / 软件源采集 |
+|------|---------|---------|------------------|
+| RHEL 系 | `ID` / `ID_LIKE` 含 `rhel`、`fedora`、`opencloudos`、`tencentos` 等 | `dnf` / `yum` | `rpm -qa`、`/etc/yum.repos.d/*.repo` |
+| Debian 系 | `ID` / `ID_LIKE` 含 `debian`、`ubuntu` | `apt` | `dpkg-query`、`/etc/apt/sources.list`、`/etc/apt/sources.list.d/`（含 deb822 `.sources`） |
+
+- 适用发行版：OpenCloudOS 8/9、TencentOS、CentOS 7 / CentOS Stream 9/10 等 RHEL 系；Ubuntu 24.04 / 26.04、Debian 12 / 13 等 Debian 系；架构 x86_64（amd64）/ arm64；需要 systemd。
+- 采集插件在 `base_info` 中上报 `os_id` / `os_family` / `os_version_id` / `pkg_mgr`，用于区分节点发行版；`os_name` 优先取 `/etc/system-release`，没有时取 `/etc/os-release` 的 `PRETTY_NAME`。
+- 下发脚本优先用 `bash` 执行，系统没有 `bash` 时回退到 `sh`（Debian 系默认 `/bin/sh` 是 dash）。
+- 最后登录时间依次尝试 `lastlog`、`lastlog2`（Debian 13 / Ubuntu 26.04 已移除 `lastlog`）。
+- 采集依赖的系统工具按"有则用、没有则回退"处理：BIOS / 主板信息没有 `dmidecode` 时读内核导出的 `/sys/devices/virtual/dmi/id`，网卡地址没有 `iproute2` 时走 netlink。内存插槽（`dmidecode`）、PCI 设备（`lspci`）、内核参数（`sysctl`）没有替代来源，缺失时对应指标为空；`install.sh` 会提示当前发行版的安装命令。
+- cgroup 自保护同时适配 v1 和 v2：v1 按 `/proc/self/mountinfo` 查找控制器挂载点（RHEL 7 系把 `cpu`、`cpuacct` 合并挂在 `cpu,cpuacct` 下），v2 先把自身移入目标 cgroup、再按需在父级启用控制器。详见 [docs/deployment.md §3.2](./docs/deployment.md)。
+- 脚本形式的插件按解释器识别：`bash`、`dash`、busybox `sh` 的脚本超时后都能被正确停止。
+
+## 构建
+### 方式一: 在控制平面所在机器构建，且无ca证书或需要重新生成ca证书
+```bash
+# === 控制平面所在机器 ===
+
+# 1. 把控制平面对外地址写入 server 证书 SAN
+#    首次部署或新增对外地址（如绑公网 IP / 域名）时执行；CA 默认目录 /data/ocm/ca
+sudo EXTRA_SAN="IP:<Gateway地址>" bash <旧系统-repo>/tms/deploy/scripts/init-ca.sh --force
+
+# 2. 重启 tms gateway / asset-manager 让新证书生效
+bash <旧系统-repo>/scripts/deploy.sh tms restart
+
+# 3. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
+cd ocm-agent
+GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
+# 产物例如 ../bin/ocm-agent-linux-amd64.tar.gz（arm64 构建机为 ocm-agent-linux-arm64.tar.gz）
+```
+
+### 方式二: 在控制平面所在机器构建，ca证书已生成
+```bash 
+cd ocm-agent
+GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
+```
+
+### 方式三: 在其他机器构建
+```bash
+# 1. 将ca.crt放到/data/ocm/ca/ca.crt, 如果没有，可参考方式一中的方式生成并导出
+mkdir -p /data/ocm/ca/
+cp ca.crt /data/ocm/ca/
+
+# 2. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
+cd ocm-agent
+GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
+# 产物例如 ../bin/ocm-agent-linux-amd64.tar.gz（arm64 构建机为 ocm-agent-linux-arm64.tar.gz）
+
+```
+
+### 方式四: 静态链接包（受管节点含 Debian 系或老版本系统时推荐）
+方式一到方式三的产物会动态链接构建机的 glibc，无法运行在 glibc 更老的系统上（例如在 OpenCloudOS 9 上构建的包不能用于 CentOS 7）。`STATIC=1` 产出静态链接的 Agent 与插件，同一个包可运行在 x86_64 / arm64 的 glibc 与 musl 系统上，适合作混合发行版环境的统一交付包：
+
+```bash
+# 1. 准备 CA 证书（同“方式三”）
+mkdir -p /data/ocm/ca && cp ca.crt /data/ocm/ca/
+
+# 2. 在 golang:<Go 版本>-alpine 容器内构建（musl 工具链下产物最干净）。
+#    产物固定输出到仓库的同级 bin/ 目录，因此把仓库的上级目录挂进容器。
+docker run --rm -v "$(dirname "$PWD")":/work -w "/work/$(basename "$PWD")" \
+  -v /data/ocm/ca:/data/ocm/ca:ro \
+  -e GATEWAY_ADDR=<Gateway地址>:8989 -e STATIC=1 golang:1.25-alpine \
+  sh -c 'apk add --no-cache bash make gcc musl-dev && bash scripts/build-tar.sh'
+# 产物 ../bin/ocm-agent-linux-<架构>.tar.gz，<架构> 跟随构建机 CPU（amd64 / arm64）
+```
+
+## 运行部署
+
+```bash
+# 目标机安装（需 root）
+tar -xzf ocm-agent-linux-amd64.tar.gz
+sudo bash ./install.sh
+
+# 查看服务状态
+systemctl status ocm-agent
+journalctl -u ocm-agent -f
+
+# 排查采集：只采集并打印、不上报，用于确认该节点实际能采到什么
+# （base_info 全量输出，其余指标组输出样例）
+SYSINFO_COLLECTOR_DUMP=1 /opt/ocm-agent/plugins/sysinfo_collector/sysinfo_collector
+```
+
+## 延伸阅读
+
+- [docs/agent-v3.md](./docs/agent-v3.md) — Agent v3 架构与运行时详解
+- [docs/deployment.md](./docs/deployment.md) — 离线安装、升级与运维手册
+- [旧系统/tms/gateway/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/gateway/README.md) — 配对的接入服务
+- [旧系统/tms/pkg/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/pkg/README.md) — 自定义帧协议（agent ↔ gateway 使用）
+- [plugins/sample/README.md](./plugins/sample/README.md) - 插件开发指引
