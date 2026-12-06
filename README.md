@@ -11,6 +11,45 @@
 - **跨仓协议依赖**：仍引用 `gitee.com/OpenCloudOS/ocmanager/tms/{pkg,proto}` 与 `.../manager/backend/protocol`（帧协议、任务 proto、指标 proto）。协议重新归位属于第二阶段：控制面侧先实现 agent 接入，再同步替换这两处依赖。
 - **与旧仓库的差异**：本仓包含多发行版适配（Debian 系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建），改动明细见 `docs/deployment.md` 与 git 历史。
 
+
+
+## HTTP 控制面模式（manage-service，新增）
+
+`control_plane.enabled: true` 时 agent 不再连接旧 gateway / TCP 帧协议，而是走 HTTP 直连 `manage-service`：
+
+- **注册**：`POST /api/v1/agents/register`，携带一次性注册令牌（`X-Register-Token`）或共享令牌；
+  服务端签发 per-agent 接入令牌，并在配置了 CA 时一并签发客户端证书（CN=agent_id）。
+- **心跳**：`POST /api/v1/agents/:id/heartbeat`，使用 per-agent 令牌（`X-Agent-Token`）。
+- **仓库配置**：`GET /api/v1/agents/:id/repository-configs` 拉取期望状态；
+  `apply_repositories: true` 时按白名单落盘 `yum.repos.d` / `pki/rpm-gpg` / `sources.list.d` / `keyrings`，
+  执行 `dnf makecache` / `apt-get update` 并 ack。
+- **命令任务**：`GET /api/v1/agents/:id/command-tasks` 拉取并租用命令，执行后
+  `POST .../command-tasks/:action_id/result` 回传退出码与输出。命令执行默认**关闭**，
+  需要 `execute_commands: true`；执行在独立 worker 池中进行，不阻塞心跳，超时按进程组清理。
+- **身份持久化**：`<data_dir>/http-agent-state.json` 保存 agent_id 与令牌；证书默认写到
+  `<data_dir>/client.crt|client.key`，重启后直接复用，不再重复注册。
+
+```yaml
+gateway_addrs: []
+data_dir: /opt/ocm-agent/data
+control_plane:
+  enabled: true
+  base_url: https://control.example.com:18081
+  register_token: "mrt_xxx"          # 控制台签发的是一次性令牌；共享模式下填 AGENT_REGISTER_TOKEN
+  ca_file: /etc/ocm-agent/ca.crt     # 校验控制面 TLS；首装也可由注册响应下发
+  # client_cert_file: /opt/ocm-agent/data/client.crt
+  # client_key_file:  /opt/ocm-agent/data/client.key
+  heartbeat_interval_sec: 60
+  apply_repositories: false          # 首次接入建议 false，确认配置后再开启
+  execute_commands: false            # 远程命令执行默认关闭；确认控制面鉴权后再开启
+  command_poll_interval_sec: 5       # 命令任务轮询周期（最小 2 秒）
+  command_workers: 2                 # 并发执行数（1~8）
+  # command_work_dir: /opt/ocm-agent/data
+  # command_max_output_bytes: 262144
+```
+
+mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-service/README.md` 的 agent 配置项。
+
 ## 角色与边界
 
 - **上游**：仅连接 `gateway`；**不直连** 任何其他后台服务。
@@ -178,3 +217,28 @@ SYSINFO_COLLECTOR_DUMP=1 /opt/ocm-agent/plugins/sysinfo_collector/sysinfo_collec
 - [旧系统/tms/gateway/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/gateway/README.md) — 配对的接入服务
 - [旧系统/tms/pkg/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/pkg/README.md) — 自定义帧协议（agent ↔ gateway 使用）
 - [plugins/sample/README.md](./plugins/sample/README.md) - 插件开发指引
+
+## HTTP 控制面模式新增能力（2026-12-06）
+
+`control_plane.enabled: true` 时，除注册/心跳/仓库配置/命令执行外，新增：
+
+```yaml
+control_plane:
+  enable_ops: true              # 轮询并执行 upgrade/config_push/config_fetch/restart/run_artifact/package_install
+  ops_poll_interval_sec: 10
+  ops_apply_root: "/"           # 配置下发/回取根目录
+  allow_upgrade: false          # 替换二进制并退出，由 systemd 拉起
+  allow_restart: false          # 退出进程，由 supervisor 拉起
+  allow_package_install: false  # dnf/apt 安装/卸载
+  enable_metrics: true          # 每 60s 上报 CPU/内存/磁盘/网络指标
+  metrics_interval_sec: 60
+  enable_inventory: true        # 启动时与每 6h 上报软件包/系统参数清单
+  inventory_interval_sec: 21600
+  artifact_dir: ""              # 缺省 <data_dir>/artifacts
+```
+
+安全边界：
+- 运维动作默认关闭，逐项显式开启；
+- `config_push` 只接受绝对路径且拒绝 `..`，刷新命令有 allowlist；
+- `package_install` 校验包名字符并只调用 apt-get/dnf/yum；
+- `run_artifact` 支持 sha256 校验、进程组超时与输出截断。

@@ -1,0 +1,142 @@
+package httpreport
+
+import (
+	"context"
+	"os"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/yi-nology/manage-agent/internal/config"
+)
+
+// exitProcess 便于测试替换。
+var exitProcess = func(code int) { os.Exit(code) }
+
+func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
+	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger,
+) {
+	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
+	if interval < 3*time.Second {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	poll := func() {
+		id := agentID()
+		if id == 0 {
+			return
+		}
+		tasks, err := client.OpsTasks(ctx, id, 5)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("pull ops tasks failed", zap.Error(err))
+			}
+			return
+		}
+		for _, task := range tasks {
+			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log)
+			if err := reportWithRetry(ctx, client, id, task.TargetID, report); err != nil {
+				log.Warn("report ops result failed", zap.Uint64("target_id", task.TargetID), zap.Error(err))
+			}
+			if restart {
+				log.Info("restarting agent after ops task", zap.Uint64("target_id", task.TargetID))
+				time.Sleep(500 * time.Millisecond)
+				exitProcess(0)
+				return
+			}
+		}
+	}
+	poll()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		}
+	}
+}
+
+func reportWithRetry(ctx context.Context, client *Client, agentID, targetID uint64,
+	report OpsReport,
+) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = client.ReportOps(ctx, agentID, targetID, report); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * time.Second):
+		}
+	}
+	return err
+}
+
+func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
+	cfg config.ControlPlaneConfig, log *zap.Logger,
+) {
+	interval := time.Duration(cfg.MetricsIntervalSec) * time.Second
+	if interval < 10*time.Second {
+		interval = 60 * time.Second
+	}
+	collector := &metricsCollector{}
+	upload := func() {
+		id := agentID()
+		if id == 0 {
+			return
+		}
+		samples := collector.Collect()
+		if len(samples) == 0 {
+			return
+		}
+		if err := client.UploadMetrics(ctx, id, samples); err != nil && ctx.Err() == nil {
+			log.Warn("upload metrics failed", zap.Error(err))
+		}
+	}
+	upload()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			upload()
+		}
+	}
+}
+
+func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
+	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger,
+) {
+	interval := time.Duration(cfg.InventoryIntervalSec) * time.Second
+	if interval < 5*time.Minute {
+		interval = 6 * time.Hour
+	}
+	collector := func() {
+		id := agentID()
+		if id == 0 {
+			return
+		}
+		inventory := CollectInventory(dataDir)
+		if err := client.UploadInventory(ctx, id, inventory); err != nil && ctx.Err() == nil {
+			log.Warn("upload inventory failed", zap.Error(err))
+		} else if ctx.Err() == nil {
+			log.Info("inventory uploaded", zap.Int("packages", len(inventory.Packages)))
+		}
+	}
+	go collector()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			collector()
+		}
+	}
+}

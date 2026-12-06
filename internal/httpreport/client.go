@@ -1,0 +1,286 @@
+// Package httpreport 实现 agent 的 HTTP 控制面通道：
+// 注册（一次性注册令牌）→ 心跳 → 拉取仓库配置 → 落盘/刷新 → ack。
+package httpreport
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/yi-nology/manage-agent/internal/config"
+)
+
+const requestTimeout = 30 * time.Second
+
+// Client 是 manage-service 的 HTTP 客户端。
+type Client struct {
+	baseURL    string
+	http       *http.Client
+	transport  *http.Transport
+	agentToken string
+}
+
+// NewClient 按配置构造客户端；支持 CA 校验、客户端证书（mTLS）与跳过校验。
+func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("control_plane.base_url must be a valid http(s) URL")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // 显式配置项
+	if caFile := strings.TrimSpace(cfg.CAFile); caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read control_plane.ca_file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("control_plane.ca_file contains no certificate")
+		}
+		tlsConfig.RootCAs = pool
+	}
+	certFile := strings.TrimSpace(cfg.ClientCertFile)
+	keyFile := strings.TrimSpace(cfg.ClientKeyFile)
+	if certFile != "" || keyFile != "" {
+		if certFile == "" || keyFile == "" {
+			return nil, errors.New("control_plane.client_cert_file and client_key_file must both be set")
+		}
+		certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client certificate: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{certificate}
+	}
+	transport := &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment}
+	return &Client{
+		baseURL:    baseURL,
+		http:       &http.Client{Timeout: requestTimeout, Transport: transport},
+		transport:  transport,
+		agentToken: strings.TrimSpace(cfg.AgentToken),
+	}, nil
+}
+
+// SetAgentToken 更新 per-agent 接入令牌。
+func (c *Client) SetAgentToken(token string) {
+	c.agentToken = strings.TrimSpace(token)
+}
+
+// SetClientCertificate 安装服务端签发的客户端证书（mTLS）。
+func (c *Client) SetClientCertificate(certPEM, keyPEM []byte) error {
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("parse issued client certificate: %w", err)
+	}
+	cfg := c.transport.TLSClientConfig.Clone()
+	cfg.Certificates = []tls.Certificate{certificate}
+	c.resetTransport(cfg)
+	return nil
+}
+
+// SetRootCA 用服务端下发的 CA 更新信任链。
+func (c *Client) SetRootCA(caPEM []byte) error {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return errors.New("issued CA contains no certificate")
+	}
+	cfg := c.transport.TLSClientConfig.Clone()
+	cfg.RootCAs = pool
+	c.resetTransport(cfg)
+	return nil
+}
+
+func (c *Client) resetTransport(tlsConfig *tls.Config) {
+	c.transport = &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment}
+	c.http.Transport = c.transport
+}
+
+// Identity 是注册时上报的节点身份。
+type Identity struct {
+	AgentUUID    string `json:"agent_uuid"`
+	Hostname     string `json:"hostname"`
+	IP           string `json:"ip"`
+	MAC          string `json:"mac"`
+	OSName       string `json:"os_name"`
+	OSFamily     string `json:"os_family"`
+	OSVersionID  string `json:"os_version_id"`
+	Arch         string `json:"arch"`
+	AgentVersion string `json:"agent_version"`
+}
+
+// RegisterResult 是注册响应中的节点 ID、接入令牌与（可选的）客户端证书。
+type RegisterResult struct {
+	AgentID       uint64
+	AgentToken    string
+	ClientCertPEM []byte
+	ClientKeyPEM  []byte
+	CACertPEM     []byte
+}
+
+// Register 注册节点；注册令牌同时放在 X-Register-Token 与 X-Agent-Token 上，
+// 兼容一次性令牌与服务端共享令牌两种模式。
+func (c *Client) Register(ctx context.Context, identity Identity, registerToken string) (*RegisterResult, error) {
+	headers := make(map[string]string)
+	if token := strings.TrimSpace(registerToken); token != "" {
+		headers["X-Register-Token"] = token
+		headers["X-Agent-Token"] = token
+	}
+	var payload struct {
+		Agent struct {
+			ID uint64 `json:"id"`
+		} `json:"agent"`
+		AgentToken    string `json:"agent_token"`
+		ClientCertPEM string `json:"client_cert_pem"`
+		ClientKeyPEM  string `json:"client_key_pem"`
+		CACertPEM     string `json:"ca_cert_pem"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/api/v1/agents/register", identity, headers, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Agent.ID == 0 || payload.AgentToken == "" {
+		return nil, errors.New("register response is missing agent_id or agent_token")
+	}
+	c.SetAgentToken(payload.AgentToken)
+	return &RegisterResult{
+		AgentID:       payload.Agent.ID,
+		AgentToken:    payload.AgentToken,
+		ClientCertPEM: []byte(payload.ClientCertPEM),
+		ClientKeyPEM:  []byte(payload.ClientKeyPEM),
+		CACertPEM:     []byte(payload.CACertPEM),
+	}, nil
+}
+
+// Heartbeat 刷新节点心跳。
+func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion string) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/heartbeat", agentID)
+	return c.call(ctx, http.MethodPost, path, map[string]string{"agent_version": agentVersion}, nil, nil)
+}
+
+// RepositoryConfigItem 是控制面下发的仓库期望状态。
+type RepositoryConfigItem struct {
+	DistributionID uint64      `json:"distribution_id"`
+	RepositoryID   uint64      `json:"repository_id"`
+	RepositoryName string      `json:"repository_name"`
+	PackageFormat  string      `json:"package_format"`
+	Revision       string      `json:"revision"`
+	Status         string      `json:"status"`
+	Message        string      `json:"message"`
+	Config         *NodeConfig `json:"config"`
+	Error          string      `json:"error"`
+}
+
+// NodeConfig 是按格式渲染的节点配置。
+type NodeConfig struct {
+	PackageFormat string           `json:"package_format"`
+	Revision      string           `json:"revision"`
+	RevisionURL   string           `json:"revision_url"`
+	Signed        bool             `json:"signed"`
+	Files         []NodeConfigFile `json:"files"`
+	Commands      []string         `json:"commands"`
+}
+
+// NodeConfigFile 是一个待落盘文件。
+type NodeConfigFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Mode    string `json:"mode"`
+}
+
+// RepositoryConfigs 拉取本节点全部仓库下发记录。
+func (c *Client) RepositoryConfigs(ctx context.Context, agentID uint64) ([]RepositoryConfigItem, error) {
+	path := fmt.Sprintf("/api/v1/agents/%d/repository-configs", agentID)
+	var payload struct {
+		List []RepositoryConfigItem `json:"list"`
+	}
+	if err := c.call(ctx, http.MethodGet, path, nil, nil, &payload); err != nil {
+		return nil, err
+	}
+	return payload.List, nil
+}
+
+// Ack 回报仓库配置应用结果。
+func (c *Client) Ack(ctx context.Context, agentID, distributionID uint64, status, message string) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/repository-configs/%d/ack", agentID, distributionID)
+	return c.call(ctx, http.MethodPost, path, map[string]string{
+		"status":  status,
+		"message": message,
+	}, nil, nil)
+}
+
+type envelope struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+}
+
+func (c *Client) call(ctx context.Context, method, path string, body any, headers map[string]string,
+	out any,
+) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.agentToken != "" {
+		req.Header.Set("X-Agent-Token", c.agentToken)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	var env envelope
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return fmt.Errorf("%s %s: unexpected response (HTTP %d): %s", method, path, resp.StatusCode,
+				truncate(string(raw), 200))
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
+		message := env.Message
+		if message == "" {
+			message = resp.Status
+		}
+		return fmt.Errorf("%s %s: %s", method, path, message)
+	}
+	if out != nil && len(env.Data) > 0 {
+		if err := json.Unmarshal(env.Data, out); err != nil {
+			return fmt.Errorf("decode %s %s: %w", method, path, err)
+		}
+	}
+	return nil
+}
+
+func truncate(value string, max int) string {
+	if len(value) <= max {
+		return value
+	}
+	return value[:max]
+}

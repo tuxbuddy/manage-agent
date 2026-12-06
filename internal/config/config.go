@@ -12,16 +12,72 @@ import (
 
 // Config 持有 agent 的配置项。
 type Config struct {
-	GatewayAddrs      []string          `yaml:"gateway_addrs" json:"gateway_addrs,omitempty"`
-	HeartbeatInterval int               `yaml:"heartbeat_interval_sec" json:"heartbeat_interval,omitempty"`
-	DataDir           string            `yaml:"data_dir" json:"data_dir,omitempty"`
-	CGroup            CGroupConfig      `yaml:"cgroup" json:"c_group"`
-	Log               LogConfig         `yaml:"log" json:"log"`
-	LargeData         LargeDataConfig   `yaml:"large_data" json:"large_data"`
-	Collector         CollectorConfig   `yaml:"collector" json:"collector"`
-	Fingerprint       FingerprintConfig `yaml:"fingerprint" json:"fingerprint"`
-	Taskrunner        TaskrunnerConfig  `yaml:"taskrunner" json:"taskrunner"`
-	PluginsConfDir    string            `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
+	GatewayAddrs      []string           `yaml:"gateway_addrs" json:"gateway_addrs,omitempty"`
+	HeartbeatInterval int                `yaml:"heartbeat_interval_sec" json:"heartbeat_interval,omitempty"`
+	DataDir           string             `yaml:"data_dir" json:"data_dir,omitempty"`
+	CGroup            CGroupConfig       `yaml:"cgroup" json:"c_group"`
+	Log               LogConfig          `yaml:"log" json:"log"`
+	LargeData         LargeDataConfig    `yaml:"large_data" json:"large_data"`
+	Collector         CollectorConfig    `yaml:"collector" json:"collector"`
+	Fingerprint       FingerprintConfig  `yaml:"fingerprint" json:"fingerprint"`
+	Taskrunner        TaskrunnerConfig   `yaml:"taskrunner" json:"taskrunner"`
+	PluginsConfDir    string             `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
+	ControlPlane      ControlPlaneConfig `yaml:"control_plane" json:"control_plane"`
+}
+
+// ControlPlaneConfig 启用后 agent 走 HTTP 协议直连 manage-service：
+// 注册（一次性/共享注册令牌）→ 心跳 → 拉取仓库配置并 ack，不再建立 TCP 帧连接。
+type ControlPlaneConfig struct {
+	Enabled              bool   `yaml:"enabled" json:"enabled"`
+	BaseURL              string `yaml:"base_url" json:"base_url"`
+	RegisterToken        string `yaml:"register_token" json:"register_token,omitempty"`
+	AgentToken           string `yaml:"agent_token" json:"agent_token,omitempty"`
+	CAFile               string `yaml:"ca_file" json:"ca_file,omitempty"`
+	ClientCertFile       string `yaml:"client_cert_file" json:"client_cert_file,omitempty"`
+	ClientKeyFile        string `yaml:"client_key_file" json:"client_key_file,omitempty"`
+	InsecureSkipVerify   bool   `yaml:"insecure_skip_verify" json:"insecure_skip_verify,omitempty"`
+	HeartbeatIntervalSec int    `yaml:"heartbeat_interval_sec" json:"heartbeat_interval_sec,omitempty"`
+	// ApplyRepositories 为 true 时，agent 会把控制面下发的仓库配置文件落盘并执行刷新命令。
+	ApplyRepositories bool `yaml:"apply_repositories" json:"apply_repositories,omitempty"`
+	// RepoApplyRoot 是落盘根目录，测试时可指向临时目录；缺省 "/"。
+	RepoApplyRoot string `yaml:"repo_apply_root" json:"repo_apply_root,omitempty"`
+	// StateFile 保存 agent_id 与 agent_token；缺省 <data_dir>/http-agent-state.json。
+	StateFile string `yaml:"state_file" json:"state_file,omitempty"`
+	// ExecuteCommands 为 true 时，agent 轮询并执行控制面下发的命令任务。
+	// 默认关闭：远程命令执行属于高危能力，需显式开启。
+	ExecuteCommands bool `yaml:"execute_commands" json:"execute_commands,omitempty"`
+	// CommandPollIntervalSec 命令任务轮询周期；缺省 5 秒，最小 2 秒。
+	CommandPollIntervalSec int `yaml:"command_poll_interval_sec" json:"command_poll_interval_sec,omitempty"`
+	// CommandWorkers 并发执行命令的 worker 数；缺省 2，最大 8。
+	CommandWorkers int `yaml:"command_workers" json:"command_workers,omitempty"`
+	// CommandWorkDir 命令执行目录；缺省 <data_dir>。
+	CommandWorkDir string `yaml:"command_work_dir" json:"command_work_dir,omitempty"`
+	// CommandMaxOutputBytes 单条命令回传输出上限；缺省 256 KiB。
+	CommandMaxOutputBytes int64 `yaml:"command_max_output_bytes" json:"command_max_output_bytes,omitempty"`
+
+	// EnableOps 开启运维任务轮询（升级/重启/配置下发回取/物料执行/包安装）。
+	// 远程运维属于高危能力，默认关闭，需显式启用。
+	EnableOps bool `yaml:"enable_ops" json:"enable_ops,omitempty"`
+	// OpsPollIntervalSec 运维任务轮询周期；缺省 10 秒，最小 3 秒。
+	OpsPollIntervalSec int `yaml:"ops_poll_interval_sec" json:"ops_poll_interval_sec,omitempty"`
+	// OpsApplyRoot 配置下发/回取的根目录；缺省 "/"。
+	OpsApplyRoot string `yaml:"ops_apply_root" json:"ops_apply_root,omitempty"`
+	// AllowUpgrade 允许 upgrade 动作（替换当前二进制并退出，由 systemd 拉起）。
+	AllowUpgrade bool `yaml:"allow_upgrade" json:"allow_upgrade,omitempty"`
+	// AllowRestart 允许 restart 动作（退出进程，由 supervisor 拉起）。
+	AllowRestart bool `yaml:"allow_restart" json:"allow_restart,omitempty"`
+	// AllowPackageInstall 允许 package_install 动作（dnf/apt）。
+	AllowPackageInstall bool `yaml:"allow_package_install" json:"allow_package_install,omitempty"`
+	// EnableMetrics 开启内置指标采集与上报。
+	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
+	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。
+	MetricsIntervalSec int `yaml:"metrics_interval_sec" json:"metrics_interval_sec,omitempty"`
+	// EnableInventory 开启软件包/补丁/插件/系统参数清单上报。
+	EnableInventory bool `yaml:"enable_inventory" json:"enable_inventory,omitempty"`
+	// InventoryIntervalSec 清单上报周期；缺省 6 小时，最小 5 分钟。
+	InventoryIntervalSec int `yaml:"inventory_interval_sec" json:"inventory_interval_sec,omitempty"`
+	// ArtifactDir 物料下载临时目录；缺省 <data_dir>/artifacts。
+	ArtifactDir string `yaml:"artifact_dir" json:"artifact_dir,omitempty"`
 }
 
 // TaskrunnerConfig 控制 run_artifact 任务的本地落盘与清理策略。
@@ -102,6 +158,18 @@ func DefaultConfig() *Config {
 			CGroupPath: "/sys/fs/cgroup/ocm-agent",
 		},
 		Log: LogConfig{Level: "info", Output: "stdout"},
+		ControlPlane: ControlPlaneConfig{
+			HeartbeatIntervalSec: 60,
+			RepoApplyRoot:        "/",
+			// ExecuteCommands 默认关闭，部署时显式开启。
+			CommandPollIntervalSec: 5,
+			CommandWorkers:         2,
+			CommandMaxOutputBytes:  256 << 10,
+			OpsPollIntervalSec:     10,
+			OpsApplyRoot:           "/",
+			MetricsIntervalSec:     60,
+			InventoryIntervalSec:   6 * 3600,
+		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们
 			// 显式保留为零，以便用户 YAML 可以按字段覆盖。

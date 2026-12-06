@@ -1,0 +1,101 @@
+package httpreport
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/yi-nology/manage-agent/internal/config"
+)
+
+func TestExecuteCommandSuccess(t *testing.T) {
+	result := ExecuteCommand(context.Background(), t.TempDir(), "echo hello", 5*time.Second, 1024)
+	if result.Status != "success" || result.ExitCode != 0 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if !strings.Contains(result.Output, "hello") {
+		t.Fatalf("output = %q", result.Output)
+	}
+}
+
+func TestExecuteCommandNonZeroExit(t *testing.T) {
+	result := ExecuteCommand(context.Background(), t.TempDir(), "echo boom >&2; exit 7", 5*time.Second, 1024)
+	if result.Status != "failed" || result.ExitCode != 7 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if !strings.Contains(result.Error, "code 7") || !strings.Contains(result.Output, "boom") {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestExecuteCommandTimeout(t *testing.T) {
+	started := time.Now()
+	result := ExecuteCommand(context.Background(), t.TempDir(), "sleep 10", 150*time.Millisecond, 1024)
+	if result.Status != "timeout" {
+		t.Fatalf("status = %q", result.Status)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("timeout took too long: %s", elapsed)
+	}
+	if !strings.Contains(result.Error, "timed out") {
+		t.Fatalf("error = %q", result.Error)
+	}
+}
+
+func TestExecuteCommandTruncatesOutput(t *testing.T) {
+	result := ExecuteCommand(context.Background(), t.TempDir(), "printf 'abcdefghij'", 5*time.Second, 4)
+	if !strings.HasPrefix(result.Output, "abcd") || !strings.Contains(result.Output, "output truncated") {
+		t.Fatalf("output = %q", result.Output)
+	}
+}
+
+func TestExecuteCommandHonorsCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	result := ExecuteCommand(ctx, t.TempDir(), "sleep 10", 30*time.Second, 1024)
+	if result.Status != "failed" || !strings.Contains(result.Error, "canceled") {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestCommandWorkerReportsResult(t *testing.T) {
+	var report CommandReport
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/agents/7/command-tasks/42/result", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Agent-Token") != "mat_test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+			t.Errorf("decode report: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true}}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	client.SetAgentToken("mat_test")
+	worker := newCommandWorker(client, 7, t.TempDir(), 1024, zap.NewNop())
+	worker.process(context.Background(), CommandTask{
+		ActionID: 42, Title: "echo", CommandLine: "echo worker-output", TimeoutSec: 5,
+	})
+	if report.Status != "success" || report.ExitCode != 0 || !strings.Contains(report.Output, "worker-output") {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if report.StartedAt == 0 || report.FinishedAt == 0 {
+		t.Fatalf("missing timestamps: %+v", report)
+	}
+}

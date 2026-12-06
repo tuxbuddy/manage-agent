@@ -1,0 +1,518 @@
+package httpreport
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/yi-nology/manage-agent/internal/config"
+)
+
+type configPushPayload struct {
+	Files    []NodeConfigFile `json:"files"`
+	Commands []string         `json:"commands"`
+}
+
+type configFetchPayload struct {
+	Paths []string `json:"paths"`
+}
+
+type upgradePayload struct {
+	ArtifactID uint64 `json:"artifact_id"`
+	URL        string `json:"url"`
+	SHA256     string `json:"sha256"`
+	Version    string `json:"version"`
+}
+
+type runArtifactPayload struct {
+	ArtifactID  uint64            `json:"artifact_id"`
+	URL         string            `json:"url"`
+	SHA256      string            `json:"sha256"`
+	Filename    string            `json:"filename"`
+	Args        []string          `json:"args"`
+	Env         map[string]string `json:"env"`
+	Interpreter string            `json:"interpreter"`
+	TimeoutSec  int               `json:"timeout_sec"`
+}
+
+type packageInstallPayload struct {
+	Packages []string `json:"packages"`
+	Action   string   `json:"action"`
+}
+
+var packageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+@/-]*$`)
+
+// executeOpsTask 执行一个运维目标。restartAfter=true 表示报告成功后应退出进程，
+// 由 systemd / supervisor 拉起。
+func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
+	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+) (OpsReport, bool) {
+	timeout := time.Duration(task.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	switch task.Action {
+	case "restart":
+		if !cfg.AllowRestart {
+			return OpsReport{Status: "failed", Message: "restart is disabled by control_plane.allow_restart"}, false
+		}
+		return OpsReport{Status: "success", Message: "restart scheduled",
+			Result: json.RawMessage(`{"restart":true}`)}, true
+	case "upgrade":
+		return executeUpgrade(runCtx, cfg, dataDir, task, client, agentID, log)
+	case "config_push":
+		return executeConfigPush(runCtx, cfg, task)
+	case "config_fetch":
+		return executeConfigFetch(runCtx, cfg, task)
+	case "run_artifact":
+		return executeRunArtifact(runCtx, cfg, dataDir, task, client, agentID, log)
+	case "package_install":
+		return executePackageInstall(runCtx, cfg, task)
+	default:
+		return OpsReport{Status: "failed", Message: "unsupported action: " + task.Action}, false
+	}
+}
+
+func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,
+	task OpsTask,
+) (OpsReport, bool) {
+	var payload configPushPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid config_push payload: " + err.Error())
+	}
+	if len(payload.Files) == 0 && len(payload.Commands) == 0 {
+		return failed("config_push requires files or commands")
+	}
+	for _, file := range payload.Files {
+		target, err := resolveOpsPath(cfg.OpsApplyRoot, file.Path)
+		if err != nil {
+			return failed(err.Error())
+		}
+		mode := os.FileMode(0o644)
+		if strings.TrimSpace(file.Mode) != "" {
+			if parsed, err := parseFileMode(file.Mode); err == nil {
+				mode = parsed
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return failed("create dir: " + err.Error())
+		}
+		if err := os.WriteFile(target, []byte(file.Content), mode); err != nil {
+			return failed("write file: " + err.Error())
+		}
+	}
+	outputs := make([]string, 0, len(payload.Commands))
+	for _, command := range payload.Commands {
+		if !allowedConfigCommand(command) {
+			return failed("command is not allowed: " + command)
+		}
+		execution := ExecuteCommand(ctx, os.TempDir(), command, 2*time.Minute, 256<<10)
+		outputs = append(outputs, fmt.Sprintf("%s => exit=%d %s", command, execution.ExitCode,
+			strings.TrimSpace(execution.Output)))
+		if execution.ExitCode != 0 {
+			result, _ := json.Marshal(map[string]any{"commands": outputs})
+			return OpsReport{Status: "failed", Message: "refresh command failed", Result: result}, false
+		}
+	}
+	result, _ := json.Marshal(map[string]any{"files": len(payload.Files), "commands": outputs})
+	return OpsReport{Status: "success", Message: "config applied", Result: result}, false
+}
+
+func executeConfigFetch(ctx context.Context, cfg config.ControlPlaneConfig,
+	task OpsTask,
+) (OpsReport, bool) {
+	var payload configFetchPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid config_fetch payload: " + err.Error())
+	}
+	if len(payload.Paths) == 0 {
+		return failed("config_fetch requires paths")
+	}
+	type fileResult struct {
+		Path    string `json:"path"`
+		Content string `json:"content,omitempty"`
+		Error   string `json:"error,omitempty"`
+	}
+	results := make([]fileResult, 0, len(payload.Paths))
+	for _, path := range payload.Paths {
+		target, err := resolveOpsPath(cfg.OpsApplyRoot, path)
+		if err != nil {
+			results = append(results, fileResult{Path: path, Error: err.Error()})
+			continue
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			results = append(results, fileResult{Path: path, Error: err.Error()})
+			continue
+		}
+		if len(data) > 1<<20 {
+			data = data[:1<<20]
+		}
+		results = append(results, fileResult{Path: path, Content: string(data)})
+	}
+	result, _ := json.Marshal(map[string]any{"files": results})
+	return OpsReport{Status: "success", Message: "config fetched", Result: result}, false
+}
+
+func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
+	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+) (OpsReport, bool) {
+	if !cfg.AllowUpgrade {
+		return failed("upgrade is disabled by control_plane.allow_upgrade")
+	}
+	var payload upgradePayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid upgrade payload: " + err.Error())
+	}
+	artifactDir := artifactDirectory(cfg, dataDir)
+	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
+		return failed("create artifact dir: " + err.Error())
+	}
+	tmp := filepath.Join(artifactDir, fmt.Sprintf("upgrade-%d.bin", task.TargetID))
+	if err := downloadTaskArtifact(ctx, client, agentID, payload.ArtifactID, payload.URL, tmp); err != nil {
+		return failed("download upgrade artifact: " + err.Error())
+	}
+	if err := verifySHA256(tmp, payload.SHA256); err != nil {
+		return failed(err.Error())
+	}
+	current, err := os.Executable()
+	if err != nil {
+		return failed("locate current executable: " + err.Error())
+	}
+	next := current + ".new"
+	if err := copyFile(tmp, next, 0o755); err != nil {
+		return failed("stage new binary: " + err.Error())
+	}
+	if err := os.Rename(next, current); err != nil {
+		return failed("replace binary: " + err.Error())
+	}
+	log.Info("agent upgraded", zap.String("version", payload.Version))
+	result, _ := json.Marshal(map[string]any{"version": payload.Version, "restart": true})
+	return OpsReport{Status: "success", Message: "upgraded", Result: result}, true
+}
+
+func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
+	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+) (OpsReport, bool) {
+	var payload runArtifactPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid run_artifact payload: " + err.Error())
+	}
+	filename := filepath.Base(strings.TrimSpace(payload.Filename))
+	if filename == "" || filename == "." {
+		filename = fmt.Sprintf("artifact-%d.bin", task.TargetID)
+	}
+	workDir := filepath.Join(artifactDirectory(cfg, dataDir), fmt.Sprintf("task-%d", task.TargetID))
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return failed("create work dir: " + err.Error())
+	}
+	target := filepath.Join(workDir, filename)
+	if err := downloadTaskArtifact(ctx, client, agentID, payload.ArtifactID, payload.URL, target); err != nil {
+		return failed("download artifact: " + err.Error())
+	}
+	if err := verifySHA256(target, payload.SHA256); err != nil {
+		return failed(err.Error())
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		return failed("chmod artifact: " + err.Error())
+	}
+	timeout := time.Duration(payload.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	args := payload.Args
+	command := target
+	interpreter := strings.TrimSpace(payload.Interpreter)
+	if interpreter != "" {
+		switch interpreter {
+		case "bash", "sh", "python3", "perl":
+		default:
+			return failed("interpreter is not allowed: " + interpreter)
+		}
+		command = interpreter
+		args = append([]string{target}, payload.Args...)
+	}
+	execResult := executeProgram(ctx, workDir, command, args, payload.Env, timeout, 256<<10)
+	result, _ := json.Marshal(execResult)
+	status := "success"
+	message := "artifact executed"
+	if execResult.ExitCode != 0 {
+		status = "failed"
+		message = fmt.Sprintf("artifact exited with code %d", execResult.ExitCode)
+	}
+	log.Info("run_artifact finished", zap.String("status", status),
+		zap.Int("exit_code", execResult.ExitCode))
+	return OpsReport{Status: status, Message: message, Result: result}, false
+}
+
+func executePackageInstall(ctx context.Context, cfg config.ControlPlaneConfig,
+	task OpsTask,
+) (OpsReport, bool) {
+	if !cfg.AllowPackageInstall {
+		return failed("package_install is disabled by control_plane.allow_package_install")
+	}
+	var payload packageInstallPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid package_install payload: " + err.Error())
+	}
+	if len(payload.Packages) == 0 {
+		return failed("packages is required")
+	}
+	for _, name := range payload.Packages {
+		if !packageNamePattern.MatchString(name) {
+			return failed("invalid package name: " + name)
+		}
+	}
+	action := strings.TrimSpace(payload.Action)
+	if action == "" {
+		action = "install"
+	}
+	var command string
+	switch {
+	case pathExists("/usr/bin/apt-get") || pathExists("/bin/apt-get"):
+		verb := "install"
+		if action == "remove" {
+			verb = "remove"
+		}
+		command = "apt-get " + verb + " -y -- " + strings.Join(payload.Packages, " ")
+		command = "DEBIAN_FRONTEND=noninteractive " + command
+	case pathExists("/usr/bin/dnf") || pathExists("/bin/dnf"):
+		verb := "install"
+		if action == "remove" {
+			verb = "remove"
+		}
+		command = "dnf " + verb + " -y -- " + strings.Join(payload.Packages, " ")
+	case pathExists("/usr/bin/yum") || pathExists("/bin/yum"):
+		verb := "install"
+		if action == "remove" {
+			verb = "remove"
+		}
+		command = "yum " + verb + " -y -- " + strings.Join(payload.Packages, " ")
+	default:
+		return failed("no supported package manager (apt-get/dnf/yum)")
+	}
+	execution := ExecuteCommand(ctx, os.TempDir(), command, 10*time.Minute, 256<<10)
+	result, _ := json.Marshal(map[string]any{
+		"command": command, "exit_code": execution.ExitCode, "output": execution.Output,
+		"truncated": strings.Contains(execution.Output, "[output truncated]"),
+	})
+	status := "success"
+	message := "package operation finished"
+	if execution.ExitCode != 0 {
+		status = "failed"
+		message = fmt.Sprintf("package manager exited with code %d", execution.ExitCode)
+	}
+	return OpsReport{Status: status, Message: message, Result: result}, false
+}
+
+type programResult struct {
+	ExitCode  int    `json:"exit_code"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated"`
+}
+
+func executeProgram(ctx context.Context, workDir, name string, args []string, env map[string]string,
+	timeout time.Duration, maxOutput int64,
+) programResult {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, name, args...)
+	cmd.Dir = workDir
+	cmd.Env = os.Environ()
+	for key, value := range env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	stdout := &limitedBuffer{limit: maxOutput}
+	stderr := &limitedBuffer{limit: maxOutput}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	setProcessGroup(cmd)
+	err := cmd.Start()
+	if err != nil {
+		return programResult{ExitCode: -1, Stderr: err.Error()}
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-runCtx.Done():
+		killProcessGroup(cmd, done)
+		return programResult{ExitCode: 124, Stdout: stdout.String(), Stderr: "timeout", Truncated: true}
+	case err := <-done:
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		return programResult{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String(),
+			Truncated: stdout.truncated || stderr.truncated}
+	}
+}
+
+func downloadTaskArtifact(ctx context.Context, client *Client, agentID, artifactID uint64,
+	rawURL, target string,
+) error {
+	file, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if artifactID > 0 {
+		return client.DownloadArtifact(ctx, agentID, artifactID, file)
+	}
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("artifact_id or url is required")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("download: HTTP %d", resp.StatusCode)
+	}
+	_, err = io.Copy(file, resp.Body)
+	return err
+}
+
+func verifySHA256(path, expected string) error {
+	expected = strings.ToLower(strings.TrimSpace(expected))
+	if expected == "" {
+		return nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(hash.Sum(nil))
+	if actual != expected {
+		return fmt.Errorf("sha256 mismatch: got %s want %s", actual, expected)
+	}
+	return nil
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func resolveOpsPath(root, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !filepath.IsAbs(raw) {
+		return "", fmt.Errorf("path must be absolute: %q", raw)
+	}
+	for _, segment := range strings.Split(filepath.ToSlash(raw), "/") {
+		if segment == ".." {
+			return "", fmt.Errorf("path traversal is not allowed: %q", raw)
+		}
+	}
+	root = strings.TrimSpace(root)
+	if root == "" {
+		root = "/"
+	}
+	target := filepath.Join(root, filepath.Clean("/"+raw))
+	return target, nil
+}
+
+func allowedConfigCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	allowedPrefixes := []string{
+		"systemctl daemon-reload",
+		"systemctl reload ",
+		"systemctl restart ",
+		"dnf makecache",
+		"yum makecache",
+		"apt-get update",
+		"update-ca-trust",
+		"update-ca-certificates",
+	}
+	for _, prefix := range allowedPrefixes {
+		if strings.HasPrefix(command, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseFileMode(raw string) (os.FileMode, error) {
+	value, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimSpace(raw), "0o"), 8, 32)
+	if err != nil {
+		return 0, err
+	}
+	return os.FileMode(value), nil
+}
+
+func artifactDirectory(cfg config.ControlPlaneConfig, dataDir string) string {
+	if strings.TrimSpace(cfg.ArtifactDir) != "" {
+		return cfg.ArtifactDir
+	}
+	return filepath.Join(dataDir, "artifacts")
+}
+
+func failed(message string) (OpsReport, bool) {
+	return OpsReport{Status: "failed", Message: message}, false
+}
+
+func pathExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func setProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func killProcessGroup(cmd *exec.Cmd, done <-chan error) {
+	signalGroup(cmd, syscall.SIGTERM)
+	select {
+	case <-done:
+		return
+	case <-time.After(5 * time.Second):
+		signalGroup(cmd, syscall.SIGKILL)
+		<-done
+	}
+}

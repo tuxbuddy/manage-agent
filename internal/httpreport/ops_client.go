@@ -1,0 +1,124 @@
+package httpreport
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+)
+
+// OpsTask 是控制面下发的运维目标。
+type OpsTask struct {
+	TargetID   uint64          `json:"target_id"`
+	TaskID     uint64          `json:"task_id"`
+	Action     string          `json:"action"`
+	Payload    json.RawMessage `json:"payload"`
+	TimeoutSec int             `json:"timeout_sec"`
+}
+
+// OpsReport 是目标执行结果。
+type OpsReport struct {
+	Status  string          `json:"status"`
+	Message string          `json:"message"`
+	Result  json.RawMessage `json:"result,omitempty"`
+}
+
+// OpsTasks 领取本节点待执行目标。
+func (c *Client) OpsTasks(ctx context.Context, agentID uint64, limit int) ([]OpsTask, error) {
+	path := fmt.Sprintf("/api/v1/agents/%d/ops-tasks?limit=%d", agentID, limit)
+	var payload struct {
+		List []OpsTask `json:"list"`
+	}
+	if err := c.call(ctx, http.MethodGet, path, nil, nil, &payload); err != nil {
+		return nil, err
+	}
+	return payload.List, nil
+}
+
+// ReportOps 回传目标结果。
+func (c *Client) ReportOps(ctx context.Context, agentID, targetID uint64, report OpsReport) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/ops-tasks/%d/result", agentID, targetID)
+	return c.call(ctx, http.MethodPost, path, report, nil, nil)
+}
+
+// InventoryPackage / Patch / Plugin / SystemArg 与 manage-service 的清单结构一致。
+type InventoryPackage struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Release string `json:"release"`
+	Arch    string `json:"arch"`
+	Source  string `json:"source"`
+}
+
+type InventoryPatch struct {
+	Kernel string `json:"kernel"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+type InventoryPlugin struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Status  string `json:"status"`
+}
+
+type InventorySystemArg struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// Inventory 是清单上报载荷。
+type Inventory struct {
+	OSKernel   string               `json:"os_kernel"`
+	CPUCount   int                  `json:"cpu_count"`
+	MemoryKB   uint64               `json:"memory_kb"`
+	DiskKB     uint64               `json:"disk_kb"`
+	Packages   []InventoryPackage   `json:"packages"`
+	Patches    []InventoryPatch     `json:"patches"`
+	Plugins    []InventoryPlugin    `json:"plugins"`
+	SystemArgs []InventorySystemArg `json:"system_args"`
+}
+
+// UploadInventory 上报节点清单。
+func (c *Client) UploadInventory(ctx context.Context, agentID uint64, inventory Inventory) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/inventory", agentID)
+	return c.call(ctx, http.MethodPost, path, inventory, nil, nil)
+}
+
+// MetricSample 是指标采样点。
+type MetricSample struct {
+	Metric string            `json:"metric"`
+	Value  float64           `json:"value"`
+	Tags   map[string]string `json:"tags,omitempty"`
+	TS     int64             `json:"ts"`
+}
+
+// UploadMetrics 上报指标批次。
+func (c *Client) UploadMetrics(ctx context.Context, agentID uint64, samples []MetricSample) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/metrics", agentID)
+	return c.call(ctx, http.MethodPost, path, map[string]any{"samples": samples}, nil, nil)
+}
+
+// DownloadArtifact 下载控制面物料到本地文件。
+func (c *Client) DownloadArtifact(ctx context.Context, agentID, artifactID uint64, out io.Writer) error {
+	path := fmt.Sprintf("/api/v1/agents/%d/artifacts/%d/download", agentID, artifactID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	if c.agentToken != "" {
+		req.Header.Set("X-Agent-Token", c.agentToken)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("download artifact: HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
+	}
+	_, err = io.Copy(out, resp.Body)
+	return err
+}

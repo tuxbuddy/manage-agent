@@ -40,3 +40,36 @@ fingerprint:
 taskrunner:
   workdir_ttl_sec: 86400
   workdir_cleanup_interval_sec: 0
+
+# HTTP 控制面模式（manage-service 直连，不建立 TCP 帧连接）
+control_plane:
+  enabled: false
+  base_url: "https://manage.example.com:18081"
+  register_token: ""
+  agent_token: ""
+  ca_file: ""
+  client_cert_file: ""
+  client_key_file: ""
+  insecure_skip_verify: false
+  heartbeat_interval_sec: 60
+  apply_repositories: true
+  repo_apply_root: "/"
+  state_file: ""
+  execute_commands: false
+  command_poll_interval_sec: 5
+  command_workers: 2
+  command_work_dir: ""
+  command_max_output_bytes: 262144
+  # 运维任务（高危，逐项开启）
+  enable_ops: false
+  ops_poll_interval_sec: 10
+  ops_apply_root: "/"
+  allow_upgrade: false
+  allow_restart: false
+  allow_package_install: false
+  # 指标 / 清单
+  enable_metrics: false
+  metrics_interval_sec: 60
+  enable_inventory: false
+  inventory_interval_sec: 21600
+  artifact_dir: ""

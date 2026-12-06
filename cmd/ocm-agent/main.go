@@ -33,6 +33,7 @@ import (
 	"github.com/yi-nology/manage-agent/internal/filepull"
 	"github.com/yi-nology/manage-agent/internal/fingerprint"
 	"github.com/yi-nology/manage-agent/internal/heartbeat"
+	"github.com/yi-nology/manage-agent/internal/httpreport"
 	"github.com/yi-nology/manage-agent/internal/identity"
 	"github.com/yi-nology/manage-agent/internal/register"
 	"github.com/yi-nology/manage-agent/internal/taskrunner"
@@ -135,6 +136,14 @@ func run() error {
 		log.Info("received shutdown signal")
 		close(quit)
 	}()
+
+	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
+	if cfg.ControlPlane.Enabled {
+		log.Info("HTTP control-plane reporter enabled",
+			zap.String("base_url", cfg.ControlPlane.BaseURL),
+			zap.Bool("apply_repositories", cfg.ControlPlane.ApplyRepositories))
+		return httpreport.Run(quit, cfg.ControlPlane, cfg.DataDir, version.Version, log)
+	}
 
 	// 连接到网关。
 	if !reconnector.ReconnectLoop(quit) {
