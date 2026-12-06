@@ -67,6 +67,7 @@ type Router struct {
 	upgrader   UpgradeExecutor
 	puller     FilePullExecutor
 	runner     RunArtifactExecutor
+	exec       ExecRunner
 	reporter   upgrade.Reporter
 	fileRep    filepull.Reporter
 	runnerRep  taskrunner.Reporter
@@ -85,7 +86,9 @@ type Options struct {
 	Puller   FilePullExecutor
 	// Runner 是 run_artifact 动作的执行器。为 nil 时 Router 会对该类
 	// envelope 回复 ReasonInternal 错误，方便灰度阶段按需装配。
-	Runner   RunArtifactExecutor
+	Runner RunArtifactExecutor
+	// Exec 是 exec_cmd 动作的执行器；为 nil 时按未实现回报。
+	Exec     ExecRunner
 	Reporter upgrade.Reporter
 	// FileReporter 接收 Router 在分派给 puller 之前发出的文件拉取错误报告。
 	// 为 nil 时，会把错误转换为 upgrade.Report 并改投 Reporter，确保
@@ -146,9 +149,7 @@ func (r *Router) HandleTaskPush(frame *protocol.Frame) {
 	case KindUpgrade:
 		r.dispatchUpgrade(env)
 	case KindExecCmd:
-		r.log.Info("exec_cmd action received; dispatch not wired in this change",
-			zap.String("task_id", env.TaskID))
-		r.replyError(env, upgrade.ReasonInternal, "exec_cmd not implemented")
+		r.dispatchExec(env)
 	case KindFilePull:
 		r.dispatchFilePull(env)
 	case KindRunArtifact:
@@ -201,6 +202,24 @@ func (r *Router) dispatchUpgrade(env Envelope) {
 		if err := r.upgrader.Execute(r.ctx, env.TaskID, act); err != nil {
 			r.log.Debug("upgrader execute returned error",
 				zap.String("task_id", env.TaskID), zap.Error(err))
+		}
+	}()
+}
+
+// dispatchExec 解析 exec_cmd 并后台执行。
+func (r *Router) dispatchExec(env Envelope) {
+	if r.exec == nil {
+		r.replyError(env, upgrade.ReasonInternal, "exec executor not configured")
+		return
+	}
+	var act ExecCmdAction
+	if err := json.Unmarshal(env.Payload, &act); err != nil {
+		r.replyError(env, upgrade.ReasonInternal, "decode ExecCmdAction: "+err.Error())
+		return
+	}
+	go func() {
+		if err := r.exec.Execute(r.ctx, env.TaskID, act); err != nil {
+			r.log.Debug("exec execute returned error", zap.String("task_id", env.TaskID), zap.Error(err))
 		}
 	}()
 }
@@ -339,4 +358,9 @@ func decodeEnvelope(payload []byte) (Envelope, error) {
 		return Envelope{}, errors.New("envelope.kind missing")
 	}
 	return env, nil
+}
+
+// ExecRunner 是 exec_cmd 动作的执行器接口。
+type ExecRunner interface {
+	Execute(ctx context.Context, taskID string, action ExecCmdAction) error
 }

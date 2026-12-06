@@ -86,6 +86,8 @@ func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 		return executeRunArtifact(runCtx, cfg, dataDir, task, client, agentID, log)
 	case "package_install":
 		return executePackageInstall(runCtx, cfg, task)
+	case "file_pull":
+		return executeFilePull(runCtx, dataDir, task, client, agentID, log)
 	default:
 		return OpsReport{Status: "failed", Message: "unsupported action: " + task.Action}, false
 	}
@@ -261,6 +263,43 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 	log.Info("run_artifact finished", zap.String("status", status),
 		zap.Int("exit_code", execResult.ExitCode))
 	return OpsReport{Status: status, Message: message, Result: result}, false
+}
+
+func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client, agentID uint64,
+	log *zap.Logger,
+) (OpsReport, bool) {
+	var payload struct {
+		LocalPath string `json:"local_path"`
+		MaxSize   int64  `json:"max_size"`
+		Source    string `json:"source"`
+	}
+	if err := json.Unmarshal(task.Payload, &payload); err != nil || strings.TrimSpace(payload.LocalPath) == "" {
+		return failed("invalid file_pull payload (local_path required)")
+	}
+	file, err := os.Open(payload.LocalPath)
+	if err != nil {
+		return failed("open local file: " + err.Error())
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return failed("local path is not a regular file")
+	}
+	if payload.MaxSize > 0 && info.Size() > payload.MaxSize {
+		return failed("local file exceeds max_size")
+	}
+	name := payload.Source
+	if name == "" {
+		name = filepath.Base(payload.LocalPath)
+	}
+	artifact, err := client.UploadArtifact(ctx, agentID, name, filepath.Base(payload.LocalPath), file, info.Size())
+	if err != nil {
+		return failed("upload artifact: " + err.Error())
+	}
+	result, _ := json.Marshal(map[string]any{"status": "ok", "artifact_id": artifact.ID,
+		"md5": artifact.MD5, "size": artifact.Size})
+	log.Info("file_pull uploaded", zap.String("path", payload.LocalPath), zap.Uint64("artifact_id", artifact.ID))
+	return OpsReport{Status: "success", Message: "file uploaded", Result: result}, false
 }
 
 func executePackageInstall(ctx context.Context, cfg config.ControlPlaneConfig,

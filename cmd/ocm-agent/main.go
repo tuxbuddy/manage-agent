@@ -335,6 +335,7 @@ func connectionSupervisor(
 			Upgrader:       upgrader,
 			Puller:         puller,
 			Runner:         runner,
+			Exec:           action.NewExecExecutor(upRep, log),
 			Reporter:       upRep,
 			FileReporter:   fpRep,
 			RunnerReporter: rnRep,

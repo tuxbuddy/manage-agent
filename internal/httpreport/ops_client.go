@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 )
 
@@ -121,4 +122,64 @@ func (c *Client) DownloadArtifact(ctx context.Context, agentID, artifactID uint6
 	}
 	_, err = io.Copy(out, resp.Body)
 	return err
+}
+
+// UploadedArtifact 是 agent 上传到物料 CAS 的结果。
+type UploadedArtifact struct {
+	ID     uint64 `json:"id"`
+	MD5    string `json:"md5"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// UploadArtifact 把本地文件上传到控制面物料 CAS（file_pull 动作）。
+func (c *Client) UploadArtifact(ctx context.Context, agentID uint64, name, filename string,
+	reader io.Reader, size int64,
+) (*UploadedArtifact, error) {
+	pr, pw := io.Pipe()
+	writer := multipart.NewWriter(pw)
+	go func() {
+		part, err := writer.CreateFormFile("file", filename)
+		if err == nil {
+			_, err = io.Copy(part, reader)
+		}
+		if err == nil {
+			err = writer.WriteField("name", name)
+		}
+		_ = writer.Close()
+		_ = pw.CloseWithError(err)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.baseURL+fmt.Sprintf("/api/v1/agents/%d/artifacts", agentID), pr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.ContentLength = -1
+	if c.agentToken != "" {
+		req.Header.Set("X-Agent-Token", c.agentToken)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("upload artifact: unexpected response: %s", truncate(string(raw), 200))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
+		return nil, fmt.Errorf("upload artifact: %s", env.Message)
+	}
+	var payload struct {
+		Artifact UploadedArtifact `json:"artifact"`
+	}
+	if err := json.Unmarshal(env.Data, &payload); err != nil {
+		return nil, err
+	}
+	return &payload.Artifact, nil
 }
