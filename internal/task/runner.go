@@ -11,7 +11,7 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // Runner 执行从 Gateway 接收到的任务。

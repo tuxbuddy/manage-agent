@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"github.com/yi-nology/manage-agent/internal/data"
 	"go.uber.org/zap"
 	"io"
 	"net"
@@ -35,20 +34,29 @@ const (
 
 // Server 是接收本机插件推送数据的 Unix 域套接字服务器。
 // 服务器仅处理本机插件进程的连接，接收到的二进制负载会原样转交给 Reporter。
+// Reporter 是插件数据的出站通道：旧 TCP 模式由 data.Reporter 实现，
+// HTTP 模式由 httpreport.PluginReporter 实现。
+type Reporter interface {
+	Report(data []byte, taskID uint64) error
+}
+
 type Server struct {
 	Path     string
 	listener net.Listener
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
 	log      *zap.Logger
-	reporter *data.Reporter
+	reporter Reporter
 }
 
 // NewServer 构造一个尚未启动的 Server。
 // path 为套接字路径，log 为日志器，reporter 用于将接收到的原始字节上报到后端。
-func NewServer(path string, log *zap.Logger, reporter *data.Reporter) *Server {
+func NewServer(path string, log *zap.Logger, reporter Reporter) *Server {
 	return &Server{
 		Path:     path,
+		conns:    make(map[net.Conn]struct{}),
 		log:      log,
 		reporter: reporter,
 	}
@@ -105,6 +113,12 @@ func (s *Server) Stop() {
 	if s.listener != nil {
 		s.listener.Close()
 	}
+	// 关闭所有已接受的连接，让阻塞在 ReadFull 的 handleConn 退出。
+	s.mu.Lock()
+	for conn := range s.conns {
+		_ = conn.Close()
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
 	os.Remove(s.Path)
 	s.log.Info("Unix socket server stopped")
@@ -126,6 +140,9 @@ func (s *Server) acceptLoop(ctx context.Context) {
 				continue
 			}
 		}
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
 		s.wg.Add(1)
 		go s.handleConn(ctx, conn)
 	}
@@ -136,7 +153,12 @@ func (s *Server) acceptLoop(ctx context.Context) {
 // 报文长度非法（0 或 > MaxMessageLen）或 ctx 取消时返回。
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer s.wg.Done()
-	defer conn.Close()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
 
 	for {
 		select {

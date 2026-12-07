@@ -19,8 +19,9 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 type configPushPayload struct {
@@ -60,7 +61,7 @@ var packageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+@/-]*$`)
 // executeOpsTask 执行一个运维目标。restartAfter=true 表示报告成功后应退出进程，
 // 由 systemd / supervisor 拉起。
 func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+	task OpsTask, client *Client, agentID uint64, log *zap.Logger, plugins PluginController,
 ) (OpsReport, bool) {
 	timeout := time.Duration(task.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -88,9 +89,226 @@ func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 		return executePackageInstall(runCtx, cfg, task)
 	case "file_pull":
 		return executeFilePull(runCtx, dataDir, task, client, agentID, log)
+	case "plugin_action":
+		return executePluginAction(ctx, cfg, dataDir, task, client, agentID, plugins, log)
 	default:
 		return OpsReport{Status: "failed", Message: "unsupported action: " + task.Action}, false
 	}
+}
+
+type pluginActionPayload struct {
+	Plugin     string `json:"plugin"`
+	Action     string `json:"action"`
+	ArtifactID uint64 `json:"artifact_id"`
+	URL        string `json:"url"`
+	SHA256     string `json:"sha256"`
+	Filename   string `json:"filename"`
+	Config     string `json:"config"`
+	Enable     bool   `json:"enable"`
+}
+
+var pluginNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// executePluginAction 是新增的插件管理控制面契约：
+// list/status/run/stop/enable/disable/install/uninstall。
+// 默认关闭，需显式设置 control_plane.allow_plugin_management。
+func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
+	task OpsTask, client *Client, agentID uint64, plugins PluginController, log *zap.Logger,
+) (OpsReport, bool) {
+	if plugins == nil {
+		return failed("plugin manager is not available (no plugin config directory)")
+	}
+	if !cfg.AllowPluginManagement {
+		return failed("plugin management is disabled by control_plane.allow_plugin_management")
+	}
+	var payload pluginActionPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid plugin_action payload: " + err.Error())
+	}
+	action := strings.TrimSpace(payload.Action)
+	name := strings.TrimSpace(payload.Plugin)
+	if action == "" {
+		return failed("plugin_action requires action")
+	}
+	if action != "list" && action != "status" && name == "" {
+		return failed("plugin_action requires plugin")
+	}
+	if action == "install" || action == "uninstall" {
+		if !pluginNamePattern.MatchString(name) {
+			return failed("invalid plugin name")
+		}
+	}
+	switch action {
+	case "list", "status":
+	case "install":
+		return executePluginInstall(ctx, cfg, dataDir, name, payload, client, agentID, log)
+	case "uninstall":
+		return executePluginUninstall(cfg, dataDir, name)
+	case "run":
+		if err := plugins.RunNow(name); err != nil {
+			return failed(err.Error())
+		}
+	case "stop":
+		if err := plugins.StopNow(name); err != nil {
+			return failed(err.Error())
+		}
+	case "enable":
+		if err := plugins.SetEnabled(name, true); err != nil {
+			return failed(err.Error())
+		}
+	case "disable":
+		if err := plugins.SetEnabled(name, false); err != nil {
+			return failed(err.Error())
+		}
+	default:
+		return failed("unsupported plugin action: " + action)
+	}
+	snapshot := plugins.Snapshot()
+	result, err := json.Marshal(map[string]any{"plugins": snapshot})
+	if err != nil {
+		return failed("encode plugin snapshot: " + err.Error())
+	}
+	return OpsReport{Status: "success", Message: "plugin action " + action + " completed",
+		Result: result}, false
+}
+
+// executePluginInstall 从控制面 artifact 下载插件可执行文件，写入插件配置目录，
+// 由调用方在回报后重启 agent 让插件管理器重新加载。
+func executePluginInstall(ctx context.Context, cfg config.ControlPlaneConfig, dataDir, name string,
+	payload pluginActionPayload, client *Client, agentID uint64, log *zap.Logger,
+) (OpsReport, bool) {
+	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
+		return failed("plugins_conf_dir is not configured")
+	}
+	if strings.TrimSpace(payload.Config) == "" {
+		return failed("plugin install requires config (YAML)")
+	}
+	if payload.ArtifactID == 0 && strings.TrimSpace(payload.URL) == "" {
+		return failed("plugin install requires artifact_id or url")
+	}
+	filename := strings.TrimSpace(payload.Filename)
+	if filename == "" {
+		filename = name + ".bin"
+	}
+	filename = filepath.Base(filename)
+	if filename == "" || filename == "." || filename == ".." {
+		return failed("invalid plugin filename")
+	}
+	workDir := filepath.Join(dataDir, "plugins")
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		return failed("create plugin workdir: " + err.Error())
+	}
+	tmp, err := os.CreateTemp(workDir, ".download-*")
+	if err != nil {
+		return failed("create download file: " + err.Error())
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+	if err := downloadTaskArtifact(ctx, client, agentID, payload.ArtifactID, payload.URL, tmpPath); err != nil {
+		return failed("download plugin artifact: " + err.Error())
+	}
+	if err := verifySHA256(tmpPath, payload.SHA256); err != nil {
+		return failed(err.Error())
+	}
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		return failed("create plugin bin dir: " + err.Error())
+	}
+	target := filepath.Join(binDir, filename)
+	if err := copyFile(tmpPath, target, 0o755); err != nil {
+		return failed("install plugin binary: " + err.Error())
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		return failed("chmod plugin binary: " + err.Error())
+	}
+	configPath := filepath.Join(cfg.PluginsConfDir, name+".yaml")
+	if err := writeInstalledPluginConfig(configPath, name, target, payload.Config, payload.Enable); err != nil {
+		return failed("write plugin config: " + err.Error())
+	}
+	log.Info("plugin installed", zap.String("plugin", name), zap.String("binary", target))
+	result, _ := json.Marshal(map[string]any{
+		"installed": name, "binary": target, "config": configPath, "restart": true,
+	})
+	return OpsReport{Status: "success", Message: "plugin installed; restarting agent",
+		Result: result}, true
+}
+
+// writeInstalledPluginConfig 用 YAML 节点方式写入/覆盖 name、exec_path、enable（以及缺失的 cron）。
+func writeInstalledPluginConfig(path, name, execPath, raw string, enable bool) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return err
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return fmt.Errorf("plugin config must be a YAML mapping")
+	}
+	mapping := doc.Content[0]
+	setYAML := func(key, value string, tag string) {
+		node := &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value}
+		for index := 0; index+1 < len(mapping.Content); index += 2 {
+			if mapping.Content[index].Value == key {
+				mapping.Content[index+1] = node
+				return
+			}
+		}
+		mapping.Content = append(mapping.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, node)
+	}
+	setYAML("name", name, "!!str")
+	setYAML("exec_path", execPath, "!!str")
+	if enable {
+		setYAML("enable", "true", "!!bool")
+	} else {
+		setYAML("enable", "false", "!!bool")
+	}
+	hasCron := false
+	for index := 0; index+1 < len(mapping.Content); index += 2 {
+		if mapping.Content[index].Value == "cron" {
+			hasCron = true
+			break
+		}
+	}
+	if !hasCron {
+		setYAML("cron", "0 */5 * * * *", "!!str")
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0o644)
+}
+
+// executePluginUninstall 删除插件 YAML 与受管二进制。
+func executePluginUninstall(cfg config.ControlPlaneConfig, dataDir, name string) (OpsReport, bool) {
+	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
+		return failed("plugins_conf_dir is not configured")
+	}
+	configPath := filepath.Join(cfg.PluginsConfDir, name+".yaml")
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return failed("plugin config not found: " + err.Error())
+	}
+	var meta struct {
+		ExecPath string `yaml:"exec_path"`
+	}
+	_ = yaml.Unmarshal(data, &meta)
+	if err := os.Remove(configPath); err != nil {
+		return failed("remove plugin config: " + err.Error())
+	}
+	binRoot := filepath.Join(dataDir, "plugins", "bin")
+	if meta.ExecPath != "" {
+		absolute, err := filepath.Abs(meta.ExecPath)
+		if err == nil && strings.HasPrefix(absolute, binRoot) {
+			_ = os.Remove(absolute)
+		}
+	}
+	result, _ := json.Marshal(map[string]any{"uninstalled": name, "restart": true})
+	return OpsReport{Status: "success", Message: "plugin uninstalled; restarting agent",
+		Result: result}, true
 }
 
 func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,

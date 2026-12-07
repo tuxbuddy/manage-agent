@@ -8,9 +8,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	dc "github.com/yi-nology/manage-agent/internal/datachan/server"
-	"github.com/yi-nology/manage-agent/internal/plugin"
-	"github.com/yi-nology/manage-agent/internal/protect"
+	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/plugin"
+	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"io"
 	"os"
 	"os/signal"
@@ -23,21 +23,21 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
-	"github.com/yi-nology/manage-agent/internal/action"
-	"github.com/yi-nology/manage-agent/internal/agentlog"
-	"github.com/yi-nology/manage-agent/internal/cgroup"
-	"github.com/yi-nology/manage-agent/internal/command"
-	"github.com/yi-nology/manage-agent/internal/config"
-	"github.com/yi-nology/manage-agent/internal/connector"
-	"github.com/yi-nology/manage-agent/internal/data"
-	"github.com/yi-nology/manage-agent/internal/filepull"
-	"github.com/yi-nology/manage-agent/internal/fingerprint"
-	"github.com/yi-nology/manage-agent/internal/heartbeat"
-	"github.com/yi-nology/manage-agent/internal/httpreport"
-	"github.com/yi-nology/manage-agent/internal/identity"
-	"github.com/yi-nology/manage-agent/internal/register"
-	"github.com/yi-nology/manage-agent/internal/taskrunner"
-	"github.com/yi-nology/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/action"
+	"github.com/tuxbuddy/manage-agent/internal/agentlog"
+	"github.com/tuxbuddy/manage-agent/internal/cgroup"
+	"github.com/tuxbuddy/manage-agent/internal/command"
+	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/data"
+	"github.com/tuxbuddy/manage-agent/internal/filepull"
+	"github.com/tuxbuddy/manage-agent/internal/fingerprint"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
+	"github.com/tuxbuddy/manage-agent/internal/httpreport"
+	"github.com/tuxbuddy/manage-agent/internal/identity"
+	"github.com/tuxbuddy/manage-agent/internal/register"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 const (
@@ -138,11 +138,22 @@ func run() error {
 	}()
 
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
+	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {
 		log.Info("HTTP control-plane reporter enabled",
 			zap.String("base_url", cfg.ControlPlane.BaseURL),
 			zap.Bool("apply_repositories", cfg.ControlPlane.ApplyRepositories))
-		return httpreport.Run(quit, cfg.ControlPlane, cfg.DataDir, version.Version, log)
+		var pluginManager *plugin.Manager
+		if pm, pmErr := plugin.NewPluginManager(cfg, log); pmErr != nil {
+			log.Info("plugin manager not started", zap.Error(pmErr))
+		} else {
+			pluginManager = pm
+			pluginManager.Start()
+			defer pluginManager.Stop()
+		}
+		controlPlane := cfg.ControlPlane
+		controlPlane.PluginsConfDir = cfg.PluginsConfDir
+		return httpreport.Run(quit, controlPlane, cfg.DataDir, version.Version, log, pluginManager)
 	}
 
 	// 连接到网关。

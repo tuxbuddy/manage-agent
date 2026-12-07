@@ -6,9 +6,9 @@ import (
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/dpkg"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/osinfo"
-	rpmpkg "github.com/yi-nology/manage-agent/plugins/sysinfo-collector/rpm"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/dpkg"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
+	rpmpkg "github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/rpm"
 )
 
 // packageQuery 表示可用于列出本机已安装软件包的查询命令。

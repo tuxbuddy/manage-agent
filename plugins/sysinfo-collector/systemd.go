@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // GetSystemd 获取systemd版本以及所有服务名称和状态

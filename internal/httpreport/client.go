@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 const requestTimeout = 30 * time.Second
@@ -215,6 +215,46 @@ func (c *Client) Ack(ctx context.Context, agentID, distributionID uint64, status
 		"status":  status,
 		"message": message,
 	}, nil, nil)
+}
+
+// UploadPluginData 把插件原始（已 zlib 压缩的 PluginData）上报到控制面。
+func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []byte) error {
+	if len(data) == 0 {
+		return errors.New("empty plugin payload")
+	}
+	path := fmt.Sprintf("/api/v1/agents/%d/plugin-data", agentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if c.agentToken != "" {
+		req.Header.Set("X-Agent-Token", c.agentToken)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	var env envelope
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return fmt.Errorf("upload plugin data: unexpected response (HTTP %d): %s",
+				resp.StatusCode, truncate(string(raw), 200))
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
+		message := env.Message
+		if message == "" {
+			message = resp.Status
+		}
+		return fmt.Errorf("upload plugin data: %s", message)
+	}
+	return nil
 }
 
 type envelope struct {

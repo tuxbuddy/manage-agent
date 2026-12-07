@@ -1,4 +1,4 @@
-module github.com/yi-nology/manage-agent/plugins/sysinfo-collector
+module github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector
 
 go 1.25.9
 
@@ -6,7 +6,7 @@ require (
 	gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol v0.0.0-20260612085435-10fa3415a2cc
 	github.com/go-ini/ini v1.67.0
 	github.com/shirou/gopsutil/v3 v3.24.3
-	github.com/yi-nology/manage-agent/plugins/sdk v0.0.0
+	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
 )
 
 require (
@@ -21,4 +21,4 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 )
 
-replace github.com/yi-nology/manage-agent/plugins/sdk => ../sdk
+replace github.com/tuxbuddy/manage-agent/plugins/sdk => ../sdk

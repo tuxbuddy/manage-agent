@@ -11,7 +11,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 func TestExecuteCommandSuccess(t *testing.T) {

@@ -14,8 +14,8 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
-	"github.com/yi-nology/manage-agent/internal/command"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/command"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // integFW 是与 _test.go 中 fakeFW 等价的内存桩；这里声明为黑盒包测，

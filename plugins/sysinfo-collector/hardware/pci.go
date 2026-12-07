@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // getPCI 调用 lspci 列出 PCI 设备，每行解析为

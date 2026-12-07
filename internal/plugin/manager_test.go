@@ -5,13 +5,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 // writePluginYAML 在指定目录下写入一个插件 yaml 文件。
@@ -340,6 +341,75 @@ func TestRunningPlugin_Stop_KillsScriptPlugins(t *testing.T) {
 				t.Fatalf("doneCh should be closed after Stop")
 			}
 		})
+	}
+}
+
+func TestManagerPluginControl(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	execPath := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(execPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+	yamlContent := `name: demo
+version: v1.0.0
+description: demo plugin
+cron: "*/5 * * * * *"
+exec_path: ` + execPath + `
+timeout: 30
+enable: true
+run_on_boot: false
+`
+	writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	snapshot := mgr.Snapshot()
+	if len(snapshot) != 1 || !snapshot[0].Enabled || snapshot[0].Status != "idle" ||
+		snapshot[0].Description != "demo plugin" {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+
+	if err := mgr.SetEnabled("demo", false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(confDir, "demo.yaml"))
+	if err != nil || !strings.Contains(string(data), "enable: false") {
+		t.Fatalf("yaml after disable = %q err %v", data, err)
+	}
+	if len(mgr.Plugins) != 0 || mgr.Snapshot()[0].Status != "disabled" {
+		t.Fatalf("plugin still enabled: %+v", mgr.Snapshot())
+	}
+	if err := mgr.SetEnabled("demo", true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if len(mgr.Plugins) != 1 || !mgr.Snapshot()[0].Enabled {
+		t.Fatalf("plugin not re-enabled: %+v", mgr.Snapshot())
+	}
+
+	if err := mgr.RunNow("demo"); err != nil {
+		t.Fatalf("run now: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snapshot = mgr.Snapshot()
+		if snapshot[0].LastExitCode != nil {
+			if *snapshot[0].LastExitCode != 0 {
+				t.Fatalf("plugin exit code = %d", *snapshot[0].LastExitCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("plugin exit not recorded")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := mgr.StopNow("demo"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := mgr.SetEnabled("missing", true); err == nil {
+		t.Fatal("enabled missing plugin")
 	}
 }
 

@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 func TestOpsClientInventoryMetricsAndArtifact(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
-	"github.com/yi-nology/manage-agent/internal/agentlog"
+	"github.com/tuxbuddy/manage-agent/internal/agentlog"
 )
 
 // osExit 在生产中等价于 os.Exit；测试时可被覆盖以观察 RESTART 路径而不真退进程。

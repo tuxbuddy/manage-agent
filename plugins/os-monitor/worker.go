@@ -7,10 +7,10 @@ import (
 	"github.com/robfig/cron/v3"
 
 	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/logger"
-	"github.com/yi-nology/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/logger"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 const (

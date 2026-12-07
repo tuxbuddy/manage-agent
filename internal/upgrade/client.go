@@ -27,7 +27,7 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	filepb "gitee.com/OpenCloudOS/ocmanager/tms/proto/file"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // ChunkSize 是每次 ArtifactChunkReq 请求的字节数。

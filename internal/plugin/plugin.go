@@ -18,15 +18,18 @@ func isFileExist(path string) bool {
 
 // Plugin 插件配置
 type Plugin struct {
-	Name      string `json:"name" yaml:"name" toml:"name"`
-	Version   string `json:"version" yaml:"version" toml:"version"`
-	Cron      string `json:"cron" yaml:"cron" toml:"cron"`
-	ExecPath  string `json:"exec_path" yaml:"exec_path" toml:"exec_path"`
-	Args      string `json:"args" yaml:"args" toml:"args"`
-	Timeout   int    `json:"timeout" yaml:"timeout" toml:"timeout"`
-	Enable    bool   `json:"enable" yaml:"enable" toml:"enable"`
-	RunOnBoot bool   `json:"run_on_boot" yaml:"run_on_boot" toml:"run_on_boot"`
-	log       *zap.Logger
+	Name        string `json:"name" yaml:"name" toml:"name"`
+	Version     string `json:"version" yaml:"version" toml:"version"`
+	Cron        string `json:"cron" yaml:"cron" toml:"cron"`
+	ExecPath    string `json:"exec_path" yaml:"exec_path" toml:"exec_path"`
+	Args        string `json:"args" yaml:"args" toml:"args"`
+	Timeout     int    `json:"timeout" yaml:"timeout" toml:"timeout"`
+	Enable      bool   `json:"enable" yaml:"enable" toml:"enable"`
+	RunOnBoot   bool   `json:"run_on_boot" yaml:"run_on_boot" toml:"run_on_boot"`
+	Description string `json:"description" yaml:"description" toml:"description"`
+	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
+	SourcePath string `json:"-" yaml:"-" toml:"-"`
+	log        *zap.Logger
 }
 
 // Validate 插件配置校验

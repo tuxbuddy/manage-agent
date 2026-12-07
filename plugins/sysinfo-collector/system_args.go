@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // isPrintableSysctlValue 判断 sysctl 的 key 或 value 是否为可安全上报的字符串。

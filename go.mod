@@ -1,4 +1,4 @@
-module github.com/yi-nology/manage-agent
+module github.com/tuxbuddy/manage-agent
 
 go 1.25.0
 

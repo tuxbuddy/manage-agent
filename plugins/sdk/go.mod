@@ -1,4 +1,4 @@
-module github.com/yi-nology/manage-agent/plugins/sdk
+module github.com/tuxbuddy/manage-agent/plugins/sdk
 
 go 1.25.9
 

@@ -7,6 +7,9 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"time"
+
+	"github.com/tuxbuddy/manage-agent/internal/plugin"
 )
 
 // OpsTask 是控制面下发的运维目标。
@@ -59,9 +62,27 @@ type InventoryPatch struct {
 }
 
 type InventoryPlugin struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Status  string `json:"status"`
+	Name         string     `json:"name"`
+	Version      string     `json:"version"`
+	Status       string     `json:"status"`
+	Enabled      bool       `json:"enabled"`
+	Cron         string     `json:"cron,omitempty"`
+	RunOnBoot    bool       `json:"run_on_boot,omitempty"`
+	Description  string     `json:"description,omitempty"`
+	Running      bool       `json:"running"`
+	PID          int        `json:"pid,omitempty"`
+	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
+	LastExitCode *int       `json:"last_exit_code,omitempty"`
+	LastMessage  string     `json:"last_message,omitempty"`
+}
+
+// PluginController 是 httpreport 需要的插件管理能力，由 internal/plugin.Manager 实现。
+// 用接口声明便于测试替换，也避免 httpreport 依赖插件实现细节。
+type PluginController interface {
+	Snapshot() []plugin.Status
+	RunNow(name string) error
+	StopNow(name string) error
+	SetEnabled(name string, enabled bool) error
 }
 
 type InventorySystemArg struct {

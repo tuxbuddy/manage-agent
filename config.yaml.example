@@ -67,6 +67,9 @@ control_plane:
   allow_upgrade: false
   allow_restart: false
   allow_package_install: false
+  allow_plugin_management: false
+  # 插件数据 Unix socket（与插件 SDK 默认路径一致）；HTTP 模式下由 agent 监听
+  plugin_socket: "/opt/ocm-agent/var/chan.sock"
   # 指标 / 清单
   enable_metrics: false
   metrics_interval_sec: 60

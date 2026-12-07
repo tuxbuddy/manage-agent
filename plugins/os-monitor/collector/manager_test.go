@@ -3,7 +3,7 @@ package collector
 import (
 	"testing"
 
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 )
 
 // makeCfg 构造一个所有 Interval 都为 0 的基础配置，再由测试函数按需打开。

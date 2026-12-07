@@ -6,7 +6,7 @@
 
 ## 迁移说明（从 ocm-agent 到 manage-agent）
 
-- **已改名**：Go module 为 `github.com/yi-nology/manage-agent`；子模块为 `.../plugins/{sdk,os-monitor,sysinfo-collector}`，插件通过 `replace ... => ../sdk` 引用本地 sdk。
+- **已改名**：Go module 为 `github.com/tuxbuddy/manage-agent`；子模块为 `.../plugins/{sdk,os-monitor,sysinfo-collector}`，插件通过 `replace ... => ../sdk` 引用本地 sdk。
 - **刻意保留的运行时标识**：二进制名 `ocm-agent`、安装目录 `/opt/ocm-agent`、systemd 单元 `ocm-agent.service`、配置路径与 `/opt/ocm-agent/data` 数据目录。这些标识与现有控制面的安装包、升级流程、监控项绑定，改名会破坏存量节点的升级路径；如需统一为 `manage-agent`，建议与 `manage-service` 的 agent 接入协议改造一起做（见下文）。
 - **跨仓协议依赖**：仍引用 `gitee.com/OpenCloudOS/ocmanager/tms/{pkg,proto}` 与 `.../manager/backend/protocol`（帧协议、任务 proto、指标 proto）。协议重新归位属于第二阶段：控制面侧先实现 agent 接入，再同步替换这两处依赖。
 - **与旧仓库的差异**：本仓包含多发行版适配（Debian 系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建），改动明细见 `docs/deployment.md` 与 git 历史。
@@ -235,7 +235,13 @@ control_plane:
   enable_inventory: true        # 启动时与每 6h 上报软件包/系统参数清单
   inventory_interval_sec: 21600
   artifact_dir: ""              # 缺省 <data_dir>/artifacts
+  allow_plugin_management: false # 允许控制面 plugin_action 启停/安装插件
+  plugin_socket: "/opt/ocm-agent/var/chan.sock" # 插件 SDK 数据入口
 ```
+
+插件数据：HTTP 模式会在 `plugin_socket` 启动 Unix socket，接收 `sysinfo_collector` / `os_monitor`
+等插件的原始 `PluginData`，并通过 `POST /api/v1/agents/:id/plugin-data` 上报；服务端保留
+字符串型系统信息（硬件/内核模块/sysctl/用户等），数值型同时进入指标库。
 
 安全边界：
 - 运维动作默认关闭，逐项显式开启；

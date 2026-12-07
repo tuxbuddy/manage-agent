@@ -68,6 +68,15 @@ type ControlPlaneConfig struct {
 	AllowRestart bool `yaml:"allow_restart" json:"allow_restart,omitempty"`
 	// AllowPackageInstall 允许 package_install 动作（dnf/apt）。
 	AllowPackageInstall bool `yaml:"allow_package_install" json:"allow_package_install,omitempty"`
+	// AllowPluginManagement 允许 plugin_action 动作（插件查询/运行/停止/启停/安装/卸载并回写 YAML）。
+	// 修改本地插件配置属于高危能力，默认关闭。
+	AllowPluginManagement bool `yaml:"allow_plugin_management" json:"allow_plugin_management,omitempty"`
+	// PluginsConfDir 是插件 YAML 配置目录；HTTP 模式安装/卸载插件时需要。
+	// 启动时由全局 plugins_conf_dir 注入。
+	PluginsConfDir string `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
+	// PluginSocket 是 HTTP 模式下接收本机插件数据的 Unix socket；缺省
+	// /opt/ocm-agent/var/chan.sock（与插件 SDK 的默认路径一致）。
+	PluginSocket string `yaml:"plugin_socket" json:"plugin_socket,omitempty"`
 	// EnableMetrics 开启内置指标采集与上报。
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
 	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。

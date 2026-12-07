@@ -2,18 +2,20 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go.uber.org/zap"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/robfig/cron/v3"
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -30,14 +32,46 @@ type RunningPlugin struct {
 	log    *zap.Logger
 }
 
+// RunRecord 记录插件最近一次执行的结果，供清单/控制面查询。
+type RunRecord struct {
+	LastRunAt    time.Time  `json:"last_run_at,omitempty"`
+	LastExitAt   time.Time  `json:"last_exit_at,omitempty"`
+	LastExitCode *int       `json:"last_exit_code,omitempty"`
+	LastMessage  string     `json:"last_message,omitempty"`
+}
+
+// Status 是插件的只读快照：配置 + 运行状态 + 最近一次执行结果。
+type Status struct {
+	Name         string     `json:"name"`
+	Version      string     `json:"version"`
+	Description  string     `json:"description"`
+	Cron         string     `json:"cron"`
+	Timeout      int        `json:"timeout"`
+	Enabled      bool       `json:"enabled"`
+	RunOnBoot    bool       `json:"run_on_boot"`
+	Status       string     `json:"status"`
+	Running      bool       `json:"running"`
+	PID          int        `json:"pid,omitempty"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
+	LastExitCode *int       `json:"last_exit_code,omitempty"`
+	LastMessage  string     `json:"last_message,omitempty"`
+}
+
 // Manager 是插件管理器，负责加载插件配置、按 cron 调度拉起插件进程、
 // 并跟踪运行中的插件以便进行超时/退出回收。
 type Manager struct {
+	// Plugins 是已启用的插件，保持与旧行为一致；AllPlugins 包含禁用的插件，供清单/控制面展示。
 	Plugins        map[string]*Plugin
+	AllPlugins     map[string]*Plugin
 	Cron           *cron.Cron
 	Lock           sync.Mutex
 	RunningPlugins map[string]*RunningPlugin
 
+	entryIDs    map[string]cron.EntryID
+	recordMu    sync.Mutex
+	records     map[string]RunRecord
+	started     bool
 	innerCancel context.CancelFunc
 	log         *zap.Logger
 }
@@ -49,8 +83,11 @@ type Manager struct {
 func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) {
 	pluginManager := &Manager{
 		Plugins:        make(map[string]*Plugin),
+		AllPlugins:     make(map[string]*Plugin),
 		Cron:           cron.New(cron.WithParser(cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.DowOptional))),
 		RunningPlugins: make(map[string]*RunningPlugin),
+		entryIDs:       make(map[string]cron.EntryID),
+		records:        make(map[string]RunRecord),
 		log:            log,
 	}
 	files, err := os.ReadDir(config.PluginsConfDir)
@@ -73,16 +110,18 @@ func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) 
 			log.Error("plugin unmarshal failed", zap.String("plugin", plugin.Name), zap.Error(err))
 			continue
 		}
+		plugin.SourcePath = filePath
 
 		if err := plugin.Validate(); err != nil {
 			log.Error("validate plugin failed", zap.String("plugin", plugin.Name), zap.Error(err))
 			continue
 		}
 
-		_, ok := pluginManager.Plugins[plugin.Name]
+		_, ok := pluginManager.AllPlugins[plugin.Name]
 		if ok {
 			return nil, fmt.Errorf("plugin %s already exists", plugin.Name)
 		}
+		pluginManager.AllPlugins[plugin.Name] = plugin
 
 		if plugin.RunOnBoot {
 			rp, err := pluginManager.RunPlugin(plugin)
@@ -96,9 +135,8 @@ func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) 
 		if !plugin.Enable {
 			log.Info("Plugin is not enabled, skipping", zap.String("plugin", plugin.Name))
 			continue
-		} else {
-			log.Info("Loaded plugin", zap.String("plugin", plugin.Name), zap.String("cron", plugin.Cron), zap.Bool("enable", plugin.Enable), zap.Bool("run_on_boot", plugin.RunOnBoot))
 		}
+		log.Info("Loaded plugin", zap.String("plugin", plugin.Name), zap.String("cron", plugin.Cron), zap.Bool("enable", plugin.Enable), zap.Bool("run_on_boot", plugin.RunOnBoot))
 		pluginManager.Plugins[plugin.Name] = plugin
 	}
 	return pluginManager, nil
@@ -109,46 +147,236 @@ func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) 
 // 对于常驻进程（timeout < 0）如果已在运行则不重复拉起；
 // 其他插件在本轮调度前会先尝试停止上一轮实例。
 func (m *Manager) Start() {
-	// 添加所有插件的cron任务
+	// 添加所有已启用插件的cron任务
+	m.Lock.Lock()
 	for _, plugin := range m.Plugins {
-		_, err := m.Cron.AddFunc(plugin.Cron, func() {
-			// 跑起来之前先检查一次是否有插件运行
-			m.Lock.Lock()
-			defer m.Lock.Unlock()
-			rp, ok := m.RunningPlugins[plugin.Name]
-			if ok && rp.Plugin.Timeout < 0 { // 如果有正在执行的，且他的timeout小于0（常驻进程），则不进行启动
-				m.log.Debug("Plugin is already running", zap.String("plugin", plugin.Name))
-				return
-			} else if ok {
-				err := rp.Stop()
-				if err != nil { // 停止失败，这次不再操作，留待下次继续尝试
-					m.log.Error("Failed to stop plugin", zap.String("plugin", plugin.Name), zap.Error(err))
-					return
-				}
-				delete(m.RunningPlugins, plugin.Name)
-			}
-
-			m.log.Info("Running plugin", zap.String("plugin", plugin.Name))
-			rp, err := m.RunPlugin(plugin) // 拉起插件进程，如果进程内部处理完毕，则自动回收
-			if err != nil {
-				m.log.Error("Failed to run plugin", zap.String("plugin", plugin.Name), zap.Error(err))
-				return
-			}
-
-			// 添加拉起的进程到runningPlugins中
-			m.RunningPlugins[plugin.Name] = rp
-		})
-		if err != nil {
-			m.log.Error("Failed to add plugin to cron", zap.String("plugin", plugin.Name), zap.Error(err))
+		if !plugin.Enable {
 			continue
 		}
+		if err := m.schedulePlugin(plugin); err != nil {
+			m.log.Error("Failed to add plugin to cron", zap.String("plugin", plugin.Name), zap.Error(err))
+		}
 	}
+	m.started = true
+	m.Lock.Unlock()
 
 	// 创建一个内部context, 用于收到信号时退出
 	ctxt, cancel := context.WithCancel(context.Background())
 	m.innerCancel = cancel
 	m.Cron.Start()
 	m.LaunchPluginMonitor(ctxt)
+}
+
+// schedulePlugin 注册插件的 cron 任务；调用方需持有 m.Lock。
+func (m *Manager) schedulePlugin(plugin *Plugin) error {
+	id, err := m.Cron.AddFunc(plugin.Cron, func() { m.runScheduled(plugin) })
+	if err != nil {
+		return err
+	}
+	m.entryIDs[plugin.Name] = id
+	return nil
+}
+
+// runScheduled 是 cron 回调：停止上一轮实例（常驻进程除外）后拉起新一轮。
+func (m *Manager) runScheduled(plugin *Plugin) {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	if !plugin.Enable {
+		return
+	}
+	rp, ok := m.RunningPlugins[plugin.Name]
+	if ok && rp.Plugin.Timeout < 0 { // 常驻进程仍在运行，不重复拉起
+		m.log.Debug("Plugin is already running", zap.String("plugin", plugin.Name))
+		return
+	}
+	if ok {
+		if err := rp.Stop(); err != nil {
+			m.log.Error("Failed to stop plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+			return
+		}
+		delete(m.RunningPlugins, plugin.Name)
+	}
+	m.log.Info("Running plugin", zap.String("plugin", plugin.Name))
+	rp, err := m.RunPlugin(plugin)
+	if err != nil {
+		m.log.Error("Failed to run plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+		return
+	}
+	m.RunningPlugins[plugin.Name] = rp
+}
+
+// RunNow 立即执行一次指定插件；常驻插件已在运行时返回错误。
+func (m *Manager) RunNow(name string) error {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	plugin, ok := m.AllPlugins[name]
+	if !ok {
+		return fmt.Errorf("plugin %s not found", name)
+	}
+	if rp, running := m.RunningPlugins[name]; running {
+		if rp.Plugin.Timeout < 0 {
+			return fmt.Errorf("plugin %s is already running", name)
+		}
+		if err := rp.Stop(); err != nil {
+			return err
+		}
+		delete(m.RunningPlugins, name)
+	}
+	rp, err := m.RunPlugin(plugin)
+	if err != nil {
+		return err
+	}
+	m.RunningPlugins[name] = rp
+	return nil
+}
+
+// StopNow 停止指定插件的当前运行实例；未运行时视为成功。
+func (m *Manager) StopNow(name string) error {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	rp, ok := m.RunningPlugins[name]
+	if !ok {
+		return nil
+	}
+	if err := rp.Stop(); err != nil {
+		return err
+	}
+	delete(m.RunningPlugins, name)
+	return nil
+}
+
+// SetEnabled 修改插件启用状态并回写配置文件；禁用时会移除 cron 任务并停止运行实例。
+func (m *Manager) SetEnabled(name string, enabled bool) error {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	plugin, ok := m.AllPlugins[name]
+	if !ok {
+		return fmt.Errorf("plugin %s not found", name)
+	}
+	if plugin.Enable == enabled {
+		return nil
+	}
+	if plugin.SourcePath == "" {
+		return fmt.Errorf("plugin %s has no source config file", name)
+	}
+	if err := persistEnabled(plugin.SourcePath, enabled); err != nil {
+		return fmt.Errorf("persist plugin config: %w", err)
+	}
+	plugin.Enable = enabled
+	if enabled {
+		m.Plugins[name] = plugin
+		if m.started {
+			if err := m.schedulePlugin(plugin); err != nil {
+				plugin.Enable = false
+				delete(m.Plugins, name)
+				_ = persistEnabled(plugin.SourcePath, false)
+				return fmt.Errorf("schedule plugin: %w", err)
+			}
+		}
+		return nil
+	}
+	delete(m.Plugins, name)
+	if id, ok := m.entryIDs[name]; ok {
+		m.Cron.Remove(id)
+		delete(m.entryIDs, name)
+	}
+	if rp, running := m.RunningPlugins[name]; running {
+		if err := rp.Stop(); err != nil {
+			return err
+		}
+		delete(m.RunningPlugins, name)
+	}
+	return nil
+}
+
+// Snapshot 返回全部插件（含禁用）的只读快照，按名称排序。
+func (m *Manager) Snapshot() []Status {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	all := m.AllPlugins
+	if len(all) == 0 {
+		all = m.Plugins
+	}
+	names := make([]string, 0, len(all))
+	for name := range all {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]Status, 0, len(names))
+	for _, name := range names {
+		plugin := all[name]
+		status := Status{
+			Name: plugin.Name, Version: plugin.Version, Description: plugin.Description,
+			Cron: plugin.Cron, Timeout: plugin.Timeout, Enabled: plugin.Enable,
+			RunOnBoot: plugin.RunOnBoot, Status: "idle",
+		}
+		if record, ok := m.records[name]; ok {
+			if !record.LastRunAt.IsZero() {
+				t := record.LastRunAt
+				status.LastRunAt = &t
+			}
+			status.LastExitCode = record.LastExitCode
+			status.LastMessage = record.LastMessage
+		}
+		if !plugin.Enable {
+			status.Status = "disabled"
+		}
+		if rp, ok := m.RunningPlugins[name]; ok {
+			status.Running = true
+			status.PID = rp.Pid
+			t := rp.StartTime
+			status.StartedAt = &t
+			status.Status = "running"
+		} else if status.LastExitCode != nil && *status.LastExitCode != 0 {
+			status.Status = "failed"
+		}
+		out = append(out, status)
+	}
+	return out
+}
+
+// persistEnabled 以 yaml.Node 方式仅更新 enable 字段，尽量保留原有注释与顺序。
+func persistEnabled(path string, enabled bool) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return fmt.Errorf("%s is not a yaml mapping", path)
+	}
+	mapping := doc.Content[0]
+	value := "false"
+	if enabled {
+		value = "true"
+	}
+	node := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: value}
+	replaced := false
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == "enable" {
+			mapping.Content[i+1] = node
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		mapping.Content = append(mapping.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enable"}, node)
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, info.Mode().Perm())
 }
 
 // LaunchPluginMonitor 在后台 goroutine 中以 1 秒为周期调用 CleanupRunningPlugins，
@@ -181,7 +409,9 @@ func (m *Manager) Stop() {
 		rp.Stop()
 	}
 
-	m.innerCancel()
+	if m.innerCancel != nil {
+		m.innerCancel()
+	}
 }
 
 // RunPlugin 在独立进程组中拉起插件子进程（Setpgid=true，
@@ -200,13 +430,52 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 
 	rp := &RunningPlugin{Plugin: plugin, Pid: cmd.Process.Pid, StartTime: startTime, Cmd: cmd,
 		doneCh: make(chan error), log: m.log}
+	m.recordStart(plugin.Name, startTime)
 
 	// 启动一个goroutine，等待返回，将error写入doneCh，用于回收进程
 	go func() {
-		rp.doneCh <- rp.Cmd.Wait()
+		err := rp.Cmd.Wait()
+		m.recordExit(plugin.Name, err)
+		rp.doneCh <- err
 		close(rp.doneCh)
 	}()
 	return rp, nil
+}
+
+func (m *Manager) recordStart(name string, at time.Time) {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	if m.records == nil {
+		m.records = make(map[string]RunRecord)
+	}
+	record := m.records[name]
+	record.LastRunAt = at
+	m.records[name] = record
+}
+
+func (m *Manager) recordExit(name string, err error) {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	if m.records == nil {
+		m.records = make(map[string]RunRecord)
+	}
+	record := m.records[name]
+	record.LastExitAt = time.Now()
+	if err == nil {
+		code := 0
+		record.LastExitCode = &code
+		record.LastMessage = "exited normally"
+	} else {
+		record.LastMessage = err.Error()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			record.LastExitCode = &code
+		} else {
+			record.LastExitCode = nil
+		}
+	}
+	m.records[name] = record
 }
 
 // StopPlugin 停止指定插件的当前运行实例。

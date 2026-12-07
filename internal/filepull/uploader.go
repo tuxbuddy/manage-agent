@@ -31,7 +31,7 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	filepb "gitee.com/OpenCloudOS/ocmanager/tms/proto/file"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // DefaultRequestTimeout 是单个上传帧往返的耗时上限。

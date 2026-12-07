@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // getBIOS 通过 `dmidecode --type bios` 解析 BIOS 厂商、版本与发布日期。

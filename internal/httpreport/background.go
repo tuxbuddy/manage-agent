@@ -7,14 +7,14 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 // exitProcess 便于测试替换。
 var exitProcess = func(code int) { os.Exit(code) }
 
 func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger,
+	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger, plugins PluginController,
 ) {
 	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
 	if interval < 3*time.Second {
@@ -35,7 +35,7 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			return
 		}
 		for _, task := range tasks {
-			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log)
+			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins)
 			if err := reportWithRetry(ctx, client, id, task.TargetID, report); err != nil {
 				log.Warn("report ops result failed", zap.Uint64("target_id", task.TargetID), zap.Error(err))
 			}
@@ -110,7 +110,7 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 }
 
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger,
+	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger, plugins PluginController,
 ) {
 	interval := time.Duration(cfg.InventoryIntervalSec) * time.Second
 	if interval < 5*time.Minute {
@@ -121,7 +121,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 		if id == 0 {
 			return
 		}
-		inventory := CollectInventory(dataDir)
+		inventory := CollectInventory(dataDir, plugins)
 		if err := client.UploadInventory(ctx, id, inventory); err != nil && ctx.Err() == nil {
 			log.Warn("upload inventory failed", zap.Error(err))
 		} else if ctx.Err() == nil {

@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // getCPU 通过 lscpu 采集 CPU 架构、套接口、核心、型号、各级 cache 等信息，

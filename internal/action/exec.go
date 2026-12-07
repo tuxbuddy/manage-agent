@@ -14,7 +14,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 // ExecCmdAction 是 task-manager 的 exec_cmd 载荷。

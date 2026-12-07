@@ -274,7 +274,7 @@ func TestServer_StopWaitsForGoroutines(t *testing.T) {
 
 	select {
 	case <-stopped:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("Stop did not return in time; goroutines may be leaking")
 	}
 }

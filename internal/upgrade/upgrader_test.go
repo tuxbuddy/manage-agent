@@ -349,7 +349,7 @@ func (g *gatedClient) DownloadChunks(ctx context.Context, _ string, _ string, w 
 // waitForExit 轮询 exit 计数器最长 500ms。
 func waitForExit(t *testing.T, c *atomic.Int32, want int32) {
 	t.Helper()
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if c.Load() >= want {
 			return

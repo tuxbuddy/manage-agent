@@ -14,7 +14,7 @@ import (
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
 	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
 	hbpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/heartbeat"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // Reporter 周期性地向心跳网关发送心跳。

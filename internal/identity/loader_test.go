@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yi-nology/manage-agent/internal/identity"
+	"github.com/tuxbuddy/manage-agent/internal/identity"
 )
 
 // writeCertWithCN 在 dir/client.crt 处写入一份自签名证书，其 Subject.CommonName 为 cn。

@@ -14,7 +14,7 @@ import (
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	assetpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/asset"
 	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	"github.com/yi-nology/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/connector"
 )
 
 // FrameConn 是 Register 需要从连接上收发帧的最小接口。

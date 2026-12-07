@@ -1,4 +1,5 @@
 .DS_Store
 *.log
-bin/
-data/
+/bin/
+/data/
+/plugins/sample/sample

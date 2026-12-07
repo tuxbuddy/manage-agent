@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // getBaseboard 通过 `dmidecode --type baseboard` 解析主板的厂商、型号、版本、序列号。

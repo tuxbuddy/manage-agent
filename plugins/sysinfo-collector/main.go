@@ -5,9 +5,9 @@ import (
 	"time"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sdk"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/hardware"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/osinfo"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/hardware"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
 )
 
 // 插件标识与版本号，用于上报数据时填充 PluginData 头部信息。

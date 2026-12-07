@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/osinfo"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
 )
 
 // 软件源配置的默认位置。

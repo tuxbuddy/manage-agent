@@ -8,8 +8,8 @@ import (
 	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 	"github.com/go-ini/ini"
 	"github.com/shirou/gopsutil/v3/host"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/osinfo"
-	"github.com/yi-nology/manage-agent/plugins/sysinfo-collector/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
+	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
 
 // SystemReleasePath 存放发行版名称的文件路径（如 CentOS/TencentOS 会提供）。

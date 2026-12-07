@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/logger"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/logger"
 )
 
 // setWorkingDir 将当前进程工作目录切换为可执行文件所在目录，

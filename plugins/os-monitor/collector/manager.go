@@ -1,16 +1,16 @@
 package collector
 
 import (
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/logger"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/logger"
 	"time"
 
 	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/cpu"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/disk"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/memory"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/net"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/collector/task"
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/cpu"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/disk"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/memory"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/net"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/task"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 )
 
 // Manager 是采集任务的统一调度入口，持有按配置启用的所有 ITask。

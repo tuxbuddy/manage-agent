@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/plugin"
 )
 
 func taskFor(action string, payload any) OpsTask {
@@ -28,7 +30,7 @@ func TestConfigPushAndFetch(t *testing.T) {
 	report, restart := executeOpsTask(context.Background(), cfg, t.TempDir(),
 		taskFor("config_push", configPushPayload{Files: []NodeConfigFile{
 			{Path: "/etc/demo.conf", Content: "hello", Mode: "0640"},
-		}}), nil, 0, zap.NewNop())
+		}}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "success" || restart {
 		t.Fatalf("push report = %+v restart=%v", report, restart)
 	}
@@ -38,7 +40,7 @@ func TestConfigPushAndFetch(t *testing.T) {
 	}
 
 	report, _ = executeOpsTask(context.Background(), cfg, t.TempDir(),
-		taskFor("config_fetch", configFetchPayload{Paths: []string{"/etc/demo.conf"}}), nil, 0, zap.NewNop())
+		taskFor("config_fetch", configFetchPayload{Paths: []string{"/etc/demo.conf"}}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "success" {
 		t.Fatalf("fetch report = %+v", report)
 	}
@@ -59,7 +61,7 @@ func TestConfigPushRejectsTraversal(t *testing.T) {
 	report, _ := executeOpsTask(context.Background(), cfg, t.TempDir(),
 		taskFor("config_push", configPushPayload{Files: []NodeConfigFile{
 			{Path: "/etc/../../secret", Content: "x"},
-		}}), nil, 0, zap.NewNop())
+		}}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("traversal accepted: %+v", report)
 	}
@@ -77,7 +79,7 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 		t.TempDir(), taskFor("run_artifact", runArtifactPayload{
 			URL: server.URL + "/run.sh", SHA256: hex.EncodeToString(sum[:]), Filename: "run.sh",
 			Interpreter: "sh", TimeoutSec: 10,
-		}), nil, 0, zap.NewNop())
+		}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "success" || restart {
 		t.Fatalf("run report = %+v", report)
 	}
@@ -90,7 +92,7 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("run_artifact", runArtifactPayload{
 			URL: server.URL + "/run.sh", SHA256: "deadbeef", Filename: "run.sh",
-		}), nil, 0, zap.NewNop())
+		}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("bad sha accepted: %+v", report)
 	}
@@ -98,21 +100,75 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 
 func TestOpsGuards(t *testing.T) {
 	report, _ := executeOpsTask(context.Background(), config.ControlPlaneConfig{},
-		t.TempDir(), taskFor("restart", map[string]any{}), nil, 0, zap.NewNop())
+		t.TempDir(), taskFor("restart", map[string]any{}), nil, 0, zap.NewNop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("restart without allow = %+v", report)
 	}
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("package_install", packageInstallPayload{Packages: []string{"nginx"}}),
-		nil, 0, zap.NewNop())
+		nil, 0, zap.NewNop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("package install without allow = %+v", report)
 	}
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("package_install", packageInstallPayload{Packages: []string{"bad name;rm"}}),
-		nil, 0, zap.NewNop())
+		nil, 0, zap.NewNop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("invalid package name accepted = %+v", report)
+	}
+}
+
+type fakePluginController struct {
+	snapshot   []plugin.Status
+	lastAction string
+}
+
+func (f *fakePluginController) Snapshot() []plugin.Status { return f.snapshot }
+func (f *fakePluginController) RunNow(name string) error {
+	f.lastAction = "run:" + name
+	return nil
+}
+func (f *fakePluginController) StopNow(name string) error {
+	f.lastAction = "stop:" + name
+	return nil
+}
+func (f *fakePluginController) SetEnabled(name string, enabled bool) error {
+	if enabled {
+		f.lastAction = "enable:" + name
+	} else {
+		f.lastAction = "disable:" + name
+	}
+	return nil
+}
+
+func TestPluginActionContract(t *testing.T) {
+	controller := &fakePluginController{snapshot: []plugin.Status{{
+		Name: "demo", Enabled: true, Status: "idle", Cron: "* * * * * *",
+	}}}
+	report, _ := executeOpsTask(context.Background(), config.ControlPlaneConfig{}, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, zap.NewNop(), controller)
+	if report.Status != "failed" {
+		t.Fatalf("plugin action without allow = %+v", report)
+	}
+
+	enabled := config.ControlPlaneConfig{AllowPluginManagement: true}
+	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, zap.NewNop(), controller)
+	if report.Status != "success" || !strings.Contains(string(report.Result), `"demo"`) {
+		t.Fatalf("plugin list = %+v", report)
+	}
+
+	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "run", Plugin: "demo"}), nil, 0,
+		zap.NewNop(), controller)
+	if report.Status != "success" || controller.lastAction != "run:demo" {
+		t.Fatalf("plugin run = %+v action=%q", report, controller.lastAction)
+	}
+
+	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "enable"}), nil, 0, zap.NewNop(), controller)
+	if report.Status != "failed" {
+		t.Fatalf("plugin enable without name = %+v", report)
 	}
 }
 
@@ -132,5 +188,65 @@ func TestParsePackageLines(t *testing.T) {
 	rows = parsePackageLines("curl|7.88.1-10+deb12u5|amd64\n", "deb", false)
 	if len(rows) != 1 || rows[0].Version != "7.88.1" || rows[0].Release != "10+deb12u5" {
 		t.Fatalf("deb rows = %+v", rows)
+	}
+}
+
+func TestPluginInstallAndUninstall(t *testing.T) {
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agents/7/artifacts/3/download" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	confDir := t.TempDir()
+	dataDir := t.TempDir()
+	cfg := config.ControlPlaneConfig{
+		BaseURL: server.URL, AgentToken: "t", AllowPluginManagement: true,
+		PluginsConfDir: confDir, InsecureSkipVerify: true,
+	}
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	report, restart := executeOpsTask(context.Background(), cfg, dataDir,
+		taskFor("plugin_action", pluginActionPayload{
+			Plugin: "demo", Action: "install", ArtifactID: 3, Filename: "demo.sh",
+			Config: "name: demo\ncron: '0 */5 * * * *'\ntimeout: 30\n", Enable: true,
+		}), client, 7, zap.NewNop(), &fakePluginController{})
+	if report.Status != "success" || !restart {
+		t.Fatalf("install = %+v restart=%v", report, restart)
+	}
+	configPath := filepath.Join(confDir, "demo.yaml")
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read plugin config: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "exec_path: ") || !strings.Contains(text, "enable: true") ||
+		!strings.Contains(text, "cron:") {
+		t.Fatalf("plugin config = %s", text)
+	}
+	binaryPath := filepath.Join(dataDir, "plugins", "bin", "demo.sh")
+	if data, err := os.ReadFile(binaryPath); err != nil || string(data) != string(payload) {
+		t.Fatalf("binary = %q err %v", data, err)
+	}
+	if info, err := os.Stat(binaryPath); err != nil || info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("binary not executable: %v", err)
+	}
+
+	report, restart = executeOpsTask(context.Background(), cfg, dataDir,
+		taskFor("plugin_action", pluginActionPayload{Plugin: "demo", Action: "uninstall"}),
+		client, 7, zap.NewNop(), &fakePluginController{})
+	if report.Status != "success" || !restart {
+		t.Fatalf("uninstall = %+v restart=%v", report, restart)
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("plugin config still exists: %v", err)
+	}
+	if _, err := os.Stat(binaryPath); !os.IsNotExist(err) {
+		t.Fatalf("plugin binary still exists: %v", err)
 	}
 }

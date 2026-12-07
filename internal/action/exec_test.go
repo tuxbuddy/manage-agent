@@ -7,7 +7,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 type captureReporter struct{ last upgrade.Report }

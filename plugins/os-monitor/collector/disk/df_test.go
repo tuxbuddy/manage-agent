@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yi-nology/manage-agent/plugins/os-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 )
 
 func TestNewDfTask_FieldsFromConfig(t *testing.T) {

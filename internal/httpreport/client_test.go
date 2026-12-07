@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
 func TestClientRegisterHeartbeatPullAck(t *testing.T) {

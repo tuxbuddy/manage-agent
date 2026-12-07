@@ -43,3 +43,10 @@ vet:
 
 clean:
 	rm -f $(BINDIR)/$(BIN)
+
+test-race:
+	go test -race ./... -count=1
+
+test-cover:
+	go test ./... -coverprofile=coverage.out -count=1
+	go tool cover -func=coverage.out | tail -1

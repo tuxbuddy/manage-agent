@@ -12,7 +12,8 @@ import (
 const maxInventoryPackages = 20000
 
 // CollectInventory 采集节点软件包/补丁/插件/系统参数清单；Linux 有效。
-func CollectInventory(dataDir string) Inventory {
+// plugins 非空时使用插件管理器的完整快照（配置 + 运行状态）；否则退化为扫描插件目录文件名。
+func CollectInventory(dataDir string, plugins PluginController) Inventory {
 	inventory := Inventory{
 		OSKernel: readKernel(),
 		CPUCount: runtime.NumCPU(),
@@ -28,8 +29,26 @@ func CollectInventory(dataDir string) Inventory {
 		inventory.Packages = packages
 	}
 	inventory.SystemArgs = collectSystemArgs()
-	inventory.Plugins = collectPlugins(dataDir)
+	inventory.Plugins = collectPluginInventory(dataDir, plugins)
 	return inventory
+}
+
+func collectPluginInventory(dataDir string, plugins PluginController) []InventoryPlugin {
+	if plugins == nil {
+		return collectPlugins(dataDir)
+	}
+	snapshots := plugins.Snapshot()
+	out := make([]InventoryPlugin, 0, len(snapshots))
+	for _, item := range snapshots {
+		out = append(out, InventoryPlugin{
+			Name: item.Name, Version: item.Version, Status: item.Status,
+			Enabled: item.Enabled, Cron: item.Cron, RunOnBoot: item.RunOnBoot,
+			Description: item.Description, Running: item.Running, PID: item.PID,
+			LastRunAt: item.LastRunAt, LastExitCode: item.LastExitCode,
+			LastMessage: item.LastMessage,
+		})
+	}
+	return out
 }
 
 func readKernel() string {

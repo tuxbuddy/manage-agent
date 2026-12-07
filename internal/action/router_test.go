@@ -15,8 +15,8 @@ import (
 	"go.uber.org/zap"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	"github.com/yi-nology/manage-agent/internal/filepull"
-	"github.com/yi-nology/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/filepull"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 // ------------------------------------------------------------------

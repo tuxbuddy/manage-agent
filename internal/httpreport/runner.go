@@ -11,7 +11,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yi-nology/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/config"
+	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
 )
 
 const (
@@ -21,7 +22,9 @@ const (
 
 // Run 运行 HTTP 上报循环，直到 quit 关闭。
 // 启动时先注册（无持久状态时）并立即心跳/拉取一次，之后按间隔重复。
-func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log *zap.Logger) error {
+func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log *zap.Logger,
+	plugins PluginController,
+) error {
 	cfg = preparePaths(cfg, dataDir)
 	client, err := NewClient(cfg)
 	if err != nil {
@@ -125,8 +128,12 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 	}
 
 	currentAgentID := func() uint64 { return state.AgentID }
+	pluginServer := startPluginSocket(cfg, client, currentAgentID, log)
+	if pluginServer != nil {
+		defer pluginServer.Stop()
+	}
 	if cfg.EnableOps {
-		go runOpsLoop(runCtx, client, currentAgentID, cfg, dataDir, log)
+		go runOpsLoop(runCtx, client, currentAgentID, cfg, dataDir, log, plugins)
 		log.Info("ops task execution enabled", zap.Int("poll_interval_sec", cfg.OpsPollIntervalSec))
 	}
 	if cfg.EnableMetrics {
@@ -134,7 +141,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		log.Info("metrics collection enabled", zap.Int("interval_sec", cfg.MetricsIntervalSec))
 	}
 	if cfg.EnableInventory {
-		go runInventoryLoop(runCtx, client, currentAgentID, cfg, dataDir, log)
+		go runInventoryLoop(runCtx, client, currentAgentID, cfg, dataDir, log, plugins)
 		log.Info("inventory collection enabled", zap.Int("interval_sec", cfg.InventoryIntervalSec))
 	}
 
@@ -235,6 +242,32 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 			pollCommands()
 		}
 	}
+}
+
+// startPluginSocket 在 HTTP 模式下启动本机插件数据 Unix socket。
+// 旧 TCP 模式由 main.go 启动该 socket；HTTP 模式此前直接返回，导致
+// sysinfo_collector / os_monitor 等插件的数据被丢弃。
+func startPluginSocket(cfg config.ControlPlaneConfig, client *Client,
+	agentID func() uint64, log *zap.Logger,
+) *dc.Server {
+	socket := strings.TrimSpace(cfg.PluginSocket)
+	if socket == "" {
+		socket = "/opt/ocm-agent/var/chan.sock"
+	}
+	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
+		log.Warn("plugin socket directory unavailable; plugin data will not be reported",
+			zap.String("socket", socket), zap.Error(err))
+		return nil
+	}
+	reporter := NewPluginReporter(client, agentID, log)
+	server := dc.NewServer(socket, log, reporter)
+	if err := server.Start(); err != nil {
+		log.Warn("plugin socket start failed; plugin data will not be reported",
+			zap.String("socket", socket), zap.Error(err))
+		return nil
+	}
+	log.Info("plugin data socket started", zap.String("socket", socket))
+	return server
 }
 
 // preparePaths 为已持久化的证书/CA 补上默认路径（<data_dir>）。

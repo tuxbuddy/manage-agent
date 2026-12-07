@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	"github.com/yi-nology/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 
 // stubRunner 在测试里代替 taskrunner.Runner；记录最近一次 Execute 入参。

@@ -13,9 +13,9 @@ import (
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	pb "gitee.com/OpenCloudOS/ocmanager/tms/proto/task"
-	"github.com/yi-nology/manage-agent/internal/filepull"
-	"github.com/yi-nology/manage-agent/internal/taskrunner"
-	"github.com/yi-nology/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/filepull"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 // frameWriter is the minimal subset of *connector.Connector used by adapters.
