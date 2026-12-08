@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,7 +34,7 @@ func TestNewPluginManager_LoadValidPlugin(t *testing.T) {
 
 	yaml := `name: demo
 version: v1.0.0
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 exec_path: ` + exec + `
 args: "--foo"
 timeout: 60
@@ -65,7 +66,7 @@ func TestNewPluginManager_SkipDisabledPlugin(t *testing.T) {
 
 	yaml := `name: demo
 version: v1.0.0
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 exec_path: ` + exec + `
 timeout: 60
 enable: false
@@ -93,11 +94,11 @@ func TestNewPluginManager_InvalidPluginIsSkipped(t *testing.T) {
 	}
 
 	bad := `name: bad
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 enable: true
 `
 	good := `name: good
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 exec_path: ` + validExec + `
 enable: true
 `
@@ -126,7 +127,7 @@ func TestNewPluginManager_DuplicatePluginReturnsError(t *testing.T) {
 	}
 
 	yaml := `name: demo
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 exec_path: ` + exec + `
 enable: true
 `
@@ -344,6 +345,116 @@ func TestRunningPlugin_Stop_KillsScriptPlugins(t *testing.T) {
 	}
 }
 
+// TestManagerSchedulerFires 是调度循环的端到端冒烟：@every 快周期插件
+// 由 runScheduleLoop 触发拉起，Snapshot 能观察到执行记录，Stop 收敛退出。
+func TestManagerSchedulerFires(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	execPath := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(execPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+	yamlContent := `name: demo
+cron: "@every 100ms"
+exec_path: ` + execPath + `
+timeout: 30
+enable: true
+run_on_boot: false
+`
+	writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	mgr.Start()
+	defer mgr.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snapshot := mgr.Snapshot()
+		if len(snapshot) == 1 && snapshot[0].LastRunAt != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduled fire not observed, snapshot = %+v", snapshot)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestNewPluginManager_LegacySixFieldCron 验证旧 6 段（带秒）存量表达式的
+// 兼容迁移：常量秒（含 R() 展开随机秒）折算为固定运行时抖动、语义等价；
+// 非常量秒位（*/30 等）剥位降级为分钟粒度；Quartz 的 ? 按 * 处理。
+func TestNewPluginManager_LegacySixFieldCron(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	execPath := filepath.Join(execDir, "demo.sh")
+	if err := os.WriteFile(execPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	write := func(name, cron string) *Plugin {
+		t.Helper()
+		yamlContent := `name: ` + name + `
+cron: "` + cron + `"
+exec_path: ` + execPath + `
+enable: true
+`
+		writePluginYAML(t, confDir, name+".yaml", yamlContent)
+		return nil
+	}
+
+	write("const-sec", "23 41 14 * * ?")               // 旧 sysinfo 风格展开后的形态
+	write("step-sec", "*/30 * * * * *")                // 显式秒级周期 → 降级
+	write("rand-sec", "R(0-59) R(0-59) R(0-23) * * ?") // 旧 sysinfo 原始形态
+
+	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+
+	p := mgr.AllPlugins["const-sec"]
+	if p == nil {
+		t.Fatalf("const-sec plugin missing")
+	}
+	if p.Cron != "41 14 * * *" {
+		t.Errorf("const-sec normalized cron = %q, want %q", p.Cron, "41 14 * * *")
+	}
+	if p.jitter != 23*time.Second {
+		t.Errorf("const-sec jitter = %v, want 23s", p.jitter)
+	}
+
+	p = mgr.AllPlugins["step-sec"]
+	if p == nil {
+		t.Fatalf("step-sec plugin missing")
+	}
+	if p.Cron != "* * * * *" {
+		t.Errorf("step-sec normalized cron = %q, want %q (minute granularity)", p.Cron, "* * * * *")
+	}
+	if p.jitter != 0 {
+		t.Errorf("step-sec jitter = %v, want 0 (degraded)", p.jitter)
+	}
+
+	p = mgr.AllPlugins["rand-sec"]
+	if p == nil {
+		t.Fatalf("rand-sec plugin missing")
+	}
+	fields := strings.Fields(p.Cron)
+	if len(fields) != 5 {
+		t.Fatalf("rand-sec cron fields = %v, want 5", fields)
+	}
+	sec, err := strconv.Atoi(fields[0]) // 展开后的随机分
+	if err != nil {
+		t.Fatalf("rand-sec first field not int: %q", fields[0])
+	}
+	if sec < 0 || sec > 59 {
+		t.Errorf("rand-sec minute = %d, out of [0,59]", sec)
+	}
+	if p.jitter <= 0 || p.jitter >= time.Minute {
+		t.Errorf("rand-sec jitter = %v, want within (0, 1m)", p.jitter)
+	}
+}
+
 func TestManagerPluginControl(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
@@ -354,7 +465,7 @@ func TestManagerPluginControl(t *testing.T) {
 	yamlContent := `name: demo
 version: v1.0.0
 description: demo plugin
-cron: "*/5 * * * * *"
+cron: "*/5 * * * *"
 exec_path: ` + execPath + `
 timeout: 30
 enable: true

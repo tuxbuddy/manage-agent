@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/robfig/cron/v3"
+	"github.com/oekit/pkg/timex/cron"
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"gopkg.in/yaml.v3"
 )
@@ -64,7 +64,6 @@ type Manager struct {
 	// Plugins 是已启用的插件，保持与旧行为一致；AllPlugins 包含禁用的插件，供清单/控制面展示。
 	Plugins        map[string]*Plugin
 	AllPlugins     map[string]*Plugin
-	Cron           *cron.Cron
 	Lock           sync.Mutex
 	RunningPlugins map[string]*RunningPlugin
 
@@ -72,7 +71,10 @@ type Manager struct {
 	// 放在 opsMu 上而不是 Lock 上，避免阻塞 Snapshot/监控循环等只读路径。
 	opsMu sync.Mutex
 
-	entryIDs    map[string]cron.EntryID
+	// schedStops 记录每个已调度插件的退出开关（每插件一个调度 goroutine），
+	// schedWG 供 Stop 等待全部调度循环退出。
+	schedStops  map[string]context.CancelFunc
+	schedWG     sync.WaitGroup
 	recordMu    sync.Mutex
 	records     map[string]RunRecord
 	started     bool
@@ -88,9 +90,8 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 	pluginManager := &Manager{
 		Plugins:        make(map[string]*Plugin),
 		AllPlugins:     make(map[string]*Plugin),
-		Cron:           cron.New(cron.WithParser(cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.DowOptional))),
 		RunningPlugins: make(map[string]*RunningPlugin),
-		entryIDs:       make(map[string]cron.EntryID),
+		schedStops:     make(map[string]context.CancelFunc),
 		records:        make(map[string]RunRecord),
 		log:            log,
 	}
@@ -151,34 +152,61 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 // 对于常驻进程（timeout < 0）如果已在运行则不重复拉起；
 // 其他插件在本轮调度前会先尝试停止上一轮实例。
 func (m *Manager) Start() {
-	// 添加所有已启用插件的cron任务
+	// 先置 started 再逐个启动调度循环：goroutine 一旦起来到点即触发，
+	// 与旧实现「先注册、引擎启动后才可触发」的外部语义保持一致。
 	m.Lock.Lock()
+	m.started = true
 	for _, plugin := range m.Plugins {
 		if !plugin.Enable {
 			continue
 		}
 		if err := m.schedulePlugin(plugin); err != nil {
-			m.log.Error("Failed to add plugin to cron", "plugin", plugin.Name, logx.ErrKey, err)
+			m.log.Error("Failed to schedule plugin", "plugin", plugin.Name, logx.ErrKey, err)
 		}
 	}
-	m.started = true
 	m.Lock.Unlock()
 
 	// 创建一个内部context, 用于收到信号时退出
 	ctxt, cancel := context.WithCancel(context.Background())
 	m.innerCancel = cancel
-	m.Cron.Start()
 	m.LaunchPluginMonitor(ctxt)
 }
 
-// schedulePlugin 注册插件的 cron 任务；调用方需持有 m.Lock。
+// schedulePlugin 为插件启动调度 goroutine；调用方需持有 m.Lock。
+// 表达式在 Validate 已收敛为 5 段方言，这里只负责解析与循环托管。
 func (m *Manager) schedulePlugin(plugin *Plugin) error {
-	id, err := m.Cron.AddFunc(plugin.Cron, func() { m.runScheduled(plugin) })
+	sched, err := cron.Parse(plugin.Cron)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse cron %q: %w", plugin.Cron, err)
 	}
-	m.entryIDs[plugin.Name] = id
+	ctx, cancel := context.WithCancel(context.Background())
+	m.schedStops[plugin.Name] = cancel
+	m.schedWG.Add(1)
+	go m.runScheduleLoop(ctx, plugin, sched, plugin.jitter)
 	return nil
+}
+
+// runScheduleLoop 是单个插件的调度循环：Schedule.Next 严格晚于入参
+// （pkg/timex/cron 的夏令时/回拨活性保证），到点追加固定抖动后回调。
+// 抖动来自旧 6 段表达式的随机秒位（进程生命周期内固定），错峰语义等价。
+func (m *Manager) runScheduleLoop(ctx context.Context, plugin *Plugin, sched cron.Schedule, jitter time.Duration) {
+	defer m.schedWG.Done()
+	for {
+		now := time.Now()
+		wait := sched.Next(now).Add(jitter).Sub(now)
+		if wait <= 0 {
+			// 防御：jitter 溢出到下一槽位时 Next+抖动可能落回过去，立即重算。
+			wait = time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			m.runScheduled(plugin)
+		}
+	}
 }
 
 // runScheduled 是 cron 回调：停止上一轮实例（常驻进程除外）后拉起新一轮。
@@ -318,9 +346,9 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 		return nil
 	}
 	delete(m.Plugins, name)
-	if id, ok := m.entryIDs[name]; ok {
-		m.Cron.Remove(id)
-		delete(m.entryIDs, name)
+	if cancel, ok := m.schedStops[name]; ok {
+		cancel()
+		delete(m.schedStops, name)
 	}
 	if rp, running := m.RunningPlugins[name]; running {
 		delete(m.RunningPlugins, name)
@@ -442,11 +470,15 @@ func (m *Manager) LaunchPluginMonitor(ctxt context.Context) {
 	}()
 }
 
-// Stop 停止 cron 调度、逐个停止运行中的插件，并取消插件监控循环。
+// Stop 停止调度循环（等待全部退出）、逐个停止运行中的插件，并取消插件监控循环。
 func (m *Manager) Stop() {
 	m.log.Info("Stopping plugin manager")
-	// 关闭schedule
-	m.Cron.Stop()
+	// 取消所有调度循环并等待退出（in-flight 的 runScheduled 不受影响，
+	// 与旧 cron.Stop 只挡未来触发的语义一致）。
+	for _, cancel := range m.schedStops {
+		cancel()
+	}
+	m.schedWG.Wait()
 
 	// 退出所有正在执行的插件
 	for _, rp := range m.RunningPlugins {

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oekit/logx"
 )
@@ -113,6 +114,85 @@ func TestPlugin_EvaluateCronExpr(t *testing.T) {
 	})
 }
 
+func TestNormalizeCronSpec(t *testing.T) {
+	tests := []struct {
+		name     string
+		spec     string
+		want     string
+		wantJit  time.Duration
+		wantDegr bool
+		wantErr  bool
+	}{
+		{
+			name: "5-field passthrough",
+			spec: "*/6 * * * *",
+			want: "*/6 * * * *",
+		},
+		{
+			name: "5-field quartz dow mark",
+			spec: "30 4 * * ?",
+			want: "30 4 * * *",
+		},
+		{
+			name:    "6-field constant second becomes jitter",
+			spec:    "23 41 14 * * ?",
+			want:    "41 14 * * *",
+			wantJit: 23 * time.Second,
+		},
+		{
+			// 秒级周期剥掉秒位后即分钟粒度：*/30 秒 → 每分钟整点，频率只降不升。
+			name:     "6-field step second degrades",
+			spec:     "*/30 * * * * *",
+			want:     "* * * * *",
+			wantDegr: true,
+		},
+		{
+			name:    "6-field plain (robfig 5+0) becomes zero jitter",
+			spec:    "0 30 4 * * *",
+			want:    "30 4 * * *",
+			wantJit: 0,
+		},
+		{
+			name: "@every passthrough",
+			spec: "@every 90s",
+			want: "@every 90s",
+		},
+		{
+			name:    "too few fields",
+			spec:    "* * *",
+			wantErr: true,
+		},
+		{
+			name:    "too many fields",
+			spec:    "0 30 4 * * * 2026",
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, jit, degraded, err := NormalizeCronSpec(tt.spec)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got normalized %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("normalized = %q, want %q", got, tt.want)
+			}
+			if jit != tt.wantJit {
+				t.Errorf("jitter = %v, want %v", jit, tt.wantJit)
+			}
+			if degraded != tt.wantDegr {
+				t.Errorf("degraded = %v, want %v", degraded, tt.wantDegr)
+			}
+		})
+	}
+}
+
 func TestPlugin_Validate(t *testing.T) {
 	log := newTestLogger()
 
@@ -154,7 +234,13 @@ func TestPlugin_Validate(t *testing.T) {
 		},
 		{
 			name:    "valid plugin",
-			p:       &Plugin{Name: "demo", ExecPath: exec, Cron: "*/5 * * * * *", log: log},
+			p:       &Plugin{Name: "demo", ExecPath: exec, Cron: "*/5 * * * *", log: log},
+			wantErr: false,
+		},
+		{
+			// 旧 6 段带随机秒的存量写法：秒位折算为抖动，5 段收敛，加载不报错。
+			name:    "legacy six-field with random seconds",
+			p:       &Plugin{Name: "demo", ExecPath: exec, Cron: "R(0-59) R(0-59) R(0-23) * * ?", log: log},
 			wantErr: false,
 		},
 	}

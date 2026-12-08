@@ -2,12 +2,14 @@ package plugin
 
 import (
 	"fmt"
-	"github.com/oekit/logx"
 	"math/rand"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/oekit/logx"
 )
 
 // isFileExist 判断 path 是否存在（文件或目录），os.Stat 无错即视为存在。
@@ -29,7 +31,10 @@ type Plugin struct {
 	Description string `json:"description" yaml:"description" toml:"description"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`
-	log        logx.Logger
+	// jitter 是从旧 6 段（带秒）表达式的秒位折算出的固定运行时抖动，
+	// 错峰语义等价迁移到 5 段方言后由调度循环在到点时追加；不参与序列化。
+	jitter time.Duration
+	log    logx.Logger
 }
 
 // Validate 插件配置校验
@@ -55,7 +60,19 @@ func (p *Plugin) Validate() error {
 		return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
 	}
 	p.log.Debug("Evaluated cron expression", "cron", cronExpr)
-	p.Cron = cronExpr
+
+	// 收敛到 5 段方言：旧 6 段（带秒）存量写法剥掉秒位，秒级错峰折算成
+	// 固定运行时抖动（语义等价），非常量秒位降级为分钟粒度并告警。
+	normalized, jitter, degraded, err := NormalizeCronSpec(cronExpr)
+	if err != nil {
+		return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
+	}
+	if degraded {
+		p.log.Warn("cron seconds field dropped: sub-minute cadence degrades to minute granularity",
+			"plugin", p.Name, "cron", cronExpr)
+	}
+	p.Cron = normalized
+	p.jitter = jitter
 
 	if p.Timeout > 7200 {
 		p.log.Warn("timeout is too long, setting to 7200",
@@ -92,4 +109,44 @@ func (p *Plugin) EvaluateCronExpr() (string, error) {
 		return strconv.Itoa(lo + rand.Intn(hi-lo+1))
 	})
 	return result, nil
+}
+
+// NormalizeCronSpec 把插件 cron 表达式收敛为 pkg/timex/cron 的 5 段方言
+// （分 时 日 月 周；@every 形态原样透传）。旧 6 段（带秒）存量写法剥掉秒位：
+//   - 常量秒（含 R() 展开后的随机秒）→ 折算为等值固定运行时抖动，
+//     「随机秒的错峰」语义无损迁移；
+//   - 非常量秒位（*/30 等秒级周期）→ 剥位 + degraded=true，调用方告警
+//     （退化为分钟粒度；存量配置无此形态）。
+//
+// Quartz 遗留的 ?（Dom/Dow「无具体值」）按 * 处理。
+func NormalizeCronSpec(spec string) (normalized string, jitter time.Duration, degraded bool, err error) {
+	// @every 形态（间隔而非日历语义）原样透传，交由 cron.Parse 校验时长。
+	if strings.HasPrefix(spec, "@every") {
+		return strings.TrimSpace(spec), 0, false, nil
+	}
+	fields := strings.Fields(spec)
+	if len(fields) < 5 || len(fields) > 6 {
+		return "", 0, false, fmt.Errorf("expected 5 or 6 fields, got %d: %s", len(fields), spec)
+	}
+	if len(fields) == 5 {
+		normalizeQuartzMarks(fields)
+		return strings.Join(fields, " "), 0, false, nil
+	}
+	// 6 段：秒位要么折算成抖动、要么降级剥离，剩余 5 段原样保留。
+	// 非常量秒位（*/30 等秒级周期）剥掉后即「分钟粒度」，频率只降不升。
+	if sec, convErr := strconv.Atoi(fields[0]); convErr == nil {
+		jitter = time.Duration(sec) * time.Second
+	} else {
+		degraded = true
+	}
+	rest := fields[1:]
+	normalizeQuartzMarks(rest)
+	return strings.Join(rest, " "), jitter, degraded, nil
+}
+
+// normalizeQuartzMarks 原地把 Quartz 遗留的 ?（Dom/Dow「无具体值」）替换为 *。
+func normalizeQuartzMarks(fields []string) {
+	for i, f := range fields {
+		fields[i] = strings.ReplaceAll(f, "?", "*")
+	}
 }

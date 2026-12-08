@@ -7,7 +7,7 @@ require (
 	gitee.com/OpenCloudOS/ocmanager/tms/proto v0.0.0-20260612085435-10fa3415a2cc
 	github.com/mattn/go-sqlite3 v1.14.44
 	github.com/oekit/logx v0.15.0
-	github.com/robfig/cron/v3 v3.0.1
+	github.com/oekit/pkg v0.74.1
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1
 )
