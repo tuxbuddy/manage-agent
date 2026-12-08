@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // ------------------------------------------------------------------
@@ -107,7 +107,7 @@ func newTestUpgrader(t *testing.T, execPath string, client ArtifactClient, rep R
 			}
 		},
 	}
-	return NewUpgrader(client, rep, cfg, zap.NewNop())
+	return NewUpgrader(client, rep, cfg, logx.Nop())
 }
 
 // ------------------------------------------------------------------
@@ -266,7 +266,7 @@ func TestUpgrader_ConcurrentRejected(t *testing.T) {
 		AgentID:        7,
 		ExecutablePath: execPath,
 		ExitFunc:       func(int) { exitCalls.Add(1) },
-	}, zap.NewNop())
+	}, logx.Nop())
 
 	// 第一次调用（异步）。
 	done := make(chan error, 1)

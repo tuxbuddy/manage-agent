@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // UpgradeAction 是 proto/task/action.proto 中 UpgradeAction 的内存映射。
@@ -69,7 +69,7 @@ type Reporter interface {
 // LogReporter 是在尚未接入真实 Reporter 时使用的默认实现。它写一行
 // 结构化的 INFO 日志，使运维仍能从 agent 日志中观察升级结果。
 type LogReporter struct {
-	Log *zap.Logger
+	Log logx.Logger
 }
 
 // ReportTaskStatus 把报告写到所配置的日志记录器。
@@ -78,14 +78,14 @@ func (r *LogReporter) ReportTaskStatus(_ context.Context, taskID string, agentID
 		return nil
 	}
 	r.Log.Info("upgrade report",
-		zap.String("task_id", taskID),
-		zap.Uint64("agent_id", agentID),
-		zap.String("status", rpt.Status),
-		zap.String("version", rpt.Version),
-		zap.String("md5", rpt.MD5),
-		zap.String("reason", rpt.Reason),
-		zap.String("detail", rpt.Detail),
-		zap.Int64("replaced_at", rpt.ReplacedAt))
+		"task_id", taskID,
+		"agent_id", agentID,
+		"status", rpt.Status,
+		"version", rpt.Version,
+		"md5", rpt.MD5,
+		"reason", rpt.Reason,
+		"detail", rpt.Detail,
+		"replaced_at", rpt.ReplacedAt)
 	return nil
 }
 
@@ -113,7 +113,7 @@ type Config struct {
 type Upgrader struct {
 	client   ArtifactClient
 	reporter Reporter
-	log      *zap.Logger
+	log      logx.Logger
 	cfg      Config
 
 	inFlight atomic.Bool
@@ -123,9 +123,9 @@ type Upgrader struct {
 
 // NewUpgrader 构造一个生产环境 Upgrader。调用方负责保证 client 与
 // reporter 非 nil。
-func NewUpgrader(client ArtifactClient, reporter Reporter, cfg Config, log *zap.Logger) *Upgrader {
+func NewUpgrader(client ArtifactClient, reporter Reporter, cfg Config, log logx.Logger) *Upgrader {
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	if cfg.TempSuffix == "" {
 		cfg.TempSuffix = ".new"
@@ -181,12 +181,12 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 		// 缺失二进制在操作系统层面是致命错误，但对升级流程而言不是——
 		// 我们仍然尝试下载并替换。
 		u.log.Warn("local binary md5 failed; proceeding with download",
-			zap.String("path", execPath), zap.Error(err))
+			"path", execPath, logx.ErrKey, err)
 	}
 	if localMD5 != "" && localMD5 == action.MD5 {
 		u.log.Info("agent already at target version",
-			zap.String("md5", action.MD5),
-			zap.String("target_version", action.TargetVersion))
+			"md5", action.MD5,
+			"target_version", action.TargetVersion)
 		return u.report(ctx, taskID, Report{
 			Status:  StatusAlreadyLatest,
 			Version: action.TargetVersion,
@@ -248,13 +248,13 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 	}); rerr != nil {
 		// 报告失败仅记录日志，不会回滚替换——supervisor 反正会重启
 		// 我们，下一次心跳/任务也能体现新版本。
-		u.log.Warn("upgrade report failed", zap.Error(rerr))
+		u.log.Warn("upgrade report failed", logx.ErrKey, rerr)
 	}
 
 	u.log.Info("agent binary replaced; exiting for supervisor restart",
-		zap.String("path", execPath),
-		zap.String("version", action.TargetVersion),
-		zap.String("md5", action.MD5))
+		"path", execPath,
+		"version", action.TargetVersion,
+		"md5", action.MD5)
 	// 给 reporter 确定性时间冲刷缓冲后再退出。
 	// 原实现在 goroutine 中立即调用 ExitFunc（默认 os.Exit），os.Exit 会终止所有
 	// goroutine 且不保证 defer 执行，reporter 缓冲实际来不及刷写（见 issue IK2CN1）。

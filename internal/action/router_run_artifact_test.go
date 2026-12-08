@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
@@ -65,7 +65,7 @@ func TestRouter_RunArtifact_Dispatch(t *testing.T) {
 	}
 	body, _ := json.Marshal(env)
 
-	r := NewRouter(Options{Runner: runner, Log: zap.NewNop()})
+	r := NewRouter(Options{Runner: runner, Log: logx.Nop()})
 	r.HandleTaskPush(&protocol.Frame{
 		Type:    protocol.TypeTaskPush,
 		SeqID:   1,
@@ -98,7 +98,7 @@ func TestRouter_RunArtifact_NoRunnerWired(t *testing.T) {
 		Kind: KindRunArtifact, TaskID: "t-nowire", Payload: payload,
 	})
 
-	r := NewRouter(Options{RunnerReporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{RunnerReporter: rep, Log: logx.Nop()})
 	r.HandleTaskPush(&protocol.Frame{
 		Type: protocol.TypeTaskPush, SeqID: 2, Payload: body,
 	})
@@ -129,7 +129,7 @@ func TestRouter_RunArtifact_BadPayload(t *testing.T) {
 	r := NewRouter(Options{
 		Runner:         &stubRunner{},
 		RunnerReporter: rep,
-		Log:            zap.NewNop(),
+		Log:            logx.Nop(),
 	})
 	r.HandleTaskPush(&protocol.Frame{
 		Type: protocol.TypeTaskPush, SeqID: 3, Payload: body,

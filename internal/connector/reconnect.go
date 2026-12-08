@@ -7,7 +7,7 @@ import (
 	"math/rand"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // Reconnector 处理指数退避的重连。
@@ -15,11 +15,11 @@ type Reconnector struct {
 	connector *Connector
 	maxDelay  time.Duration
 	jitter    float64
-	log       *zap.Logger
+	log       logx.Logger
 }
 
 // NewReconnector 创建一个使用指数退避的重连器。
-func NewReconnector(c *Connector, log *zap.Logger) *Reconnector {
+func NewReconnector(c *Connector, log logx.Logger) *Reconnector {
 	return &Reconnector{
 		connector: c,
 		maxDelay:  30 * time.Second,
@@ -61,9 +61,9 @@ func (r *Reconnector) ReconnectLoop(quit <-chan struct{}) bool {
 		// 应用抖动：±20%
 		jittered := applyJitter(delay, r.jitter)
 		r.log.Warn("reconnect failed, retrying",
-			zap.Int("attempt", attempt),
-			zap.Duration("delay", jittered),
-			zap.Error(err))
+			"attempt", attempt,
+			"delay", jittered,
+			logx.ErrKey, err)
 
 		select {
 		case <-time.After(jittered):

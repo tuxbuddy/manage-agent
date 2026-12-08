@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -35,11 +35,11 @@ type Register struct {
 	uuid    string
 	ip      string
 	mac     string
-	log     *zap.Logger
+	log     logx.Logger
 }
 
 // New 创建一个新的 Register 处理器。
-func New(conn FrameConn, dataDir, uuid, ip, mac string, log *zap.Logger) *Register {
+func New(conn FrameConn, dataDir, uuid, ip, mac string, log logx.Logger) *Register {
 	return &Register{conn: conn, dataDir: dataDir, uuid: uuid, ip: ip, mac: mac, log: log}
 }
 
@@ -106,7 +106,7 @@ func (r *Register) Execute() (uint64, error) {
 		return 0, fmt.Errorf("persist cert: %w", err)
 	}
 
-	r.log.Info("registration successful", zap.Uint64("agent_id", resp.AgentId))
+	r.log.Info("registration successful", "agent_id", resp.AgentId)
 	return resp.AgentId, nil
 }
 

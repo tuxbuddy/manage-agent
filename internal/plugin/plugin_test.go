@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // newTestLogger 返回一个 nop logger，避免测试输出干扰。
-func newTestLogger() *zap.Logger {
-	return zap.NewNop()
+func newTestLogger() logx.Logger {
+	return logx.Nop()
 }
 
 func TestIsFileExist(t *testing.T) {

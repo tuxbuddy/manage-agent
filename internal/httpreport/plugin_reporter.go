@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 const (
@@ -32,14 +32,14 @@ type pendingReport struct {
 type PluginReporter struct {
 	client  *Client
 	agentID func() uint64
-	log     *zap.Logger
+	log     logx.Logger
 
 	queue   chan pendingReport
 	dropped atomic.Int64
 }
 
 // NewPluginReporter 构造插件数据上报器并启动单个上传 goroutine。
-func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint64, log *zap.Logger) *PluginReporter {
+func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint64, log logx.Logger) *PluginReporter {
 	r := &PluginReporter{
 		client:  client,
 		agentID: agentID,
@@ -74,7 +74,7 @@ func (r *PluginReporter) Report(data []byte, taskID uint64) error {
 	}
 	if d := r.dropped.Load(); d%100 == 1 {
 		r.log.Warn("plugin report queue overflow, dropping oldest",
-			zap.Int64("dropped_total", d), zap.Uint64("task_id", taskID))
+			"dropped_total", d, "task_id", taskID)
 	}
 	return nil
 }
@@ -110,8 +110,8 @@ func (r *PluginReporter) uploadOne(ctx context.Context, item pendingReport) {
 		}
 		if r.log != nil {
 			r.log.Warn("upload plugin data failed",
-				zap.Uint64("task_id", item.taskID),
-				zap.Int("attempt", attempt+1), zap.Error(err))
+				"task_id", item.taskID,
+				"attempt", attempt+1, logx.ErrKey, err)
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -129,6 +129,6 @@ func (r *PluginReporter) uploadOne(ctx context.Context, item pendingReport) {
 	}
 	if r.log != nil {
 		r.log.Error("plugin data dropped after retries",
-			zap.Uint64("task_id", item.taskID), zap.Error(err))
+			"task_id", item.taskID, logx.ErrKey, err)
 	}
 }

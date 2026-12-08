@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
@@ -47,7 +47,7 @@ func TestPluginReporterUploadsRawPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.SetAgentToken("agent-token")
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 7 }, zap.NewNop())
+	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 7 }, logx.Nop())
 	payload := []byte{0x78, 0x9c, 0x01, 0x02}
 	if err := reporter.Report(payload, 10001); err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestPluginReporterSkipsUnregisteredAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 0 }, zap.NewNop())
+	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 0 }, logx.Nop())
 	if err := reporter.Report([]byte("x"), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestPluginReporterDropsOldestOnOverflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 9 }, zap.NewNop())
+	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 9 }, logx.Nop())
 	start := time.Now()
 	// 第一条占住上传循环，随后灌满队列并再溢出 3 条。
 	for i := 0; i < pluginQueueDepth+4; i++ {

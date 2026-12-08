@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -43,13 +43,13 @@ func sendCmdAck(fw frameWriter, ack *pb.CmdAckPayload) error {
 // runnerReporter adapts taskrunner.Report → CmdAck frame.
 type runnerReporter struct {
 	fw  frameWriter
-	log *zap.Logger
+	log logx.Logger
 }
 
 func (r *runnerReporter) ReportTaskStatus(_ context.Context, taskID string, _ uint64, rpt taskrunner.Report) error {
 	result, err := json.Marshal(rpt)
 	if err != nil {
-		r.log.Warn("runnerReporter: marshal result failed", zap.Error(err))
+		r.log.Warn("runnerReporter: marshal result failed", logx.ErrKey, err)
 		result = nil
 	}
 	ack := &pb.CmdAckPayload{
@@ -60,11 +60,11 @@ func (r *runnerReporter) ReportTaskStatus(_ context.Context, taskID string, _ ui
 	}
 	if err := sendCmdAck(r.fw, ack); err != nil {
 		r.log.Warn("runnerReporter: send CmdAck failed",
-			zap.String("task_id", taskID), zap.Error(err))
+			"task_id", taskID, logx.ErrKey, err)
 		return err
 	}
 	r.log.Debug("runnerReporter: CmdAck sent",
-		zap.String("task_id", taskID), zap.String("status", rpt.Status))
+		"task_id", taskID, "status", rpt.Status)
 	return nil
 }
 
@@ -75,13 +75,13 @@ func (r *runnerReporter) ReportTaskStatus(_ context.Context, taskID string, _ ui
 // upgradeReporter adapts upgrade.Report → CmdAck frame.
 type upgradeReporter struct {
 	fw  frameWriter
-	log *zap.Logger
+	log logx.Logger
 }
 
 func (r *upgradeReporter) ReportTaskStatus(_ context.Context, taskID string, _ uint64, rpt upgrade.Report) error {
 	result, err := json.Marshal(rpt)
 	if err != nil {
-		r.log.Warn("upgradeReporter: marshal result failed", zap.Error(err))
+		r.log.Warn("upgradeReporter: marshal result failed", logx.ErrKey, err)
 		result = nil
 	}
 	ack := &pb.CmdAckPayload{
@@ -92,11 +92,11 @@ func (r *upgradeReporter) ReportTaskStatus(_ context.Context, taskID string, _ u
 	}
 	if err := sendCmdAck(r.fw, ack); err != nil {
 		r.log.Warn("upgradeReporter: send CmdAck failed",
-			zap.String("task_id", taskID), zap.Error(err))
+			"task_id", taskID, logx.ErrKey, err)
 		return err
 	}
 	r.log.Debug("upgradeReporter: CmdAck sent",
-		zap.String("task_id", taskID), zap.String("status", rpt.Status))
+		"task_id", taskID, "status", rpt.Status)
 	return nil
 }
 
@@ -107,13 +107,13 @@ func (r *upgradeReporter) ReportTaskStatus(_ context.Context, taskID string, _ u
 // filepullReporter adapts filepull.Report → CmdAck frame.
 type filepullReporter struct {
 	fw  frameWriter
-	log *zap.Logger
+	log logx.Logger
 }
 
 func (r *filepullReporter) ReportTaskStatus(_ context.Context, taskID string, _ uint64, rpt filepull.Report) error {
 	result, err := json.Marshal(rpt)
 	if err != nil {
-		r.log.Warn("filepullReporter: marshal result failed", zap.Error(err))
+		r.log.Warn("filepullReporter: marshal result failed", logx.ErrKey, err)
 		result = nil
 	}
 	ack := &pb.CmdAckPayload{
@@ -124,10 +124,10 @@ func (r *filepullReporter) ReportTaskStatus(_ context.Context, taskID string, _ 
 	}
 	if err := sendCmdAck(r.fw, ack); err != nil {
 		r.log.Warn("filepullReporter: send CmdAck failed",
-			zap.String("task_id", taskID), zap.Error(err))
+			"task_id", taskID, logx.ErrKey, err)
 		return err
 	}
 	r.log.Debug("filepullReporter: CmdAck sent",
-		zap.String("task_id", taskID), zap.String("status", rpt.Status))
+		"task_id", taskID, "status", rpt.Status)
 	return nil
 }

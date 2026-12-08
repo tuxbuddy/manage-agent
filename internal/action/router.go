@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
@@ -63,7 +63,7 @@ type RunArtifactExecutor interface {
 
 // Router 注册到 connector.Dispatcher 上，处理 protocol.TypeTaskPush。
 type Router struct {
-	log        *zap.Logger
+	log        logx.Logger
 	upgrader   UpgradeExecutor
 	puller     FilePullExecutor
 	runner     RunArtifactExecutor
@@ -98,7 +98,7 @@ type Options struct {
 	// envelope 反序列化失败）。为 nil 时回落到 FileReporter/Reporter。
 	RunnerReporter taskrunner.Reporter
 	AgentID        uint64
-	Log            *zap.Logger
+	Log            logx.Logger
 	// Ctx 是后台分派 goroutine 的生命周期上下文。建议传入继承 agent
 	// 关闭信号的 context（如 connectionSupervisor 的 epochCtx）。为 nil
 	// 时退化为 context.Background()，行为与旧实现一致（无法感知取消）。
@@ -109,7 +109,7 @@ type Options struct {
 func NewRouter(opts Options) *Router {
 	log := opts.Log
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	ctx := opts.Ctx
 	if ctx == nil {
@@ -137,13 +137,13 @@ func (r *Router) HandleTaskPush(frame *protocol.Frame) {
 	env, err := decodeEnvelope(frame.Payload)
 	if err != nil {
 		r.log.Warn("task_push: decode envelope failed",
-			zap.Uint32("seq", frame.SeqID), zap.Error(err))
+			"seq", frame.SeqID, logx.ErrKey, err)
 		return
 	}
 	r.log.Debug("task_push received",
-		zap.String("kind", string(env.Kind)),
-		zap.String("task_id", env.TaskID),
-		zap.Uint32("seq", frame.SeqID))
+		"kind", string(env.Kind),
+		"task_id", env.TaskID,
+		"seq", frame.SeqID)
 
 	switch env.Kind {
 	case KindUpgrade:
@@ -156,8 +156,8 @@ func (r *Router) HandleTaskPush(frame *protocol.Frame) {
 		r.dispatchRunArtifact(env)
 	default:
 		r.log.Warn("task_push: unknown action kind",
-			zap.String("kind", string(env.Kind)),
-			zap.String("task_id", env.TaskID))
+			"kind", string(env.Kind),
+			"task_id", env.TaskID)
 		r.replyError(env, upgrade.ReasonInternal, "unknown action kind")
 	}
 }
@@ -175,7 +175,7 @@ func (r *Router) Register(d *connector.Dispatcher) {
 func (r *Router) dispatchUpgrade(env Envelope) {
 	if r.upgrader == nil {
 		r.log.Warn("upgrade action received but no upgrader wired",
-			zap.String("task_id", env.TaskID))
+			"task_id", env.TaskID)
 		r.replyError(env, upgrade.ReasonInternal, "upgrader not configured")
 		return
 	}
@@ -183,7 +183,7 @@ func (r *Router) dispatchUpgrade(env Envelope) {
 	var act upgrade.UpgradeAction
 	if err := json.Unmarshal(env.Payload, &act); err != nil {
 		r.log.Warn("decode UpgradeAction failed",
-			zap.String("task_id", env.TaskID), zap.Error(err))
+			"task_id", env.TaskID, logx.ErrKey, err)
 		r.replyError(env, upgrade.ReasonInternal,
 			"decode UpgradeAction: "+err.Error())
 		return
@@ -191,7 +191,7 @@ func (r *Router) dispatchUpgrade(env Envelope) {
 
 	if !r.upInFlight.CompareAndSwap(false, true) {
 		r.log.Warn("upgrade rejected: already in progress",
-			zap.String("task_id", env.TaskID))
+			"task_id", env.TaskID)
 		r.replyError(env, upgrade.ReasonInProgress,
 			"another upgrade is already running")
 		return
@@ -201,7 +201,7 @@ func (r *Router) dispatchUpgrade(env Envelope) {
 		defer r.upInFlight.Store(false)
 		if err := r.upgrader.Execute(r.ctx, env.TaskID, act); err != nil {
 			r.log.Debug("upgrader execute returned error",
-				zap.String("task_id", env.TaskID), zap.Error(err))
+				"task_id", env.TaskID, logx.ErrKey, err)
 		}
 	}()
 }
@@ -219,7 +219,7 @@ func (r *Router) dispatchExec(env Envelope) {
 	}
 	go func() {
 		if err := r.exec.Execute(r.ctx, env.TaskID, act); err != nil {
-			r.log.Debug("exec execute returned error", zap.String("task_id", env.TaskID), zap.Error(err))
+			r.log.Debug("exec execute returned error", "task_id", env.TaskID, logx.ErrKey, err)
 		}
 	}()
 }
@@ -229,7 +229,7 @@ func (r *Router) dispatchExec(env Envelope) {
 func (r *Router) dispatchFilePull(env Envelope) {
 	if r.puller == nil {
 		r.log.Warn("file_pull action received but no puller wired",
-			zap.String("task_id", env.TaskID))
+			"task_id", env.TaskID)
 		r.replyFileError(env, filepull.ReasonInternal, "puller not configured")
 		return
 	}
@@ -237,7 +237,7 @@ func (r *Router) dispatchFilePull(env Envelope) {
 	var act filepull.FilePullAction
 	if err := json.Unmarshal(env.Payload, &act); err != nil {
 		r.log.Warn("decode FilePullAction failed",
-			zap.String("task_id", env.TaskID), zap.Error(err))
+			"task_id", env.TaskID, logx.ErrKey, err)
 		r.replyFileError(env, filepull.ReasonInternal,
 			"decode FilePullAction: "+err.Error())
 		return
@@ -246,7 +246,7 @@ func (r *Router) dispatchFilePull(env Envelope) {
 	go func() {
 		if err := r.puller.Execute(r.ctx, env.TaskID, act); err != nil {
 			r.log.Debug("puller execute returned error",
-				zap.String("task_id", env.TaskID), zap.Error(err))
+				"task_id", env.TaskID, logx.ErrKey, err)
 		}
 	}()
 }
@@ -257,7 +257,7 @@ func (r *Router) dispatchFilePull(env Envelope) {
 func (r *Router) dispatchRunArtifact(env Envelope) {
 	if r.runner == nil {
 		r.log.Warn("run_artifact action received but no runner wired",
-			zap.String("task_id", env.TaskID))
+			"task_id", env.TaskID)
 		r.replyRunArtifactError(env, taskrunner.ErrDownload,
 			"runner not configured")
 		return
@@ -266,7 +266,7 @@ func (r *Router) dispatchRunArtifact(env Envelope) {
 	var act taskrunner.RunArtifactAction
 	if err := json.Unmarshal(env.Payload, &act); err != nil {
 		r.log.Warn("decode RunArtifactAction failed",
-			zap.String("task_id", env.TaskID), zap.Error(err))
+			"task_id", env.TaskID, logx.ErrKey, err)
 		r.replyRunArtifactError(env, taskrunner.ErrDownload,
 			"decode RunArtifactAction: "+err.Error())
 		return
@@ -275,7 +275,7 @@ func (r *Router) dispatchRunArtifact(env Envelope) {
 	go func() {
 		if err := r.runner.Execute(r.ctx, env.TaskID, act); err != nil {
 			r.log.Debug("runner execute returned error",
-				zap.String("task_id", env.TaskID), zap.Error(err))
+				"task_id", env.TaskID, logx.ErrKey, err)
 		}
 	}()
 }

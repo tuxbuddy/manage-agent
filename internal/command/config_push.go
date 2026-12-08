@@ -6,7 +6,7 @@ package command
 import (
 	"os"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -29,11 +29,11 @@ type ConfigPushHandler struct {
 	fw         FrameWriter
 	configPath string
 	reload     ConfigReloadFunc
-	log        *zap.Logger
+	log        logx.Logger
 }
 
 // NewConfigPushHandler 构造一个 ConfigPushHandler。
-func NewConfigPushHandler(fw FrameWriter, configPath string, reload ConfigReloadFunc, log *zap.Logger) *ConfigPushHandler {
+func NewConfigPushHandler(fw FrameWriter, configPath string, reload ConfigReloadFunc, log logx.Logger) *ConfigPushHandler {
 	return &ConfigPushHandler{fw: fw, configPath: configPath, reload: reload, log: log}
 }
 
@@ -44,7 +44,7 @@ func NewConfigPushHandler(fw FrameWriter, configPath string, reload ConfigReload
 func (h *ConfigPushHandler) Handle(frame *protocol.Frame) {
 	p := &commandpb.CmdConfigPushPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		h.log.Warn("CMD_CONFIG_PUSH: bad payload", zap.Error(err))
+		h.log.Warn("CMD_CONFIG_PUSH: bad payload", logx.ErrKey, err)
 		_ = WriteAck(h.fw, "", commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeBadPayload, "bad payload: "+err.Error(), nil)
 		return
@@ -55,13 +55,13 @@ func (h *ConfigPushHandler) Handle(frame *protocol.Frame) {
 		h.handleInline(p)
 	case commandpb.ConfigMode_CONFIG_MODE_REFERENCE:
 		h.log.Info("CMD_CONFIG_PUSH: reference mode not implemented",
-			zap.String("task_id", p.TaskId), zap.String("md5", p.ConfigMd5))
+			"task_id", p.TaskId, "md5", p.ConfigMd5)
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeNotSupported, "config reference mode not yet implemented", nil)
 	default:
 		// CONFIG_MODE_UNSPECIFIED 或未来出现的未知模式。
 		h.log.Warn("CMD_CONFIG_PUSH: unspecified mode",
-			zap.String("task_id", p.TaskId), zap.Int32("mode", int32(p.Mode)))
+			"task_id", p.TaskId, "mode", int32(p.Mode))
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeInvalidArg, "config mode unspecified", nil)
 	}
@@ -83,13 +83,13 @@ func (h *ConfigPushHandler) handleInline(p *commandpb.CmdConfigPushPayload) {
 	// atomic-write：先写到 <path>.tmp，再 rename，避免崩溃半写。
 	tmp := h.configPath + ".tmp"
 	if err := os.WriteFile(tmp, p.ConfigBytes, 0o600); err != nil {
-		h.log.Warn("CMD_CONFIG_PUSH: write tmp failed", zap.String("path", tmp), zap.Error(err))
+		h.log.Warn("CMD_CONFIG_PUSH: write tmp failed", "path", tmp, logx.ErrKey, err)
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeIO, "write tmp: "+err.Error(), nil)
 		return
 	}
 	if err := os.Rename(tmp, h.configPath); err != nil {
-		h.log.Warn("CMD_CONFIG_PUSH: rename failed", zap.String("path", h.configPath), zap.Error(err))
+		h.log.Warn("CMD_CONFIG_PUSH: rename failed", "path", h.configPath, logx.ErrKey, err)
 		_ = os.Remove(tmp) // best-effort 清理
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeIO, "rename: "+err.Error(), nil)
@@ -100,7 +100,7 @@ func (h *ConfigPushHandler) handleInline(p *commandpb.CmdConfigPushPayload) {
 	if h.reload != nil {
 		if err := h.reload(p.ConfigBytes); err != nil {
 			h.log.Warn("CMD_CONFIG_PUSH: reload validation failed",
-				zap.String("task_id", p.TaskId), zap.Error(err))
+				"task_id", p.TaskId, logx.ErrKey, err)
 			_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 				ErrCodeInvalidArg, "reload: "+err.Error(), nil)
 			return
@@ -108,6 +108,6 @@ func (h *ConfigPushHandler) handleInline(p *commandpb.CmdConfigPushPayload) {
 	}
 
 	h.log.Info("CMD_CONFIG_PUSH success",
-		zap.String("task_id", p.TaskId), zap.Int("bytes", len(p.ConfigBytes)))
+		"task_id", p.TaskId, "bytes", len(p.ConfigBytes))
 	_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "", nil)
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"io"
 	"net"
 	"os"
@@ -47,13 +47,13 @@ type Server struct {
 	wg       sync.WaitGroup
 	mu       sync.Mutex
 	conns    map[net.Conn]struct{}
-	log      *zap.Logger
+	log      logx.Logger
 	reporter Reporter
 }
 
 // NewServer 构造一个尚未启动的 Server。
 // path 为套接字路径，log 为日志器，reporter 用于将接收到的原始字节上报到后端。
-func NewServer(path string, log *zap.Logger, reporter Reporter) *Server {
+func NewServer(path string, log logx.Logger, reporter Reporter) *Server {
 	return &Server{
 		Path:     path,
 		conns:    make(map[net.Conn]struct{}),
@@ -83,7 +83,7 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go s.acceptLoop(ctx)
 
-	s.log.Info("Unix socket server started", zap.String("path", s.Path))
+	s.log.Info("Unix socket server started", "path", s.Path)
 	return nil
 }
 
@@ -136,7 +136,7 @@ func (s *Server) acceptLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			default:
-				s.log.Error("Failed to accept connection", zap.Error(err))
+				s.log.Error("Failed to accept connection", logx.ErrKey, err)
 				continue
 			}
 		}
@@ -171,7 +171,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		pluginName := make([]byte, PluginNameLen)
 		if _, err := io.ReadFull(conn, pluginName); err != nil {
 			if err != io.EOF {
-				s.log.Error("Failed to read plugin name", zap.Error(err))
+				s.log.Error("Failed to read plugin name", logx.ErrKey, err)
 			}
 			return
 		}
@@ -180,7 +180,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		dataLen := make([]byte, DataLenSize)
 		if _, err := io.ReadFull(conn, dataLen); err != nil {
 			if err != io.EOF {
-				s.log.Error("Failed to read data length", zap.Error(err))
+				s.log.Error("Failed to read data length", logx.ErrKey, err)
 			}
 			return
 		}
@@ -188,27 +188,27 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		// 数据长度不能为0，也不能超过200KB
 		msgLen := binary.BigEndian.Uint32(dataLen)
 		if msgLen == 0 || msgLen > MaxMessageLen {
-			s.log.Error("Invalid message length", zap.Uint32("length", msgLen))
+			s.log.Error("Invalid message length", "length", msgLen)
 			return
 		}
 
 		// 收到的数据是二进制串，直接上报
 		body := make([]byte, msgLen)
 		if _, err := io.ReadFull(conn, body); err != nil {
-			s.log.Error("Failed to read message body", zap.Uint32("length", msgLen), zap.Error(err))
+			s.log.Error("Failed to read message body", "length", msgLen, logx.ErrKey, err)
 			return
 		}
 
 		// 打印插件名和数据长度
 		s.log.Info("Received message",
-			zap.String("plugin", strings.Trim(string(pluginName), "\x00")),
-			zap.Uint32("data_len", msgLen))
+			"plugin", strings.Trim(string(pluginName), "\x00"),
+			"data_len", msgLen)
 		// 上报数据
 		err := s.reporter.Report(body, DefaultPluginTaskID)
 		if err != nil {
 			s.log.Error("Failed to report data",
-				zap.Error(err),
-				zap.String("plugin", strings.Trim(string(pluginName), "\x00")))
+				logx.ErrKey, err,
+				"plugin", strings.Trim(string(pluginName), "\x00"))
 		}
 	}
 }

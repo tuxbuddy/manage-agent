@@ -4,15 +4,43 @@
 package fingerprint
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
+	"github.com/oekit/logx"
 )
+
+// recordedLog 记录 (level, message) 的内存 slog handler，
+// 替代旧 zaptest/observer 的日志断言（zap 换栈 logx 后等价物）。
+type recordedLog struct {
+	mu      sync.Mutex
+	entries []recordedEntry
+}
+
+type recordedEntry struct {
+	level   slog.Level
+	message string
+}
+
+func (r *recordedLog) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn
+}
+
+func (r *recordedLog) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries = append(r.entries, recordedEntry{level: rec.Level, message: rec.Message})
+	return nil
+}
+
+func (r *recordedLog) WithAttrs([]slog.Attr) slog.Handler { return r }
+
+func (r *recordedLog) WithGroup(string) slog.Handler { return r }
 
 // -----------------------------------------------------------------------------
 // 辅助构造：mkIface / ipNet / mac
@@ -162,8 +190,8 @@ func TestChooseInterface_PrivateNet(t *testing.T) {
 
 // 2.6: 全机器只存在公网 IP → 兜底选中并打 WARN。
 func TestChooseInterface_PublicFallbackWarns(t *testing.T) {
-	core, recorded := observer.New(zapcore.WarnLevel)
-	logger := zap.New(core)
+	rec := &recordedLog{}
+	logger := logx.NewSlogLogger("test", logx.WithHandler(rec), logx.WithLevel(logx.LevelWarn))
 
 	ifaces := []netIface{
 		mkIface("eth0", net.FlagUp, "aa:bb:cc:dd:ee:00", "1.2.3.4/24"),
@@ -175,13 +203,15 @@ func TestChooseInterface_PublicFallbackWarns(t *testing.T) {
 	if fp.Iface != "eth0" || fp.IP != "1.2.3.4" {
 		t.Errorf("got %+v, want iface=eth0 ip=1.2.3.4", fp)
 	}
-	logs := recorded.All()
+	rec.mu.Lock()
+	logs := rec.entries
+	rec.mu.Unlock()
 	if len(logs) == 0 {
 		t.Fatal("expected at least one WARN log, got none")
 	}
 	foundFallback := false
 	for _, entry := range logs {
-		if entry.Level == zapcore.WarnLevel && strings.Contains(entry.Message, "fell back") {
+		if entry.level == slog.LevelWarn && strings.Contains(entry.message, "fell back") {
 			foundFallback = true
 		}
 	}

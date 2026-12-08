@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
@@ -279,7 +279,7 @@ func startScriptPlugin(t *testing.T, name, shebang string) *RunningPlugin {
 		StartTime: time.Now(),
 		Cmd:       cmd,
 		doneCh:    make(chan error),
-		log:       zap.NewNop(),
+		log:       logx.Nop(),
 	}
 	go func() {
 		rp.doneCh <- rp.Cmd.Wait()

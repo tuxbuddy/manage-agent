@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
@@ -109,16 +109,16 @@ func run() error {
 	})
 	defer agentlog.Sync()
 
-	log.Info("starting ocm-agent", zap.String("version", version.String()))
+	log.Info("starting ocm-agent", "version", version.String())
 
 	// cgroup 资源限制
 	if cfg.CGroup.Enabled {
 		if err := cgroup.Apply(cfg.CGroup.CGroupPath, cfg.CGroup.CPUPercent, cfg.CGroup.MemoryMB); err != nil {
-			log.Warn("cgroup apply failed", zap.Error(err))
+			log.Warn("cgroup apply failed", logx.ErrKey, err)
 		} else {
 			log.Info("cgroup limits applied",
-				zap.Int("cpu_percent", cfg.CGroup.CPUPercent),
-				zap.Int("memory_mb", cfg.CGroup.MemoryMB))
+				"cpu_percent", cfg.CGroup.CPUPercent,
+				"memory_mb", cfg.CGroup.MemoryMB)
 		}
 	}
 
@@ -141,11 +141,11 @@ func run() error {
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {
 		log.Info("HTTP control-plane reporter enabled",
-			zap.String("base_url", cfg.ControlPlane.BaseURL),
-			zap.Bool("apply_repositories", cfg.ControlPlane.ApplyRepositories))
+			"base_url", cfg.ControlPlane.BaseURL,
+			"apply_repositories", cfg.ControlPlane.ApplyRepositories)
 		var pluginManager *plugin.Manager
 		if pm, pmErr := plugin.NewPluginManager(cfg, log); pmErr != nil {
-			log.Info("plugin manager not started", zap.Error(pmErr))
+			log.Info("plugin manager not started", logx.ErrKey, pmErr)
 		} else {
 			pluginManager = pm
 			pluginManager.Start()
@@ -175,21 +175,21 @@ func run() error {
 			Logger:      log,
 		})
 		if err != nil {
-			log.Error("fingerprint detection failed", zap.Error(err))
+			log.Error("fingerprint detection failed", logx.ErrKey, err)
 			return fmt.Errorf("fingerprint detection: %w", err)
 		}
 		// 成功探测后打出指纹日志；ipv6 空串表示未探测到合法 v6。
 		// 注意：REGISTER 帧仅携 v4，fp.IPv6 在本 change 中仅用于日志观测，
 		// 待后续联动修改 common.proto / asset-manager 后再上报。
 		log.Info("fingerprint detected",
-			zap.String("iface", fp.Iface),
-			zap.String("ip", fp.IP),
-			zap.String("ipv6", fp.IPv6),
-			zap.String("mac", fp.MAC))
+			"iface", fp.Iface,
+			"ip", fp.IP,
+			"ipv6", fp.IPv6,
+			"mac", fp.MAC)
 		reg := register.New(conn, cfg.DataDir, uuid, fp.IP, fp.MAC, log)
 		agentID, err = reg.Execute()
 		if err != nil {
-			log.Error("registration failed", zap.Error(err))
+			log.Error("registration failed", logx.ErrKey, err)
 			return fmt.Errorf("registration: %w", err)
 		}
 		// 注册完成后，使用 mTLS 重新建立连接。
@@ -201,11 +201,11 @@ func run() error {
 		id, err := identity.LoadAgentID(cfg.DataDir)
 		if err != nil {
 			log.Error("recover agent_id from client cert failed",
-				zap.String("data_dir", cfg.DataDir), zap.Error(err))
+				"data_dir", cfg.DataDir, logx.ErrKey, err)
 			return fmt.Errorf("recover agent_id from client cert: %w", err)
 		}
 		agentID = id
-		log.Info("agent_id recovered from client cert", zap.Uint64("agent_id", agentID))
+		log.Info("agent_id recovered from client cert", "agent_id", agentID)
 	}
 
 	// 初始化 ongoing-tasks 的 SQLite 存储（跨 epoch 共享，生命周期跟随进程）。
@@ -216,7 +216,7 @@ func run() error {
 	store, err := data.NewOngoingStore(ongoingDB)
 	if err != nil {
 		log.Error("failed to open ongoing-tasks DB; large-data reports will be rejected",
-			zap.String("path", ongoingDB), zap.Error(err))
+			"path", ongoingDB, logx.ErrKey, err)
 	}
 	if store != nil {
 		defer store.Close()
@@ -245,16 +245,16 @@ func run() error {
 		log,
 	).Start(cleanerCtx)
 	log.Info("taskrunner workdir cleaner started",
-		zap.String("tasks_dir", tasksDir),
-		zap.Int("ttl_sec", cfg.Taskrunner.WorkDirTTLSec),
-		zap.Int("interval_sec", cfg.Taskrunner.WorkDirCleanupIntervalSec))
+		"tasks_dir", tasksDir,
+		"ttl_sec", cfg.Taskrunner.WorkDirTTLSec,
+		"interval_sec", cfg.Taskrunner.WorkDirCleanupIntervalSec)
 
 	// 目录保护
 	installDir := BasePath
 	protect.Protect(installDir, log)
 	defer protect.Unprotect(installDir, log)
 
-	log.Info("agent running", zap.Uint64("agent_id", agentID))
+	log.Info("agent running", "agent_id", agentID)
 
 	// 主循环：等待关闭信号。
 	<-quit
@@ -274,12 +274,12 @@ func connectionSupervisor(
 	configPath string,
 	store *data.OngoingStore,
 	quit <-chan struct{},
-	log *zap.Logger,
+	log logx.Logger,
 ) {
 	epoch := 0
 	for {
 		epoch++
-		log.Info("starting connection epoch", zap.Int("epoch", epoch), zap.Uint64("agent_id", agentID))
+		log.Info("starting connection epoch", "epoch", epoch, "agent_id", agentID)
 
 		// 创建 epoch-scoped context。
 		epochCtx, epochCancel := context.WithCancel(context.Background())
@@ -339,7 +339,7 @@ func connectionSupervisor(
 		}, log)
 		if runnerErr != nil {
 			log.Error("taskrunner.NewRunner failed; run_artifact tasks will be rejected",
-				zap.Error(runnerErr))
+				logx.ErrKey, runnerErr)
 		}
 
 		actionRouter := action.NewRouter(action.Options{
@@ -380,13 +380,13 @@ func connectionSupervisor(
 		// 数据通道服务器
 		dataChanServer := dc.NewServer(UnixSocketPath, log, reporter)
 		if err := dataChanServer.Start(); err != nil {
-			log.Error("failed to start data channel server", zap.Error(err))
+			log.Error("failed to start data channel server", logx.ErrKey, err)
 		}
 
 		// 插件管理器
 		pluginManager, pluginErr := plugin.NewPluginManager(cfg, log)
 		if pluginErr != nil {
-			log.Error("failed to start plugin manager", zap.Error(pluginErr))
+			log.Error("failed to start plugin manager", logx.ErrKey, pluginErr)
 		} else {
 			pluginManager.Start()
 		}
@@ -395,14 +395,14 @@ func connectionSupervisor(
 		collector := data.NewCollector(collectorConfigFrom(&cfg.Collector), reporter, agentID, log)
 		collector.RunWithContext(epochCtx)
 
-		log.Info("epoch components started", zap.Int("epoch", epoch))
+		log.Info("epoch components started", "epoch", epoch)
 
 		// --- 等待断连信号或关闭信号 ---
 		select {
 		case <-conn.Notify():
-			log.Warn("connection lost, stopping epoch components", zap.Int("epoch", epoch))
+			log.Warn("connection lost, stopping epoch components", "epoch", epoch)
 		case <-quit:
-			log.Info("shutdown signal received, stopping epoch", zap.Int("epoch", epoch))
+			log.Info("shutdown signal received, stopping epoch", "epoch", epoch)
 			epochCancel()
 			hbReporter.Stop()
 			reporter.Stop()
@@ -426,13 +426,13 @@ func connectionSupervisor(
 		conn.Close()
 
 		// --- 重连 ---
-		log.Info("starting reconnect loop", zap.Int("epoch", epoch))
+		log.Info("starting reconnect loop", "epoch", epoch)
 		if !reconnector.ReconnectLoop(quit) {
 			log.Info("shutdown during reconnect")
 			return
 		}
 		conn.ResetForNewEpoch()
-		log.Info("reconnect succeeded, starting new epoch", zap.Int("epoch", epoch+1))
+		log.Info("reconnect succeeded, starting new epoch", "epoch", epoch+1)
 	}
 }
 

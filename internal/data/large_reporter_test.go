@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -65,7 +65,7 @@ func (f *fakeSender) framesOfType(ft protocol.FrameType) []*protocol.Frame {
 
 func newTestLargeReporter(t *testing.T, cfg LargeReporterConfig) (*LargeReporter, *fakeSender, *OngoingStore) {
 	t.Helper()
-	log := zap.NewNop()
+	log := logx.Nop()
 	dir := t.TempDir()
 	store, err := NewOngoingStore(filepath.Join(dir, "ongoing.db"))
 	if err != nil {
@@ -169,7 +169,7 @@ func TestLargeReporter_DirectRequireFragAfterUpload(t *testing.T) {
 	cfg := DefaultLargeReporterConfig()
 	cfg.PerFragmentTimeout = 100 * time.Millisecond
 	sender := &fakeSender{}
-	reporter := NewLargeReporter(sender, nil, 10086, cfg, zap.NewNop())
+	reporter := NewLargeReporter(sender, nil, 10086, cfg, logx.Nop())
 	inbox := make(chan *protocol.Frame, 1)
 
 	payload, err := proto.Marshal(&datapb.DataRequireFragPayload{

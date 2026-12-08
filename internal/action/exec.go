@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
@@ -27,12 +27,12 @@ type ExecCmdAction struct {
 // 这是旧 TCP 通道补齐 package_install / 通用排障命令的入口。
 type ExecExecutor struct {
 	reporter upgrade.Reporter
-	log      *zap.Logger
+	log      logx.Logger
 }
 
-func NewExecExecutor(reporter upgrade.Reporter, log *zap.Logger) *ExecExecutor {
+func NewExecExecutor(reporter upgrade.Reporter, log logx.Logger) *ExecExecutor {
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	return &ExecExecutor{reporter: reporter, log: log}
 }
@@ -89,7 +89,7 @@ func (e *ExecExecutor) Execute(ctx context.Context, taskID string, action ExecCm
 }
 
 func (e *ExecExecutor) report(_ context.Context, taskID, status, reason, detail string) error {
-	e.log.Info("exec_cmd finished", zap.String("task_id", taskID), zap.String("status", status))
+	e.log.Info("exec_cmd finished", "task_id", taskID, "status", status)
 	if e.reporter == nil {
 		return nil
 	}

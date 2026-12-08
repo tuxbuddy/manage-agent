@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/filepull"
@@ -156,7 +156,7 @@ func TestRouter_UpgradeDispatched(t *testing.T) {
 		Upgrader: up,
 		Reporter: rep,
 		AgentID:  7,
-		Log:      zap.NewNop(),
+		Log:      logx.Nop(),
 	})
 
 	frame := buildFrame(t, KindUpgrade, "task-1", upgrade.UpgradeAction{
@@ -213,7 +213,7 @@ func TestRouter_CancellationPropagates(t *testing.T) {
 		Upgrader: up,
 		Reporter: &capturingReporter{},
 		AgentID:  7,
-		Log:      zap.NewNop(),
+		Log:      logx.Nop(),
 		Ctx:      ctx,
 	})
 
@@ -244,7 +244,7 @@ func TestRouter_ConcurrentUpgradeRejected(t *testing.T) {
 		Upgrader: up,
 		Reporter: rep,
 		AgentID:  7,
-		Log:      zap.NewNop(),
+		Log:      logx.Nop(),
 	})
 
 	f1 := buildFrame(t, KindUpgrade, "task-A", upgrade.UpgradeAction{MD5: "m"})
@@ -276,7 +276,7 @@ func TestRouter_UpgradePayloadDecodeError(t *testing.T) {
 	up := &fakeUpgrader{}
 	rep := &capturingReporter{}
 
-	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: logx.Nop()})
 
 	// payload 是合法的 JSON（信封本身能正常序列化），但不是合法的
 	// UpgradeAction——这里给的是一个数字而不是对象。
@@ -306,7 +306,7 @@ func TestRouter_UpgradePayloadDecodeError(t *testing.T) {
 func TestRouter_ExecCmdReportsNotImplemented(t *testing.T) {
 	up := &fakeUpgrader{}
 	rep := &capturingReporter{}
-	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: logx.Nop()})
 
 	r.HandleTaskPush(buildFrame(t, KindExecCmd, "task-exec", map[string]string{"cmd": "ls"}))
 
@@ -330,7 +330,7 @@ func TestRouter_FilePullDispatched(t *testing.T) {
 		Puller:       puller,
 		Reporter:     rep,
 		FileReporter: fileRep,
-		Log:          zap.NewNop(),
+		Log:          logx.Nop(),
 	})
 
 	r.HandleTaskPush(buildFrame(t, KindFilePull, "task-file",
@@ -363,7 +363,7 @@ func TestRouter_FilePullConcurrent(t *testing.T) {
 	r := NewRouter(Options{
 		Puller:       puller,
 		FileReporter: fileRep,
-		Log:          zap.NewNop(),
+		Log:          logx.Nop(),
 	})
 
 	r.HandleTaskPush(buildFrame(t, KindFilePull, "task-A",
@@ -388,7 +388,7 @@ func TestRouter_FilePullDecodeError(t *testing.T) {
 	r := NewRouter(Options{
 		Puller:       puller,
 		FileReporter: fileRep,
-		Log:          zap.NewNop(),
+		Log:          logx.Nop(),
 	})
 
 	// 合法的 JSON 信封，但 payload 是个数字，不是 FilePullAction。
@@ -411,7 +411,7 @@ func TestRouter_FilePullDecodeError(t *testing.T) {
 
 func TestRouter_FilePullNilPullerReportsError(t *testing.T) {
 	fileRep := &captureFileReporter{}
-	r := NewRouter(Options{FileReporter: fileRep, Log: zap.NewNop()})
+	r := NewRouter(Options{FileReporter: fileRep, Log: logx.Nop()})
 
 	r.HandleTaskPush(buildFrame(t, KindFilePull, "task-no-puller",
 		map[string]interface{}{"local_path": "/a"}))
@@ -425,7 +425,7 @@ func TestRouter_FilePullNilPullerReportsError(t *testing.T) {
 func TestRouter_UnknownKindReportsError(t *testing.T) {
 	up := &fakeUpgrader{}
 	rep := &capturingReporter{}
-	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: logx.Nop()})
 
 	r.HandleTaskPush(buildFrame(t, Kind("mystery"), "task-?", map[string]int{}))
 
@@ -437,7 +437,7 @@ func TestRouter_UnknownKindReportsError(t *testing.T) {
 
 func TestRouter_NilUpgraderReportsError(t *testing.T) {
 	rep := &capturingReporter{}
-	r := NewRouter(Options{Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Reporter: rep, Log: logx.Nop()})
 
 	r.HandleTaskPush(buildFrame(t, KindUpgrade, "task-no-up", upgrade.UpgradeAction{MD5: "m"}))
 
@@ -450,7 +450,7 @@ func TestRouter_NilUpgraderReportsError(t *testing.T) {
 func TestRouter_InvalidEnvelope_Silenced(t *testing.T) {
 	rep := &capturingReporter{}
 	up := &fakeUpgrader{}
-	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: logx.Nop()})
 
 	// 完全损坏的 payload——根本不是 JSON。
 	r.HandleTaskPush(&protocol.Frame{
@@ -471,7 +471,7 @@ func TestRouter_InvalidEnvelope_Silenced(t *testing.T) {
 func TestRouter_UpgraderErrorLogged(t *testing.T) {
 	up := &fakeUpgrader{err: errors.New("boom")}
 	rep := &capturingReporter{}
-	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: zap.NewNop()})
+	r := NewRouter(Options{Upgrader: up, Reporter: rep, Log: logx.Nop()})
 
 	r.HandleTaskPush(buildFrame(t, KindUpgrade, "task-err", upgrade.UpgradeAction{MD5: "m"}))
 	waitCalls(t, &up.calls, 1)

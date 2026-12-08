@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"gopkg.in/yaml.v3"
@@ -63,7 +63,7 @@ var packageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+@/-]*$`)
 // executeOpsTask 执行一个运维目标。restartAfter=true 表示报告成功后应退出进程，
 // 由 systemd / supervisor 拉起。
 func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, log *zap.Logger, plugins PluginController,
+	task OpsTask, client *Client, agentID uint64, log logx.Logger, plugins PluginController,
 ) (OpsReport, bool) {
 	timeout := time.Duration(task.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -115,7 +115,7 @@ var pluginNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // list/status/run/stop/enable/disable/install/uninstall。
 // 默认关闭，需显式设置 control_plane.allow_plugin_management。
 func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, plugins PluginController, log *zap.Logger,
+	task OpsTask, client *Client, agentID uint64, plugins PluginController, log logx.Logger,
 ) (OpsReport, bool) {
 	if plugins == nil {
 		return failed("plugin manager is not available (no plugin config directory)")
@@ -177,7 +177,7 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 // executePluginInstall 从控制面 artifact 下载插件可执行文件，写入插件配置目录，
 // 由调用方在回报后重启 agent 让插件管理器重新加载。
 func executePluginInstall(ctx context.Context, cfg config.ControlPlaneConfig, dataDir, name string,
-	payload pluginActionPayload, client *Client, agentID uint64, log *zap.Logger,
+	payload pluginActionPayload, client *Client, agentID uint64, log logx.Logger,
 ) (OpsReport, bool) {
 	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
 		return failed("plugins_conf_dir is not configured")
@@ -228,7 +228,7 @@ func executePluginInstall(ctx context.Context, cfg config.ControlPlaneConfig, da
 	if err := writeInstalledPluginConfig(configPath, name, target, payload.Config, payload.Enable); err != nil {
 		return failed("write plugin config: " + err.Error())
 	}
-	log.Info("plugin installed", zap.String("plugin", name), zap.String("binary", target))
+	log.Info("plugin installed", "plugin", name, "binary", target)
 	result, _ := json.Marshal(map[string]any{
 		"installed": name, "binary": target, "config": configPath, "restart": true,
 	})
@@ -395,7 +395,7 @@ func executeConfigFetch(ctx context.Context, cfg config.ControlPlaneConfig,
 }
 
 func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+	task OpsTask, client *Client, agentID uint64, log logx.Logger,
 ) (OpsReport, bool) {
 	if !cfg.AllowUpgrade {
 		return failed("upgrade is disabled by control_plane.allow_upgrade")
@@ -426,7 +426,7 @@ func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 	if err := os.Rename(next, current); err != nil {
 		return failed("replace binary: " + err.Error())
 	}
-	log.Info("agent upgraded", zap.String("version", payload.Version))
+	log.Info("agent upgraded", "version", payload.Version)
 	result, _ := json.Marshal(map[string]any{"version": payload.Version, "restart": true})
 	return OpsReport{Status: "success", Message: "upgraded", Result: result}, true
 }
@@ -447,7 +447,7 @@ func isGzipTarFile(path string) bool {
 }
 
 func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
+	task OpsTask, client *Client, agentID uint64, log logx.Logger,
 ) (OpsReport, bool) {
 	var payload runArtifactPayload
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
@@ -508,13 +508,13 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 		status = "failed"
 		message = fmt.Sprintf("artifact exited with code %d", execResult.ExitCode)
 	}
-	log.Info("run_artifact finished", zap.String("status", status),
-		zap.Int("exit_code", execResult.ExitCode))
+	log.Info("run_artifact finished", "status", status,
+		"exit_code", execResult.ExitCode)
 	return OpsReport{Status: status, Message: message, Result: result}, false
 }
 
 func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client, agentID uint64,
-	log *zap.Logger,
+	log logx.Logger,
 ) (OpsReport, bool) {
 	var payload struct {
 		LocalPath string `json:"local_path"`
@@ -546,7 +546,7 @@ func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client
 	}
 	result, _ := json.Marshal(map[string]any{"status": "ok", "artifact_id": artifact.ID,
 		"md5": artifact.MD5, "size": artifact.Size})
-	log.Info("file_pull uploaded", zap.String("path", payload.LocalPath), zap.Uint64("artifact_id", artifact.ID))
+	log.Info("file_pull uploaded", "path", payload.LocalPath, "artifact_id", artifact.ID)
 	return OpsReport{Status: "success", Message: "file uploaded", Result: result}, false
 }
 

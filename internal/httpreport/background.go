@@ -5,7 +5,7 @@ import (
 	"os"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
@@ -14,7 +14,7 @@ import (
 var exitProcess = func(code int) { os.Exit(code) }
 
 func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger, plugins PluginController,
+	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 ) {
 	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
 	if interval < 3*time.Second {
@@ -30,17 +30,17 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 		tasks, err := client.OpsTasks(ctx, id, 5)
 		if err != nil {
 			if ctx.Err() == nil {
-				log.Warn("pull ops tasks failed", zap.Error(err))
+				log.Warn("pull ops tasks failed", logx.ErrKey, err)
 			}
 			return
 		}
 		for _, task := range tasks {
 			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins)
 			if err := reportWithRetry(ctx, client, id, task.TargetID, report); err != nil {
-				log.Warn("report ops result failed", zap.Uint64("target_id", task.TargetID), zap.Error(err))
+				log.Warn("report ops result failed", "target_id", task.TargetID, logx.ErrKey, err)
 			}
 			if restart {
-				log.Info("restarting agent after ops task", zap.Uint64("target_id", task.TargetID))
+				log.Info("restarting agent after ops task", "target_id", task.TargetID)
 				time.Sleep(500 * time.Millisecond)
 				exitProcess(0)
 				return
@@ -79,7 +79,7 @@ func reportWithRetry(ctx context.Context, client *Client, agentID, targetID uint
 const maxPendingSamples = 10000
 
 func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, log *zap.Logger,
+	cfg config.ControlPlaneConfig, log logx.Logger,
 ) {
 	interval := time.Duration(cfg.MetricsIntervalSec) * time.Second
 	if interval < 10*time.Second {
@@ -106,7 +106,7 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 		}
 		if err := client.UploadMetrics(ctx, id, samples); err != nil {
 			if ctx.Err() == nil {
-				log.Warn("upload metrics failed; will retry next tick", zap.Error(err))
+				log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
 			}
 			pending = append([]MetricSample(nil), samples...)
 		}
@@ -125,7 +125,7 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 }
 
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, dataDir string, log *zap.Logger, plugins PluginController,
+	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 ) {
 	interval := time.Duration(cfg.InventoryIntervalSec) * time.Second
 	if interval < 5*time.Minute {
@@ -142,7 +142,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 		for attempt := 0; attempt < 3; attempt++ {
 			if err = client.UploadInventory(ctx, id, inventory); err == nil {
 				if ctx.Err() == nil {
-					log.Info("inventory uploaded", zap.Int("packages", len(inventory.Packages)))
+					log.Info("inventory uploaded", "packages", len(inventory.Packages))
 				}
 				return
 			}
@@ -150,7 +150,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 				return
 			}
 			log.Warn("upload inventory failed",
-				zap.Int("attempt", attempt+1), zap.Error(err))
+				"attempt", attempt+1, logx.ErrKey, err)
 			select {
 			case <-ctx.Done():
 				return
@@ -158,7 +158,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 			}
 		}
 		if ctx.Err() == nil {
-			log.Warn("inventory upload dropped after retries", zap.Error(err))
+			log.Warn("inventory upload dropped after retries", logx.ErrKey, err)
 		}
 	}
 	go collector()

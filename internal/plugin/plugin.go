@@ -2,7 +2,7 @@ package plugin
 
 import (
 	"fmt"
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"math/rand"
 	"os"
 	"regexp"
@@ -29,7 +29,7 @@ type Plugin struct {
 	Description string `json:"description" yaml:"description" toml:"description"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`
-	log        *zap.Logger
+	log        logx.Logger
 }
 
 // Validate 插件配置校验
@@ -54,12 +54,12 @@ func (p *Plugin) Validate() error {
 	if err != nil {
 		return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
 	}
-	p.log.Debug("Evaluated cron expression", zap.String("cron", cronExpr))
+	p.log.Debug("Evaluated cron expression", "cron", cronExpr)
 	p.Cron = cronExpr
 
 	if p.Timeout > 7200 {
 		p.log.Warn("timeout is too long, setting to 7200",
-			zap.String("name", p.Name), zap.Int("timeout", p.Timeout))
+			"name", p.Name, "timeout", p.Timeout)
 		p.Timeout = 7200
 	}
 	return nil
@@ -78,7 +78,7 @@ var rRangePattern = regexp.MustCompile(`R\((\d+)-(\d+)\)`)
 
 // EvaluateCronExpr 处理cron表达式中的随机部分
 func (p *Plugin) EvaluateCronExpr() (string, error) {
-	p.log.Debug("Evaluating cron expression", zap.String("cron", p.Cron))
+	p.log.Debug("Evaluating cron expression", "cron", p.Cron)
 	result := rRangePattern.ReplaceAllStringFunc(p.Cron, func(match string) string {
 		groups := rRangePattern.FindStringSubmatch(match)
 		if len(groups) != 3 {

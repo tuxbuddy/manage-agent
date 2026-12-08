@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -38,7 +38,7 @@ type LargeReporter struct {
 	store   *OngoingStore
 	agentID uint64
 	cfg     LargeReporterConfig
-	log     *zap.Logger
+	log     logx.Logger
 
 	mu         sync.Mutex
 	pending    map[uint64]chan *protocol.Frame // task_id -> 收件箱
@@ -109,7 +109,7 @@ type largeMetrics struct {
 // 在任何 Report 调用成功之前，必须已经把它的处理器注册到 Dispatcher
 // 上——未注册处理器意味着没有响应路由，每次 Report 调用都会因等待
 // DATA_REQ_NEW_RESP 而超时。
-func NewLargeReporter(conn ConnectorSender, store *OngoingStore, agentID uint64, cfg LargeReporterConfig, log *zap.Logger) *LargeReporter {
+func NewLargeReporter(conn ConnectorSender, store *OngoingStore, agentID uint64, cfg LargeReporterConfig, log logx.Logger) *LargeReporter {
 	if cfg.PerFragmentTimeout == 0 {
 		cfg.PerFragmentTimeout = DefaultLargeReporterConfig().PerFragmentTimeout
 	}
@@ -160,8 +160,8 @@ func (r *LargeReporter) RegisterHandlers(d *connector.Dispatcher) {
 func (r *LargeReporter) Report(data []byte, dataID uint64, sourcePath string) error {
 	if uint64(len(data)) > r.cfg.MaxDataSize {
 		r.log.Error("large-data report rejected (oversize)",
-			zap.Int("size", len(data)), zap.Uint64("max", r.cfg.MaxDataSize),
-			zap.Uint64("data_id", dataID))
+			"size", len(data), "max", r.cfg.MaxDataSize,
+			"data_id", dataID)
 		atomic.AddUint64(&r.metrics.oversizeDropped, 1)
 		return fmt.Errorf("oversize: %d > %d", len(data), r.cfg.MaxDataSize)
 	}
@@ -175,11 +175,11 @@ func (r *LargeReporter) Report(data []byte, dataID uint64, sourcePath string) er
 	if r.store != nil {
 		if existing, ok, err := r.store.GetByDataID(dataID); err != nil {
 			r.log.Warn("ongoing store lookup failed",
-				zap.Uint64("data_id", dataID), zap.Error(err))
+				"data_id", dataID, logx.ErrKey, err)
 		} else if ok && existing.MD5 == md5Hex && existing.TotalSize == totalSize {
 			oldTaskID = existing.TaskID
 			r.log.Info("found existing ongoing task, will resume",
-				zap.Uint64("data_id", dataID), zap.Uint64("task_id", oldTaskID))
+				"data_id", dataID, "task_id", oldTaskID)
 		}
 	}
 
@@ -243,7 +243,7 @@ func (r *LargeReporter) runSession(data []byte, dataID, totalSize uint64, md5Hex
 			SourcePath: sourcePath, CreateTime: time.Now().Unix(),
 		}); err != nil {
 			r.log.Warn("ongoing store upsert (placeholder) failed",
-				zap.Uint64("data_id", dataID), zap.Error(err))
+				"data_id", dataID, logx.ErrKey, err)
 		}
 	}
 	reqSeq, err := r.sendFrameSeq(protocol.TypeDataReqNew, reqNew)
@@ -304,8 +304,8 @@ func (r *LargeReporter) runSession(data []byte, dataID, totalSize uint64, md5Hex
 		if waitKey != serverTaskID {
 			if err := r.store.UpdateTaskID(waitKey, serverTaskID); err != nil {
 				r.log.Warn("ongoing store update task_id failed",
-					zap.Uint64("old", waitKey), zap.Uint64("new", serverTaskID),
-					zap.Error(err))
+					"old", waitKey, "new", serverTaskID,
+					logx.ErrKey, err)
 			}
 		}
 	}
@@ -431,8 +431,8 @@ func (r *LargeReporter) sendFragmentWithRetry(inbox <-chan *protocol.Frame, uplo
 			if attempt < r.cfg.PerFragmentRetries {
 				atomic.AddUint64(&r.metrics.framesResent, 1)
 				r.log.Warn("fragment ack timeout, retransmitting",
-					zap.Uint64("task_id", taskID), zap.Uint64("frag_id", upload.GetFragmentId()),
-					zap.Int("attempt", attempt+1))
+					"task_id", taskID, "frag_id", upload.GetFragmentId(),
+					"attempt", attempt+1)
 				continue
 			}
 			// 重试预算耗尽——告知服务端（fire-and-forget）。
@@ -503,7 +503,7 @@ func (r *LargeReporter) sendFrame(frameType protocol.FrameType, payload proto.Me
 func (r *LargeReporter) sendFrameSeq(frameType protocol.FrameType, payload proto.Message) (uint32, error) {
 	if frameType.IsLargeDataDownlink() {
 		r.log.Error("direction violation: agent attempted to send downlink-only frame",
-			zap.String("type", frameType.String()))
+			"type", frameType.String())
 		return 0, fmt.Errorf("direction violation: %s is downlink-only", frameType.String())
 	}
 	bytes, err := proto.Marshal(payload)
@@ -532,7 +532,7 @@ func (r *LargeReporter) emitError(taskID uint64, errCode int32, errMsg string) {
 	}
 	if err := r.sendFrame(protocol.TypeDataError, payload); err != nil {
 		r.log.Warn("send DATA_ERROR failed",
-			zap.Uint64("task_id", taskID), zap.Error(err))
+			"task_id", taskID, logx.ErrKey, err)
 	}
 }
 
@@ -611,7 +611,7 @@ func (r *LargeReporter) waitFrameAny(inbox <-chan *protocol.Frame, allowed []pro
 			// 不在允许集合中——丢弃并继续等待（例如对前一片的零星
 			// 重复 DATA_REQUIRE_FRAG）。
 			r.log.Debug("unexpected frame while waiting, dropping",
-				zap.String("type", f.Type.String()))
+				"type", f.Type.String())
 		case <-timer.C:
 			return nil, fmt.Errorf("timeout waiting for one of %v", allowed)
 		}
@@ -629,23 +629,23 @@ func (r *LargeReporter) routeByTaskID(taskID uint64, frame *protocol.Frame) {
 	r.mu.Unlock()
 	if ch == nil {
 		r.log.Debug("no inbox for task_id, dropping frame",
-			zap.Uint64("task_id", taskID),
-			zap.String("type", frame.Type.String()))
+			"task_id", taskID,
+			"type", frame.Type.String())
 		return
 	}
 	select {
 	case ch <- frame:
 	default:
 		r.log.Warn("inbox full, dropping frame",
-			zap.Uint64("task_id", taskID),
-			zap.String("type", frame.Type.String()))
+			"task_id", taskID,
+			"type", frame.Type.String())
 	}
 }
 
 func (r *LargeReporter) onReqNewResp(frame *protocol.Frame) {
 	p := &datapb.DataReqNewRespPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_REQ_NEW_RESP decode failed", zap.Error(err))
+		r.log.Warn("DATA_REQ_NEW_RESP decode failed", logx.ErrKey, err)
 		return
 	}
 	// 对于 resume 响应，载荷中的 task_id 与我们之前注册的 inbox 匹配。
@@ -657,7 +657,7 @@ func (r *LargeReporter) onReqNewResp(frame *protocol.Frame) {
 		select {
 		case ch <- frame:
 		default:
-			r.log.Warn("inbox full for reqNewResp", zap.Uint64("task_id", p.GetTaskId()))
+			r.log.Warn("inbox full for reqNewResp", "task_id", p.GetTaskId())
 		}
 		return
 	}
@@ -670,7 +670,7 @@ func (r *LargeReporter) onReqNewResp(frame *protocol.Frame) {
 				select {
 				case ch <- frame:
 				default:
-					r.log.Warn("inbox full for reqNewResp (by seq)", zap.Uint32("seq", seq))
+					r.log.Warn("inbox full for reqNewResp (by seq)", "seq", seq)
 				}
 				return
 			}
@@ -683,19 +683,19 @@ func (r *LargeReporter) onReqNewResp(frame *protocol.Frame) {
 			select {
 			case ch <- frame:
 			default:
-				r.log.Warn("inbox full for reqNewResp (placeholder)", zap.Uint64("placeholder", k))
+				r.log.Warn("inbox full for reqNewResp (placeholder)", "placeholder", k)
 			}
 			return
 		}
 	}
 	r.log.Debug("DATA_REQ_NEW_RESP arrived with no waiter",
-		zap.Uint64("task_id", p.GetTaskId()))
+		"task_id", p.GetTaskId())
 }
 
 func (r *LargeReporter) onRequireFrag(frame *protocol.Frame) {
 	p := &datapb.DataRequireFragPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_REQUIRE_FRAG decode failed", zap.Error(err))
+		r.log.Warn("DATA_REQUIRE_FRAG decode failed", logx.ErrKey, err)
 		return
 	}
 	r.routeByTaskID(p.GetTaskId(), frame)
@@ -704,7 +704,7 @@ func (r *LargeReporter) onRequireFrag(frame *protocol.Frame) {
 func (r *LargeReporter) onUploadFragResp(frame *protocol.Frame) {
 	p := &datapb.DataUploadFragRespPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_UPLOAD_FRAG_RESP decode failed", zap.Error(err))
+		r.log.Warn("DATA_UPLOAD_FRAG_RESP decode failed", logx.ErrKey, err)
 		return
 	}
 	r.routeByTaskID(p.GetTaskId(), frame)
@@ -713,7 +713,7 @@ func (r *LargeReporter) onUploadFragResp(frame *protocol.Frame) {
 func (r *LargeReporter) onFinish(frame *protocol.Frame) {
 	p := &datapb.DataFinishPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_FINISH decode failed", zap.Error(err))
+		r.log.Warn("DATA_FINISH decode failed", logx.ErrKey, err)
 		return
 	}
 	r.routeByTaskID(p.GetTaskId(), frame)
@@ -722,13 +722,13 @@ func (r *LargeReporter) onFinish(frame *protocol.Frame) {
 func (r *LargeReporter) onRestart(frame *protocol.Frame) {
 	p := &datapb.DataRestartPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_RESTART decode failed", zap.Error(err))
+		r.log.Warn("DATA_RESTART decode failed", logx.ErrKey, err)
 		return
 	}
 	r.log.Warn("received DATA_RESTART from gateway",
-		zap.Uint64("task_id", p.GetTaskId()),
-		zap.Uint64("data_id", p.GetDataId()),
-		zap.String("reason", p.GetReason()))
+		"task_id", p.GetTaskId(),
+		"data_id", p.GetDataId(),
+		"reason", p.GetReason())
 	if p.GetTaskId() != 0 {
 		r.routeByTaskID(p.GetTaskId(), frame)
 		return
@@ -750,13 +750,13 @@ func (r *LargeReporter) onRestart(frame *protocol.Frame) {
 func (r *LargeReporter) onError(frame *protocol.Frame) {
 	p := &datapb.DataErrorPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		r.log.Warn("DATA_ERROR decode failed", zap.Error(err))
+		r.log.Warn("DATA_ERROR decode failed", logx.ErrKey, err)
 		return
 	}
 	r.log.Warn("received DATA_ERROR from gateway",
-		zap.Uint64("task_id", p.GetTaskId()),
-		zap.Int32("err_code", p.GetErrCode()),
-		zap.String("err_msg", p.GetErrMsg()))
+		"task_id", p.GetTaskId(),
+		"err_code", p.GetErrCode(),
+		"err_msg", p.GetErrMsg())
 	// 对 resume 用途而言，把 DATA_ERROR 当作与 DATA_RESTART 等价：
 	// 它是该会话的终态错误，因此 reporter 应当解除阻塞。
 	if p.GetTaskId() != 0 {
@@ -778,7 +778,7 @@ func (r *LargeReporter) Resume(agentDone <-chan struct{}) {
 	}
 	rows, err := r.store.All()
 	if err != nil {
-		r.log.Warn("resume: list ongoing_tasks failed", zap.Error(err))
+		r.log.Warn("resume: list ongoing_tasks failed", logx.ErrKey, err)
 		return
 	}
 	for _, row := range rows {
@@ -788,13 +788,13 @@ func (r *LargeReporter) Resume(agentDone <-chan struct{}) {
 		default:
 		}
 		r.log.Info("resume: retrying ongoing task",
-			zap.Uint64("task_id", row.TaskID),
-			zap.Uint64("data_id", row.DataID),
-			zap.String("source", row.SourcePath))
+			"task_id", row.TaskID,
+			"data_id", row.DataID,
+			"source", row.SourcePath)
 
 		if row.SourcePath == "" {
 			r.log.Warn("resume: empty source_path, deleting row",
-				zap.Uint64("task_id", row.TaskID))
+				"task_id", row.TaskID)
 			_ = r.store.Delete(row.TaskID)
 			continue
 		}
@@ -802,22 +802,22 @@ func (r *LargeReporter) Resume(agentDone <-chan struct{}) {
 		if err != nil {
 			if os.IsNotExist(err) && r.cfg.ResumeSkipOnMissing {
 				r.log.Warn("resume: source file missing, deleting row",
-					zap.Uint64("task_id", row.TaskID),
-					zap.String("source", row.SourcePath))
+					"task_id", row.TaskID,
+					"source", row.SourcePath)
 				_ = r.store.Delete(row.TaskID)
 				continue
 			}
 			r.log.Warn("resume: read source failed",
-				zap.Uint64("task_id", row.TaskID),
-				zap.String("source", row.SourcePath),
-				zap.Error(err))
+				"task_id", row.TaskID,
+				"source", row.SourcePath,
+				logx.ErrKey, err)
 			continue
 		}
 		if err := r.Report(data, row.DataID, row.SourcePath); err != nil {
 			r.log.Warn("resume: Report failed",
-				zap.Uint64("task_id", row.TaskID),
-				zap.Uint64("data_id", row.DataID),
-				zap.Error(err))
+				"task_id", row.TaskID,
+				"data_id", row.DataID,
+				logx.ErrKey, err)
 		}
 	}
 }

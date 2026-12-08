@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -61,7 +61,7 @@ func TestExecute_SuccessWithRegisterResp(t *testing.T) {
 		SeqID:   1,
 		Payload: mustMarshal(t, resp),
 	}}
-	r := New(fc, dir, "uuid-1", "1.2.3.4", "aa:bb:cc:dd:ee:ff", zap.NewNop())
+	r := New(fc, dir, "uuid-1", "1.2.3.4", "aa:bb:cc:dd:ee:ff", logx.Nop())
 	id, err := r.Execute()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -83,7 +83,7 @@ func TestExecute_TypeErrorFrameSurfacesPayload(t *testing.T) {
 		SeqID:   1,
 		Payload: []byte("backend unavailable"),
 	}}
-	r := New(fc, t.TempDir(), "u", "ip", "mac", zap.NewNop())
+	r := New(fc, t.TempDir(), "u", "ip", "mac", logx.Nop())
 	_, err := r.Execute()
 	if err == nil {
 		t.Fatal("expected error")
@@ -104,7 +104,7 @@ func TestExecute_UnexpectedFrameTypeRejected(t *testing.T) {
 		SeqID:   1,
 		Payload: []byte{0x00},
 	}}
-	r := New(fc, t.TempDir(), "u", "ip", "mac", zap.NewNop())
+	r := New(fc, t.TempDir(), "u", "ip", "mac", logx.Nop())
 	_, err := r.Execute()
 	if err == nil {
 		t.Fatal("expected error")
@@ -123,7 +123,7 @@ func TestExecute_BusinessFailurePropagatesErrorMessage(t *testing.T) {
 		SeqID:   1,
 		Payload: mustMarshal(t, resp),
 	}}
-	r := New(fc, t.TempDir(), "u", "ip", "mac", zap.NewNop())
+	r := New(fc, t.TempDir(), "u", "ip", "mac", logx.Nop())
 	_, err := r.Execute()
 	if err == nil {
 		t.Fatal("expected error")
@@ -135,7 +135,7 @@ func TestExecute_BusinessFailurePropagatesErrorMessage(t *testing.T) {
 
 func TestExecute_ReadFrameErrorSurfaced(t *testing.T) {
 	fc := &fakeConn{readErr: fmt.Errorf("EOF")}
-	r := New(fc, t.TempDir(), "u", "ip", "mac", zap.NewNop())
+	r := New(fc, t.TempDir(), "u", "ip", "mac", logx.Nop())
 	_, err := r.Execute()
 	if err == nil {
 		t.Fatal("expected error")
@@ -154,7 +154,7 @@ func TestPersistCert_MkdirAllErrorChecked(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	r := New(&fakeConn{}, filepath.Join(blocker, "sub"), "u", "ip", "mac", zap.NewNop())
+	r := New(&fakeConn{}, filepath.Join(blocker, "sub"), "u", "ip", "mac", logx.Nop())
 	err := r.persistCert([]byte("CERT"), []byte("KEY"), []byte("CA"))
 	if err == nil {
 		t.Fatal("expected error when MkdirAll fails")

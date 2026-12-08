@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -304,7 +304,7 @@ func TestUploader_ErrorFallbackChainedToPreviousHandler(t *testing.T) {
 	d.Register(protocol.TypeArtifactError, prev)
 
 	conn := &fakeConn{}
-	u := NewArtifactUploader(conn, d, zap.NewNop())
+	u := NewArtifactUploader(conn, d, logx.Nop())
 	defer u.Close()
 
 	// 投递一个 SeqID 不属于上传器的错误帧（上传器从 2 开始分配；只有在
@@ -335,7 +335,7 @@ func TestUploader_ErrorOwnedBySelfNotForwarded(t *testing.T) {
 	d.Register(protocol.TypeArtifactError, prev)
 
 	conn := &fakeConn{}
-	u := NewArtifactUploader(conn, d, zap.NewNop())
+	u := NewArtifactUploader(conn, d, logx.Nop())
 	defer u.Close()
 
 	// 触发一个 BeginUpload，其响应是带有匹配 SeqID 的错误帧。

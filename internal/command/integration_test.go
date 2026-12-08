@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -43,17 +43,17 @@ func TestIntegration_DispatcherWithAllHandlers(t *testing.T) {
 	}
 
 	fw := &integFW{}
-	disp := connector.NewDispatcher(zap.NewNop())
+	disp := connector.NewDispatcher(logx.Nop())
 
 	// 用 stub 替换 osExit，避免 RESTART 把测试进程退掉。
 	exited := make(chan int, 1)
 	old := command.SwapOsExitForTest(func(code int) { exited <- code })
 	t.Cleanup(func() { command.SwapOsExitForTest(old) })
 
-	disp.Register(protocol.TypeCmdRestart, command.NewRestartHandler(fw, zap.NewNop()).Handle)
-	disp.Register(protocol.TypeCmdConfigFetch, command.NewConfigFetchHandler(fw, cfgPath, zap.NewNop()).Handle)
-	disp.Register(protocol.TypeCmdConfigPush, command.NewConfigPushHandler(fw, cfgPath, func(_ []byte) error { return nil }, zap.NewNop()).Handle)
-	disp.Register(protocol.TypeCmdUpgrade, command.NewUpgradeHandler(fw, zap.NewNop()).Handle)
+	disp.Register(protocol.TypeCmdRestart, command.NewRestartHandler(fw, logx.Nop()).Handle)
+	disp.Register(protocol.TypeCmdConfigFetch, command.NewConfigFetchHandler(fw, cfgPath, logx.Nop()).Handle)
+	disp.Register(protocol.TypeCmdConfigPush, command.NewConfigPushHandler(fw, cfgPath, func(_ []byte) error { return nil }, logx.Nop()).Handle)
+	disp.Register(protocol.TypeCmdUpgrade, command.NewUpgradeHandler(fw, logx.Nop()).Handle)
 
 	// --- CMD_CONFIG_FETCH ---
 	body, _ := proto.Marshal(&commandpb.CmdConfigFetchPayload{TaskId: "tk-fetch"})

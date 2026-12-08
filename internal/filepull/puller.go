@@ -13,7 +13,7 @@ import (
 	"io/fs"
 	"os"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // FilePullAction 是 proto/task/action.proto 中 FilePullAction 的内存映射。
@@ -59,7 +59,7 @@ type Reporter interface {
 
 // LogReporter 是只把报告写到日志的默认 Reporter 实现。
 type LogReporter struct {
-	Log *zap.Logger
+	Log logx.Logger
 }
 
 // ReportTaskStatus 把报告写到所配置的日志记录器。
@@ -68,15 +68,15 @@ func (r *LogReporter) ReportTaskStatus(_ context.Context, taskID string, agentID
 		return nil
 	}
 	r.Log.Info("file_pull report",
-		zap.String("task_id", taskID),
-		zap.Uint64("agent_id", agentID),
-		zap.String("status", rpt.Status),
-		zap.String("artifact_id", rpt.ArtifactID),
-		zap.String("md5", rpt.MD5),
-		zap.Int64("size", rpt.Size),
-		zap.Bool("truncated", rpt.Truncated),
-		zap.String("reason", rpt.Reason),
-		zap.String("detail", rpt.Detail))
+		"task_id", taskID,
+		"agent_id", agentID,
+		"status", rpt.Status,
+		"artifact_id", rpt.ArtifactID,
+		"md5", rpt.MD5,
+		"size", rpt.Size,
+		"truncated", rpt.Truncated,
+		"reason", rpt.Reason,
+		"detail", rpt.Detail)
 	return nil
 }
 
@@ -96,14 +96,14 @@ type Config struct {
 type FilePuller struct {
 	uploader ArtifactUploader
 	reporter Reporter
-	log      *zap.Logger
+	log      logx.Logger
 	cfg      Config
 }
 
 // NewFilePuller 构造一个 FilePuller。uploader 与 reporter 必须非 nil。
-func NewFilePuller(uploader ArtifactUploader, reporter Reporter, cfg Config, log *zap.Logger) *FilePuller {
+func NewFilePuller(uploader ArtifactUploader, reporter Reporter, cfg Config, log logx.Logger) *FilePuller {
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	if cfg.DefaultSource == "" {
 		cfg.DefaultSource = "file_pull"

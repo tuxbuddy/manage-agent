@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // WorkDirCleaner 周期性扫描 tasksDir 下按 task 划分的子目录，删除 mtime
@@ -25,14 +25,14 @@ type WorkDirCleaner struct {
 	tasksDir string
 	ttl      time.Duration
 	interval time.Duration
-	log      *zap.Logger
+	log      logx.Logger
 	now      func() time.Time
 }
 
 // NewWorkDirCleaner 构造 cleaner。interval <=0 时按 ttl/4 默认；ttl
 // <=0 时按 24h 默认。tasksDir 不存在不视为错误（首次启动尚无任务）。
 func NewWorkDirCleaner(tasksDir string, ttl, interval time.Duration,
-	log *zap.Logger) *WorkDirCleaner {
+	log logx.Logger) *WorkDirCleaner {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
@@ -43,7 +43,7 @@ func NewWorkDirCleaner(tasksDir string, ttl, interval time.Duration,
 		}
 	}
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	return &WorkDirCleaner{
 		tasksDir: tasksDir,
@@ -85,7 +85,7 @@ func (c *WorkDirCleaner) SweepOnce() (removed int, firstErr error) {
 			return 0, nil
 		}
 		c.log.Warn("workdir cleaner: ReadDir failed",
-			zap.String("dir", c.tasksDir), zap.Error(err))
+			"dir", c.tasksDir, logx.ErrKey, err)
 		return 0, err
 	}
 	threshold := c.now().Add(-c.ttl)
@@ -97,7 +97,7 @@ func (c *WorkDirCleaner) SweepOnce() (removed int, firstErr error) {
 		info, err := os.Stat(full)
 		if err != nil {
 			c.log.Warn("workdir cleaner: stat failed",
-				zap.String("path", full), zap.Error(err))
+				"path", full, logx.ErrKey, err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -108,15 +108,15 @@ func (c *WorkDirCleaner) SweepOnce() (removed int, firstErr error) {
 		}
 		if err := os.RemoveAll(full); err != nil {
 			c.log.Warn("workdir cleaner: remove failed",
-				zap.String("path", full), zap.Error(err))
+				"path", full, logx.ErrKey, err)
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
 		c.log.Info("workdir cleaner: removed",
-			zap.String("path", full),
-			zap.Time("mtime", info.ModTime()))
+			"path", full,
+			"mtime", info.ModTime())
 		removed++
 	}
 	return removed, firstErr

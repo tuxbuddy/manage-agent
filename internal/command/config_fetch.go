@@ -6,7 +6,7 @@ package command
 import (
 	"os"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -19,12 +19,12 @@ import (
 type ConfigFetchHandler struct {
 	fw         FrameWriter
 	configPath string
-	log        *zap.Logger
+	log        logx.Logger
 }
 
 // NewConfigFetchHandler 构造一个 ConfigFetchHandler。configPath 应指向 agent
 // 启动时 -config flag 解析出的同一路径。
-func NewConfigFetchHandler(fw FrameWriter, configPath string, log *zap.Logger) *ConfigFetchHandler {
+func NewConfigFetchHandler(fw FrameWriter, configPath string, log logx.Logger) *ConfigFetchHandler {
 	return &ConfigFetchHandler{fw: fw, configPath: configPath, log: log}
 }
 
@@ -36,7 +36,7 @@ func NewConfigFetchHandler(fw FrameWriter, configPath string, log *zap.Logger) *
 func (h *ConfigFetchHandler) Handle(frame *protocol.Frame) {
 	p := &commandpb.CmdConfigFetchPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		h.log.Warn("CMD_CONFIG_FETCH: bad payload", zap.Error(err))
+		h.log.Warn("CMD_CONFIG_FETCH: bad payload", logx.ErrKey, err)
 		_ = WriteAck(h.fw, "", commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeBadPayload, "bad payload: "+err.Error(), nil)
 		return
@@ -45,16 +45,16 @@ func (h *ConfigFetchHandler) Handle(frame *protocol.Frame) {
 	bytes, err := os.ReadFile(h.configPath)
 	if err != nil {
 		h.log.Warn("CMD_CONFIG_FETCH: read config file failed",
-			zap.String("path", h.configPath), zap.String("task_id", p.TaskId), zap.Error(err))
+			"path", h.configPath, "task_id", p.TaskId, logx.ErrKey, err)
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeIO, err.Error(), nil)
 		return
 	}
 
 	h.log.Info("CMD_CONFIG_FETCH success",
-		zap.String("task_id", p.TaskId),
-		zap.Int("bytes", len(bytes)))
+		"task_id", p.TaskId,
+		"bytes", len(bytes))
 	if err := WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "", bytes); err != nil {
-		h.log.Warn("CMD_CONFIG_FETCH: write SUCCESS ack failed", zap.Error(err))
+		h.log.Warn("CMD_CONFIG_FETCH: write SUCCESS ack failed", logx.ErrKey, err)
 	}
 }

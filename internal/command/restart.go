@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -26,11 +26,11 @@ const ackFlushDelay = 200 * time.Millisecond
 // → os.Exit(0)；外层 supervisor（systemd / docker restart=always）负责拉起。
 type RestartHandler struct {
 	fw  FrameWriter
-	log *zap.Logger
+	log logx.Logger
 }
 
 // NewRestartHandler 构造一个 RestartHandler。
-func NewRestartHandler(fw FrameWriter, log *zap.Logger) *RestartHandler {
+func NewRestartHandler(fw FrameWriter, log logx.Logger) *RestartHandler {
 	return &RestartHandler{fw: fw, log: log}
 }
 
@@ -40,24 +40,24 @@ func NewRestartHandler(fw FrameWriter, log *zap.Logger) *RestartHandler {
 func (h *RestartHandler) Handle(frame *protocol.Frame) {
 	p := &commandpb.CmdRestartPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
-		h.log.Warn("CMD_RESTART: bad payload", zap.Error(err))
+		h.log.Warn("CMD_RESTART: bad payload", logx.ErrKey, err)
 		if ackErr := WriteAck(h.fw, "", commandpb.AckStatus_ACK_STATUS_FAILED,
 			ErrCodeBadPayload, "bad payload: "+err.Error(), nil); ackErr != nil {
-			h.log.Warn("CMD_RESTART: write ack (bad-payload) failed", zap.Error(ackErr))
+			h.log.Warn("CMD_RESTART: write ack (bad-payload) failed", logx.ErrKey, ackErr)
 		}
 		return
 	}
 
 	h.log.Info("CMD_RESTART received",
-		zap.String("task_id", p.TaskId),
-		zap.String("reason", p.Reason))
+		"task_id", p.TaskId,
+		"reason", p.Reason)
 
 	if err := WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "", nil); err != nil {
 		// ack 写失败仍然继续退出 —— 进程退出后 gateway 端会通过连接断开
 		// 自动把 task 推进到 TIMEOUT 状态；不退进程反倒留下不一致（已 ack
 		// 但拒绝重启，下次 push 会被去重表挡掉）。
 		h.log.Warn("CMD_RESTART: write SUCCESS ack failed; continuing with restart anyway",
-			zap.Error(err))
+			logx.ErrKey, err)
 	}
 
 	// 给 ack 在 TCP 队列里 flush 出去的时间。改为异步执行 flush+exit，

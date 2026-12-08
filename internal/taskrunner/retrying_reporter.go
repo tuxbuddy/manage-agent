@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // RetryingReporter 是一个 Reporter 装饰器：
@@ -23,7 +23,7 @@ type RetryingReporter struct {
 	Inner  Reporter      // 真正的传输层 Reporter（如 trpc client）
 	Spool  *ReportSpool  // 可为 nil → 重试耗尽直接返回 error
 	Policy BackoffPolicy // 默认 defaultReportBackoff
-	Log    *zap.Logger
+	Log    logx.Logger
 }
 
 // ReportTaskStatus 实现 Reporter 接口。
@@ -34,7 +34,7 @@ func (r *RetryingReporter) ReportTaskStatus(ctx context.Context,
 	}
 	log := r.Log
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	pol := r.Policy
 	if pol.MaxAttempts <= 0 {
@@ -44,10 +44,10 @@ func (r *RetryingReporter) ReportTaskStatus(ctx context.Context,
 	err := retryWithBackoff(ctx, pol, func(ctx context.Context, attempt int) error {
 		if err := r.Inner.ReportTaskStatus(ctx, taskID, agentID, rpt); err != nil {
 			log.Warn("report attempt failed",
-				zap.String("task_id", taskID),
-				zap.Uint64("agent_id", agentID),
-				zap.Int("attempt", attempt),
-				zap.Error(err))
+				"task_id", taskID,
+				"agent_id", agentID,
+				"attempt", attempt,
+				logx.ErrKey, err)
 			return err
 		}
 		return nil
@@ -59,20 +59,20 @@ func (r *RetryingReporter) ReportTaskStatus(ctx context.Context,
 	// 所有重试耗尽 → 尝试落 spool。
 	if r.Spool == nil {
 		log.Error("report delivery failed; no spool configured",
-			zap.String("task_id", taskID), zap.Error(err))
+			"task_id", taskID, logx.ErrKey, err)
 		return fmt.Errorf("report delivery failed: %w", err)
 	}
 	if _, sErr := r.Spool.Persist(taskID, agentID, rpt); sErr != nil {
 		log.Error("report delivery failed and spool persist failed",
-			zap.String("task_id", taskID),
-			zap.NamedError("deliver_err", err),
-			zap.NamedError("spool_err", sErr))
+			"task_id", taskID,
+			"deliver_err", err,
+			"spool_err", sErr)
 		return fmt.Errorf("report delivery failed (spool also failed: %v): %w", sErr, err)
 	}
 	log.Warn("report delivery failed; saved to spool for replay",
-		zap.String("task_id", taskID),
-		zap.Uint64("agent_id", agentID),
-		zap.Error(err))
+		"task_id", taskID,
+		"agent_id", agentID,
+		logx.ErrKey, err)
 	return nil // 落 spool 成功视作交付成功（异步重送保证最终一致）
 }
 

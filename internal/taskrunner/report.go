@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // 终态字符串。task-manager 侧在 store.MarkTargetAck 中把这些字符串
@@ -55,7 +55,7 @@ type Reporter interface {
 // LogReporter 把 Report 直接写到 zap 日志，不做网络传输。生产环境只在
 // gateway 未就绪时兜底使用；单测中可作为 Report 捕获器。
 type LogReporter struct {
-	Log *zap.Logger
+	Log logx.Logger
 }
 
 // ReportTaskStatus 打印一条 info 级日志。当 r 或 r.Log 为 nil 时直接返回，
@@ -66,16 +66,16 @@ func (r *LogReporter) ReportTaskStatus(_ context.Context, taskID string,
 		return nil
 	}
 	r.Log.Info("task_runner report",
-		zap.String("task_id", taskID),
-		zap.Uint64("agent_id", agentID),
-		zap.String("status", rpt.Status),
-		zap.String("error_code", rpt.ErrorCode),
-		zap.Int32("exit_code", rpt.ExitCode),
-		zap.Int64("started_at", rpt.StartedAt),
-		zap.Int64("ended_at", rpt.EndedAt),
-		zap.Int("output_preview_bytes", len(rpt.OutputPreview)),
-		zap.String("output_ref", rpt.OutputRef),
-		zap.Bool("output_truncated", rpt.OutputTruncated))
+		"task_id", taskID,
+		"agent_id", agentID,
+		"status", rpt.Status,
+		"error_code", rpt.ErrorCode,
+		"exit_code", rpt.ExitCode,
+		"started_at", rpt.StartedAt,
+		"ended_at", rpt.EndedAt,
+		"output_preview_bytes", len(rpt.OutputPreview),
+		"output_ref", rpt.OutputRef,
+		"output_truncated", rpt.OutputTruncated)
 	return nil
 }
 

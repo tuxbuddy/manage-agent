@@ -8,7 +8,7 @@ import (
 	"io"
 	"sync"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 )
@@ -28,11 +28,11 @@ type FrameHandler func(frame *protocol.Frame)
 type Dispatcher struct {
 	mu       sync.RWMutex
 	handlers map[protocol.FrameType]FrameHandler
-	log      *zap.Logger
+	log      logx.Logger
 }
 
 // NewDispatcher 构造一个空的调度器。
-func NewDispatcher(log *zap.Logger) *Dispatcher {
+func NewDispatcher(log logx.Logger) *Dispatcher {
 	return &Dispatcher{
 		handlers: make(map[protocol.FrameType]FrameHandler),
 		log:      log,
@@ -67,8 +67,8 @@ func (d *Dispatcher) Dispatch(frame *protocol.Frame) {
 	}
 	if frame.Type.IsLargeDataUplink() {
 		d.log.Warn("direction violation: uplink-only large-data frame received from gateway",
-			zap.String("type", frame.Type.String()),
-			zap.Uint32("seq", frame.SeqID))
+			"type", frame.Type.String(),
+			"seq", frame.SeqID)
 		return
 	}
 
@@ -77,8 +77,8 @@ func (d *Dispatcher) Dispatch(frame *protocol.Frame) {
 	d.mu.RUnlock()
 	if h == nil {
 		d.log.Debug("no handler for frame type, dropping",
-			zap.String("type", frame.Type.String()),
-			zap.Uint32("seq", frame.SeqID))
+			"type", frame.Type.String(),
+			"seq", frame.SeqID)
 		return
 	}
 	h(frame)
@@ -106,7 +106,7 @@ func (d *Dispatcher) ReadLoop(ctx context.Context, c *Connector) {
 				d.log.Debug("connector read loop: EOF")
 				return
 			}
-			d.log.Debug("connector read loop: read error", zap.Error(err))
+			d.log.Debug("connector read loop: read error", logx.ErrKey, err)
 			return
 		}
 		d.Dispatch(frame)

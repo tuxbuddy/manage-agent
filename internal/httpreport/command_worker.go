@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 const (
@@ -23,11 +23,11 @@ type commandWorker struct {
 	agentID   func() uint64
 	workDir   string
 	maxOutput int64
-	log       *zap.Logger
+	log       logx.Logger
 }
 
 func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
-	log *zap.Logger,
+	log logx.Logger,
 ) *commandWorker {
 	return &commandWorker{
 		client:    client,
@@ -56,17 +56,17 @@ func (w *commandWorker) loop(ctx context.Context, queue <-chan CommandTask) {
 // process 执行一条命令并回传；回传失败按指数退避重试。
 func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 	w.log.Info("executing command task",
-		zap.Uint64("action_id", task.ActionID),
-		zap.String("title", task.Title),
-		zap.String("batch_id", task.BatchID))
+		"action_id", task.ActionID,
+		"title", task.Title,
+		"batch_id", task.BatchID)
 	started := time.Now()
 	execution := ExecuteCommand(ctx, w.workDir, task.CommandLine,
 		time.Duration(task.TimeoutSec)*time.Second, w.maxOutput)
 	w.log.Info("command task finished",
-		zap.Uint64("action_id", task.ActionID),
-		zap.String("status", execution.Status),
-		zap.Int("exit_code", execution.ExitCode),
-		zap.Duration("elapsed", time.Since(started)))
+		"action_id", task.ActionID,
+		"status", execution.Status,
+		"exit_code", execution.ExitCode,
+		"elapsed", time.Since(started))
 
 	report := CommandReport{
 		Status:     execution.Status,
@@ -85,9 +85,9 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 			return
 		}
 		w.log.Warn("report command result failed",
-			zap.Uint64("action_id", task.ActionID),
-			zap.Int("attempt", attempt),
-			zap.Error(err))
+			"action_id", task.ActionID,
+			"attempt", attempt,
+			logx.ErrKey, err)
 		if attempt == reportAttempts {
 			break
 		}
@@ -99,5 +99,5 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 		delay *= 2
 	}
 	w.log.Error("command result could not be reported; control plane will time it out",
-		zap.Uint64("action_id", task.ActionID))
+		"action_id", task.ActionID)
 }

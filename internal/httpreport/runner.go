@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
@@ -58,7 +58,7 @@ func (g *identityGuard) id() uint64 {
 // 启动时先注册（无持久状态时，失败按指数退避重试）并立即心跳/拉取一次，
 // 之后按间隔重复；命令拉取与仓库应用在独立 goroutine 中执行，
 // 不会阻塞心跳与退出响应。
-func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log *zap.Logger,
+func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log logx.Logger,
 	plugins PluginController,
 ) error {
 	cfg = preparePaths(cfg, dataDir)
@@ -107,8 +107,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 			return fmt.Errorf("install issued client certificate: %w", err)
 		}
 		log.Info("agent registered over HTTP",
-			zap.Uint64("agent_id", result.AgentID),
-			zap.String("hostname", identity.Hostname))
+			"agent_id", result.AgentID,
+			"hostname", identity.Hostname)
 		return nil
 	}
 	ensureRegistered := func(cause string) {
@@ -117,7 +117,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		}
 		defer reRegMu.Unlock()
 		if err := setRegister(); err != nil {
-			log.Error("re-register after "+cause+" failed", zap.Error(err))
+			log.Error("re-register after "+cause+" failed", logx.ErrKey, err)
 		}
 	}
 
@@ -137,7 +137,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		}
 	} else {
 		client.SetAgentToken(state.AgentToken)
-		log.Info("agent identity restored", zap.Uint64("agent_id", state.AgentID))
+		log.Info("agent identity restored", "agent_id", state.AgentID)
 	}
 
 	interval := time.Duration(cfg.HeartbeatIntervalSec) * time.Second
@@ -188,9 +188,9 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 			commandPollLoop(runCtx, client, ids.id, commandQueue, commandInterval, log)
 		}()
 		log.Info("command execution enabled",
-			zap.Int("workers", workerCount),
-			zap.String("work_dir", workDir),
-			zap.Duration("poll_interval", commandInterval))
+			"workers", workerCount,
+			"work_dir", workDir,
+			"poll_interval", commandInterval)
 	}
 
 	// 仓库下发应用独立成环：ApplyRepository 会写文件并执行 shell 命令，
@@ -207,20 +207,20 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 	}
 	if cfg.EnableOps {
 		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
-		log.Info("ops task execution enabled", zap.Int("poll_interval_sec", cfg.OpsPollIntervalSec))
+		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {
 		go runMetricsLoop(runCtx, client, ids.id, cfg, log)
-		log.Info("metrics collection enabled", zap.Int("interval_sec", cfg.MetricsIntervalSec))
+		log.Info("metrics collection enabled", "interval_sec", cfg.MetricsIntervalSec)
 	}
 	if cfg.EnableInventory {
 		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
-		log.Info("inventory collection enabled", zap.Int("interval_sec", cfg.InventoryIntervalSec))
+		log.Info("inventory collection enabled", "interval_sec", cfg.InventoryIntervalSec)
 	}
 
 	heartbeat := func() {
 		if err := client.Heartbeat(context.Background(), ids.id(), version); err != nil {
-			log.Warn("HTTP heartbeat failed", zap.Error(err))
+			log.Warn("HTTP heartbeat failed", logx.ErrKey, err)
 			if isAuthError(err) {
 				ensureRegistered("auth failure")
 			}
@@ -255,7 +255,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 
 // registerWithBackoff 以指数退避重试注册，直到成功或 quit 关闭。
 // stopped=true 表示因退出信号中止（不算失败）。
-func registerWithBackoff(quit <-chan struct{}, register func() error, log *zap.Logger) (bool, error) {
+func registerWithBackoff(quit <-chan struct{}, register func() error, log logx.Logger) (bool, error) {
 	delay := registerBackoffInit
 	for {
 		err := register()
@@ -267,7 +267,7 @@ func registerWithBackoff(quit <-chan struct{}, register func() error, log *zap.L
 			return false, err
 		}
 		log.Error("register failed; retrying with backoff",
-			zap.Duration("delay", delay), zap.Error(err))
+			"delay", delay, logx.ErrKey, err)
 		timer := time.NewTimer(delay)
 		select {
 		case <-quit:
@@ -284,13 +284,13 @@ func registerWithBackoff(quit <-chan struct{}, register func() error, log *zap.L
 
 // commandPollLoop 拉取命令任务并入队；ctx 取消时退出。
 func commandPollLoop(ctx context.Context, client *Client, agentID func() uint64,
-	queue chan<- CommandTask, interval time.Duration, log *zap.Logger,
+	queue chan<- CommandTask, interval time.Duration, log logx.Logger,
 ) {
 	poll := func() {
 		tasks, err := client.CommandTasks(ctx, agentID(), 5)
 		if err != nil {
 			if ctx.Err() == nil {
-				log.Warn("pull command tasks failed", zap.Error(err))
+				log.Warn("pull command tasks failed", logx.ErrKey, err)
 			}
 			return
 		}
@@ -317,7 +317,7 @@ func commandPollLoop(ctx context.Context, client *Client, agentID func() uint64,
 
 // repositoryLoop 拉取仓库下发配置并应用/ack；ctx 取消时退出。
 func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
-	reRegister func(), cfg config.ControlPlaneConfig, interval time.Duration, log *zap.Logger,
+	reRegister func(), cfg config.ControlPlaneConfig, interval time.Duration, log logx.Logger,
 ) {
 	apply := func() {
 		items, err := client.RepositoryConfigs(ctx, agentID())
@@ -327,7 +327,7 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 				return
 			}
 			if ctx.Err() == nil {
-				log.Warn("pull repository configs failed", zap.Error(err))
+				log.Warn("pull repository configs failed", logx.ErrKey, err)
 			}
 			return
 		}
@@ -337,8 +337,8 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 			}
 			if !cfg.ApplyRepositories {
 				log.Info("repository config pending; apply_repositories is disabled",
-					zap.Uint64("distribution_id", item.DistributionID),
-					zap.String("repository", item.RepositoryName))
+					"distribution_id", item.DistributionID,
+					"repository", item.RepositoryName)
 				continue
 			}
 			applyErr := ApplyRepository(ctx, cfg.RepoApplyRoot, true, *item.Config)
@@ -346,16 +346,16 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 			if applyErr != nil {
 				status, message = "failed", applyErr.Error()
 				log.Warn("apply repository config failed",
-					zap.Uint64("distribution_id", item.DistributionID), zap.Error(applyErr))
+					"distribution_id", item.DistributionID, logx.ErrKey, applyErr)
 			} else {
 				log.Info("repository config applied",
-					zap.Uint64("distribution_id", item.DistributionID),
-					zap.String("repository", item.RepositoryName),
-					zap.String("revision", item.Revision))
+					"distribution_id", item.DistributionID,
+					"repository", item.RepositoryName,
+					"revision", item.Revision)
 			}
 			if err := client.Ack(ctx, agentID(), item.DistributionID, status, message); err != nil {
 				log.Warn("ack repository config failed",
-					zap.Uint64("distribution_id", item.DistributionID), zap.Error(err))
+					"distribution_id", item.DistributionID, logx.ErrKey, err)
 			}
 		}
 	}
@@ -376,7 +376,7 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 // 旧 TCP 模式由 main.go 启动该 socket；HTTP 模式此前直接返回，导致
 // sysinfo_collector / os_monitor 等插件的数据被丢弃。
 func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, client *Client,
-	agentID func() uint64, log *zap.Logger,
+	agentID func() uint64, log logx.Logger,
 ) *dc.Server {
 	socket := strings.TrimSpace(cfg.PluginSocket)
 	if socket == "" {
@@ -384,17 +384,17 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, clien
 	}
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
 		log.Warn("plugin socket directory unavailable; plugin data will not be reported",
-			zap.String("socket", socket), zap.Error(err))
+			"socket", socket, logx.ErrKey, err)
 		return nil
 	}
 	reporter := NewPluginReporter(ctx, client, agentID, log)
 	server := dc.NewServer(socket, log, reporter)
 	if err := server.Start(); err != nil {
 		log.Warn("plugin socket start failed; plugin data will not be reported",
-			zap.String("socket", socket), zap.Error(err))
+			"socket", socket, logx.ErrKey, err)
 		return nil
 	}
-	log.Info("plugin data socket started", zap.String("socket", socket))
+	log.Info("plugin data socket started", "socket", socket)
 	return server
 }
 

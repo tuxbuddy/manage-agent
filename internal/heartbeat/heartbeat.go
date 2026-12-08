@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -25,11 +25,11 @@ type Reporter struct {
 	startTime time.Time
 	quit      chan struct{}
 	stopOnce  sync.Once
-	log       *zap.Logger
+	log       logx.Logger
 }
 
 // New 创建一个新的心跳上报器。
-func New(conn *connector.Connector, intervalSec int, agentID uint64, log *zap.Logger) *Reporter {
+func New(conn *connector.Connector, intervalSec int, agentID uint64, log logx.Logger) *Reporter {
 	return &Reporter{
 		conn:      conn,
 		interval:  time.Duration(intervalSec) * time.Second,
@@ -80,7 +80,7 @@ func (r *Reporter) send() {
 
 	payload, err := proto.Marshal(req)
 	if err != nil {
-		r.log.Error("marshal heartbeat failed", zap.Error(err))
+		r.log.Error("marshal heartbeat failed", logx.ErrKey, err)
 		return
 	}
 
@@ -94,13 +94,13 @@ func (r *Reporter) send() {
 	// 失败时以 3 秒为间隔最多再重试 2 次（共 3 次发送尝试）。
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := r.conn.SendFrame(frame); err != nil {
-			r.log.Warn("heartbeat send failed", zap.Int("attempt", attempt+1), zap.Error(err))
+			r.log.Warn("heartbeat send failed", "attempt", attempt+1, logx.ErrKey, err)
 			if attempt < 2 {
 				time.Sleep(3 * time.Second)
 			}
 			continue
 		}
-		r.log.Debug("heartbeat sent", zap.Uint64("agent_id", r.agentID))
+		r.log.Debug("heartbeat sent", "agent_id", r.agentID)
 		return
 	}
 	r.log.Error("heartbeat send failed after 3 attempts, triggering reconnect")

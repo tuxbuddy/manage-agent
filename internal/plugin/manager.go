@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"os"
 	"os/exec"
 	"path"
@@ -29,15 +29,15 @@ type RunningPlugin struct {
 	Cmd       *exec.Cmd
 
 	doneCh chan error
-	log    *zap.Logger
+	log    logx.Logger
 }
 
 // RunRecord 记录插件最近一次执行的结果，供清单/控制面查询。
 type RunRecord struct {
-	LastRunAt    time.Time  `json:"last_run_at,omitempty"`
-	LastExitAt   time.Time  `json:"last_exit_at,omitempty"`
-	LastExitCode *int       `json:"last_exit_code,omitempty"`
-	LastMessage  string     `json:"last_message,omitempty"`
+	LastRunAt    time.Time `json:"last_run_at,omitempty"`
+	LastExitAt   time.Time `json:"last_exit_at,omitempty"`
+	LastExitCode *int      `json:"last_exit_code,omitempty"`
+	LastMessage  string    `json:"last_message,omitempty"`
 }
 
 // Status 是插件的只读快照：配置 + 运行状态 + 最近一次执行结果。
@@ -77,14 +77,14 @@ type Manager struct {
 	records     map[string]RunRecord
 	started     bool
 	innerCancel context.CancelFunc
-	log         *zap.Logger
+	log         logx.Logger
 }
 
 // NewPluginManager 扫描 config.PluginsConfDir 下的插件配置文件（yaml），
 // 逐个反序列化并校验，成功且启用的插件会被加入 Plugins。
 // 若插件配置中 run_on_boot 为 true，会在这里就拉起一次；
 // 同名插件重复会返回错误。
-func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) {
+func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) {
 	pluginManager := &Manager{
 		Plugins:        make(map[string]*Plugin),
 		AllPlugins:     make(map[string]*Plugin),
@@ -106,18 +106,18 @@ func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) 
 		filePath := path.Join(config.PluginsConfDir, file.Name())
 		content, err := os.ReadFile(filePath)
 		if err != nil {
-			log.Error("read plugin file failed", zap.String("plugin", plugin.Name), zap.Error(err))
+			log.Error("read plugin file failed", "plugin", plugin.Name, logx.ErrKey, err)
 			continue
 		}
 		err = yaml.Unmarshal(content, plugin)
 		if err != nil {
-			log.Error("plugin unmarshal failed", zap.String("plugin", plugin.Name), zap.Error(err))
+			log.Error("plugin unmarshal failed", "plugin", plugin.Name, logx.ErrKey, err)
 			continue
 		}
 		plugin.SourcePath = filePath
 
 		if err := plugin.Validate(); err != nil {
-			log.Error("validate plugin failed", zap.String("plugin", plugin.Name), zap.Error(err))
+			log.Error("validate plugin failed", "plugin", plugin.Name, logx.ErrKey, err)
 			continue
 		}
 
@@ -130,17 +130,17 @@ func NewPluginManager(config *config.Config, log *zap.Logger) (*Manager, error) 
 		if plugin.RunOnBoot {
 			rp, err := pluginManager.RunPlugin(plugin)
 			if err != nil {
-				log.Error("Failed to run plugin on boot", zap.String("plugin", plugin.Name), zap.Error(err))
+				log.Error("Failed to run plugin on boot", "plugin", plugin.Name, logx.ErrKey, err)
 				continue
 			}
 			pluginManager.RunningPlugins[plugin.Name] = rp
 		}
 
 		if !plugin.Enable {
-			log.Info("Plugin is not enabled, skipping", zap.String("plugin", plugin.Name))
+			log.Info("Plugin is not enabled, skipping", "plugin", plugin.Name)
 			continue
 		}
-		log.Info("Loaded plugin", zap.String("plugin", plugin.Name), zap.String("cron", plugin.Cron), zap.Bool("enable", plugin.Enable), zap.Bool("run_on_boot", plugin.RunOnBoot))
+		log.Info("Loaded plugin", "plugin", plugin.Name, "cron", plugin.Cron, "enable", plugin.Enable, "run_on_boot", plugin.RunOnBoot)
 		pluginManager.Plugins[plugin.Name] = plugin
 	}
 	return pluginManager, nil
@@ -158,7 +158,7 @@ func (m *Manager) Start() {
 			continue
 		}
 		if err := m.schedulePlugin(plugin); err != nil {
-			m.log.Error("Failed to add plugin to cron", zap.String("plugin", plugin.Name), zap.Error(err))
+			m.log.Error("Failed to add plugin to cron", "plugin", plugin.Name, logx.ErrKey, err)
 		}
 	}
 	m.started = true
@@ -199,12 +199,12 @@ func (m *Manager) runScheduled(plugin *Plugin) {
 	}
 	m.Lock.Unlock()
 	if resident {
-		m.log.Debug("Plugin is already running", zap.String("plugin", plugin.Name))
+		m.log.Debug("Plugin is already running", "plugin", plugin.Name)
 		return
 	}
 	if ok {
 		if err := rp.Stop(); err != nil {
-			m.log.Error("Failed to stop plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+			m.log.Error("Failed to stop plugin", "plugin", plugin.Name, logx.ErrKey, err)
 			return
 		}
 	}
@@ -214,14 +214,14 @@ func (m *Manager) runScheduled(plugin *Plugin) {
 		m.Lock.Unlock()
 		return
 	}
-	m.log.Info("Running plugin", zap.String("plugin", plugin.Name))
+	m.log.Info("Running plugin", "plugin", plugin.Name)
 	newRp, err := m.RunPlugin(plugin)
 	if err == nil {
 		m.RunningPlugins[plugin.Name] = newRp
 	}
 	m.Lock.Unlock()
 	if err != nil {
-		m.log.Error("Failed to run plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+		m.log.Error("Failed to run plugin", "plugin", plugin.Name, logx.ErrKey, err)
 	}
 }
 
@@ -468,7 +468,7 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	startTime := time.Now()
 	err := cmd.Start()
 	if err != nil {
-		m.log.Error("Failed to start plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+		m.log.Error("Failed to start plugin", "plugin", plugin.Name, logx.ErrKey, err)
 		return nil, err
 	}
 
@@ -550,14 +550,14 @@ func (m *Manager) CleanupRunningPlugins() {
 		}
 		if rp.IsTimeout() || (rp.Cmd.ProcessState != nil && rp.Cmd.ProcessState.Exited()) {
 			m.log.Info("plugin timeout, stopping",
-				zap.String("plugin", rp.Plugin.Name),
-				zap.Int("pid", rp.Pid),
-				zap.Time("start_time", rp.StartTime))
+				"plugin", rp.Plugin.Name,
+				"pid", rp.Pid,
+				"start_time", rp.StartTime)
 			if err := rp.Stop(); err != nil {
 				continue
 			}
 			delete(m.RunningPlugins, rp.Plugin.Name)
-			m.log.Info("Successfully stopped plugin", zap.String("plugin", rp.Plugin.Name))
+			m.log.Info("Successfully stopped plugin", "plugin", rp.Plugin.Name)
 		}
 	}
 }
@@ -585,14 +585,14 @@ var scriptFDs = []string{"255", "10"}
 // 杀死后最多等待 3 秒 cmd.Wait 返回，超时会主动调用 Process.Kill 避免 goroutine 泄露。
 // 所有错误路径会返回包含上下文的 error，进程已不存在时返回 nil。
 func (rp *RunningPlugin) Stop() error {
-	rp.log.Info("Stopping plugin", zap.String("plugin", rp.Plugin.Name))
+	rp.log.Info("Stopping plugin", "plugin", rp.Plugin.Name)
 
 	linkPath := fmt.Sprintf("/proc/%d/exe", rp.Pid)
 	// kill前double check一下进程是否存在，以及进程是否是目标进程
 	if isFileExist(linkPath) {
 		realPath, err := os.Readlink(linkPath)
 		if err != nil { // 读取失败，无法判断是否是目标进程，放行，等待下次检查
-			rp.log.Error("Failed to readlink", zap.String("path", linkPath), zap.Error(err))
+			rp.log.Error("Failed to readlink", "path", linkPath, logx.ErrKey, err)
 			return fmt.Errorf("failed to readlink %s, error: %v", linkPath, err)
 		}
 		if realPath == rp.GetAbsPath() {
@@ -600,7 +600,7 @@ func (rp *RunningPlugin) Stop() error {
 			// kill失败，打印日志记录, 然后返回，通常kill会成功
 			// 为了避免D进程无法kill最终引发反复堆积，这里不再进行kill
 			if err != nil {
-				rp.log.Error("Failed to kill plugin", zap.String("plugin", rp.Plugin.Name), zap.Error(err))
+				rp.log.Error("Failed to kill plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 				return fmt.Errorf("failed to kill plugin %s, error: %v", rp.Plugin.Name, err)
 			}
 
@@ -614,20 +614,20 @@ func (rp *RunningPlugin) Stop() error {
 				err = tmpErr
 			}
 			if err != nil { // 被kill的话这里也会收到error, debug的时候记录即可
-				rp.log.Debug("Failed to wait for plugin", zap.String("plugin", rp.Plugin.Name), zap.Error(err))
+				rp.log.Debug("Failed to wait for plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 			}
 		} else if scriptInterpreters[filepath.Base(realPath)] { // 当目标插件是脚本时，进程的可执行文件是解释器，需要进一步判断是否是目标进程
 			scriptPath, err := rp.readScriptPath()
 			if err != nil {
 				return fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
 			}
-			rp.log.Debug("Plugin real path and script path", zap.String("plugin", rp.Plugin.Name), zap.String("abs_path", rp.GetAbsPath()), zap.String("script_path", scriptPath))
+			rp.log.Debug("Plugin real path and script path", "plugin", rp.Plugin.Name, "abs_path", rp.GetAbsPath(), "script_path", scriptPath)
 			if scriptPath == rp.GetAbsPath() { // 255指向的路径和脚本路径一致，则认为是目标进程，进行kill
 				err := syscall.Kill(-rp.Pid, syscall.SIGKILL)
 				// kill失败，打印日志记录, 然后返回，通常kill会成功
 				// 为了避免D进程无法kill最终引发反复堆积，这里不再进行kill
 				if err != nil {
-					rp.log.Error("Failed to kill plugin", zap.String("plugin", rp.Plugin.Name), zap.Error(err))
+					rp.log.Error("Failed to kill plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 					return fmt.Errorf("failed to kill plugin %s, error: %v", rp.Plugin.Name, err)
 				}
 
@@ -643,11 +643,11 @@ func (rp *RunningPlugin) Stop() error {
 					err = tmpErr
 				}
 				if err != nil { // 被kill的话这里也会收到error, debug的时候记录即可
-					rp.log.Debug("Failed to wait for plugin", zap.String("plugin", rp.Plugin.Name), zap.Error(err))
+					rp.log.Debug("Failed to wait for plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 				}
 			}
 		} else { // 进程路径不匹配，认定为其他进程，不进行kill, 直接清理掉
-			rp.log.Debug("Plugin is not the target process", zap.String("plugin", rp.Plugin.Name), zap.String("real_path", realPath))
+			rp.log.Debug("Plugin is not the target process", "plugin", rp.Plugin.Name, "real_path", realPath)
 		}
 	}
 	return nil

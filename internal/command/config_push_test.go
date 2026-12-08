@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -27,7 +27,7 @@ func TestConfigPushHandler_InlineHappyPath(t *testing.T) {
 	reloadCalls := 0
 	var reloadGot []byte
 	reload := func(b []byte) error { reloadCalls++; reloadGot = b; return nil }
-	h := NewConfigPushHandler(fw, path, reload, zap.NewNop())
+	h := NewConfigPushHandler(fw, path, reload, logx.Nop())
 
 	newCfg := []byte("log:\n  level: debug\n")
 	body, _ := proto.Marshal(&commandpb.CmdConfigPushPayload{
@@ -57,7 +57,7 @@ func TestConfigPushHandler_InlineOversized(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	fw := &fakeFW{}
-	h := NewConfigPushHandler(fw, path, nil, zap.NewNop())
+	h := NewConfigPushHandler(fw, path, nil, logx.Nop())
 
 	big := make([]byte, MaxInlineConfigBytes+1)
 	body, _ := proto.Marshal(&commandpb.CmdConfigPushPayload{
@@ -81,7 +81,7 @@ func TestConfigPushHandler_InlineReloadError(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	fw := &fakeFW{}
 	reload := func(_ []byte) error { return errors.New("syntax error: bad yaml") }
-	h := NewConfigPushHandler(fw, path, reload, zap.NewNop())
+	h := NewConfigPushHandler(fw, path, reload, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdConfigPushPayload{
 		TaskId:      "tk-102",
@@ -98,7 +98,7 @@ func TestConfigPushHandler_InlineReloadError(t *testing.T) {
 
 func TestConfigPushHandler_ReferenceModeNotSupported(t *testing.T) {
 	fw := &fakeFW{}
-	h := NewConfigPushHandler(fw, "/tmp/x", nil, zap.NewNop())
+	h := NewConfigPushHandler(fw, "/tmp/x", nil, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdConfigPushPayload{
 		TaskId:    "tk-103",
@@ -115,7 +115,7 @@ func TestConfigPushHandler_ReferenceModeNotSupported(t *testing.T) {
 
 func TestConfigPushHandler_UnspecifiedMode(t *testing.T) {
 	fw := &fakeFW{}
-	h := NewConfigPushHandler(fw, "/tmp/x", nil, zap.NewNop())
+	h := NewConfigPushHandler(fw, "/tmp/x", nil, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdConfigPushPayload{
 		TaskId: "tk-104",

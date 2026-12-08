@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
@@ -23,11 +23,11 @@ import (
 type Runner struct {
 	conn    *connector.Connector
 	dataDir string
-	log     *zap.Logger
+	log     logx.Logger
 }
 
 // NewRunner 创建一个新的任务执行器。
-func NewRunner(conn *connector.Connector, dataDir string, log *zap.Logger) *Runner {
+func NewRunner(conn *connector.Connector, dataDir string, log logx.Logger) *Runner {
 	return &Runner{conn: conn, dataDir: dataDir, log: log}
 }
 
@@ -38,25 +38,25 @@ func NewRunner(conn *connector.Connector, dataDir string, log *zap.Logger) *Runn
 // 在 refactor-agent-v3 落地之前，这里只做记录处理。
 func (r *Runner) HandleTaskPush(frame *protocol.Frame) {
 	r.log.Warn("legacy TASK_PUSH received; agent task pipeline is being migrated",
-		zap.Uint32("payload_bytes", uint32(len(frame.Payload))),
-		zap.String("frame_type", frame.Type.String()))
+		"payload_bytes", uint32(len(frame.Payload)),
+		"frame_type", frame.Type.String())
 }
 
 func (r *Runner) downloadFile(action *commonpb.TaskAction) error {
 	// 通过 Gateway/FileSvc 请求文件分块。
-	r.log.Info("downloading file", zap.String("file", action.FileName), zap.String("md5", action.FileMd5))
+	r.log.Info("downloading file", "file", action.FileName, "md5", action.FileMd5)
 	// TODO: 通过 FILE_REQ/FILE_RESP 帧实现按分块下载。
 	return nil
 }
 
 func (r *Runner) executeCommand(action *commonpb.TaskAction) error {
-	r.log.Info("executing command", zap.String("cmd", action.Command))
+	r.log.Info("executing command", "cmd", action.Command)
 	cmd := exec.Command("sh", "-c", action.Command)
 	cmd.Dir = r.dataDir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("execute: %w, output: %s", err, string(output))
 	}
-	r.log.Debug("command output", zap.String("output", string(output)))
+	r.log.Debug("command output", "output", string(output))
 	return nil
 }

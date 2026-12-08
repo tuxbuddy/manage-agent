@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 )
@@ -24,7 +24,7 @@ type Connector struct {
 	conn      net.Conn
 	mu        sync.Mutex
 	connected bool
-	log       *zap.Logger
+	log       logx.Logger
 
 	// writeMu 串行化并发 SendFrame 的写帧操作，避免多 goroutine
 	// 向同一连接交错写入字节流导致协议帧损坏。与 mu 解耦，避免写
@@ -38,7 +38,7 @@ type Connector struct {
 }
 
 // New 创建一个新的 Connector。
-func New(addrs []string, dataDir string, log *zap.Logger) *Connector {
+func New(addrs []string, dataDir string, log logx.Logger) *Connector {
 	return &Connector{
 		addrs:    addrs,
 		dataDir:  dataDir,
@@ -65,12 +65,12 @@ func (c *Connector) Connect() error {
 			"tcp", addr, tlsCfg,
 		)
 		if err != nil {
-			c.log.Warn("connect failed", zap.String("addr", addr), zap.Error(err))
+			c.log.Warn("connect failed", "addr", addr, logx.ErrKey, err)
 			continue
 		}
 		c.conn = conn
 		c.connected = true
-		c.log.Info("connected to gateway", zap.String("addr", addr))
+		c.log.Info("connected to gateway", "addr", addr)
 		return nil
 	}
 	return fmt.Errorf("failed to connect to any gateway")
@@ -176,7 +176,7 @@ func (c *Connector) buildTLSConfig() (*tls.Config, error) {
 	if _, err := os.Stat(certPath); err == nil {
 		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
-			c.log.Warn("failed to load client cert, falling back to server-only TLS", zap.Error(err))
+			c.log.Warn("failed to load client cert, falling back to server-only TLS", logx.ErrKey, err)
 		} else {
 			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
@@ -197,7 +197,7 @@ func (c *Connector) Notify() <-chan struct{} {
 // 内部使用 sync.Once 确保同一 epoch 内多组件并发触发时只关闭一次 channel。
 func (c *Connector) TriggerReconnect(reason string) {
 	c.notifyOnce.Do(func() {
-		c.log.Warn("connection lost, triggering reconnect", zap.String("reason", reason))
+		c.log.Warn("connection lost, triggering reconnect", "reason", reason)
 		close(c.notifyCh)
 	})
 }

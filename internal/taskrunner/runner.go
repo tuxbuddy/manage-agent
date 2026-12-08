@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // DownloadFunc 是 runner 所需的"拉取 artifact 字节流"抽象。生产环境
@@ -35,11 +35,11 @@ type Config struct {
 // Runner 封装 run_artifact 四步线性流程。
 type Runner struct {
 	cfg Config
-	log *zap.Logger
+	log logx.Logger
 }
 
 // NewRunner 构造生产 Runner。
-func NewRunner(cfg Config, log *zap.Logger) (*Runner, error) {
+func NewRunner(cfg Config, log logx.Logger) (*Runner, error) {
 	if cfg.Download == nil {
 		return nil, errors.New("taskrunner: Download is required")
 	}
@@ -53,7 +53,7 @@ func NewRunner(cfg Config, log *zap.Logger) (*Runner, error) {
 		cfg.WorkDirTTL = 24 * time.Hour
 	}
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	return &Runner{cfg: cfg, log: log}, nil
 }

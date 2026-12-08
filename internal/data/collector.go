@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // CollectorConfig 控制可选的内置数据采集器。
@@ -48,7 +48,7 @@ type Collector struct {
 	cfg       CollectorConfig
 	reporter  *Reporter
 	agentID   uint64
-	log       *zap.Logger
+	log       logx.Logger
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	stopOnce  sync.Once
@@ -57,7 +57,7 @@ type Collector struct {
 
 // NewCollector 构造一个采集器实例，但不会自动启动；调用 Start 激活后
 // 台协程，Stop 用于优雅关停。
-func NewCollector(cfg CollectorConfig, reporter *Reporter, agentID uint64, log *zap.Logger) *Collector {
+func NewCollector(cfg CollectorConfig, reporter *Reporter, agentID uint64, log logx.Logger) *Collector {
 	if cfg.Interval <= 0 {
 		cfg.Interval = 30 * time.Second
 	}
@@ -79,8 +79,8 @@ func (c *Collector) Start() {
 		return
 	}
 	c.log.Info("builtin collector starting",
-		zap.Duration("interval", c.cfg.Interval),
-		zap.Int("payload_size", c.cfg.PayloadSize))
+		"interval", c.cfg.Interval,
+		"payload_size", c.cfg.PayloadSize)
 	go c.loop()
 }
 
@@ -115,7 +115,7 @@ func (c *Collector) loop() {
 		select {
 		case <-c.stopCh:
 			c.log.Info("builtin collector stopped",
-				zap.Uint64("sent_count", c.SentCount()))
+				"sent_count", c.SentCount())
 			return
 		case <-ticker.C:
 			c.sample()
@@ -126,14 +126,14 @@ func (c *Collector) loop() {
 func (c *Collector) sample() {
 	payload, err := c.buildPayload()
 	if err != nil {
-		c.log.Warn("collector build payload failed", zap.Error(err))
+		c.log.Warn("collector build payload failed", logx.ErrKey, err)
 		return
 	}
 	// taskID=0 表示"非任务触发的主动采样"；Reporter 当前仅在大包路径
 	// 需要 taskID，小包路径会忽略。
 	if err := c.reporter.Report(payload, 0); err != nil {
 		c.log.Warn("collector report failed",
-			zap.Int("payload_size", len(payload)), zap.Error(err))
+			"payload_size", len(payload), logx.ErrKey, err)
 		return
 	}
 	atomic.AddUint64(&c.sentCount, 1)

@@ -18,7 +18,7 @@ import (
 	"fmt"
 	"net"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // Fingerprint 是探测结果的聚合体。IP/MAC/Iface 三者在 Detect 成功返回时
@@ -39,7 +39,7 @@ type Options struct {
 
 	// Logger 用于兜底场景（走到公网 IP 优先级时）打 WARN 日志；为 nil 时
 	// 退回到 zap 全局 logger。
-	Logger *zap.Logger
+	Logger logx.Logger
 }
 
 // netIface 是 net.Interface + Addrs 的聚合，包级内部使用，方便把
@@ -272,7 +272,7 @@ var ErrNoSuitableInterface = errors.New("fingerprint: no suitable interface foun
 func chooseInterface(ifaces []netIface, opts Options) (Fingerprint, error) {
 	logger := opts.Logger
 	if logger == nil {
-		logger = zap.L()
+		logger = logx.Default()
 	}
 
 	// 优先级 0：PreferIface 精确命中。
@@ -301,9 +301,9 @@ func chooseInterface(ifaces []netIface, opts Options) (Fingerprint, error) {
 	for _, iface := range ifaces {
 		if fp, ok := buildFingerprint(iface, requireIPv4Any); ok {
 			logger.Warn("fingerprint fell back to non-private IPv4; verify asset-manager whitelist",
-				zap.String("iface", fp.Iface),
-				zap.String("ip", fp.IP),
-				zap.String("mac", fp.MAC))
+				"iface", fp.Iface,
+				"ip", fp.IP,
+				"mac", fp.MAC)
 			return fp, nil
 		}
 	}
@@ -400,9 +400,9 @@ func DetectByIP(localIP string, opts Options) (Fingerprint, error) {
 	// 未找到（NAT 等场景），回退到瀑布式选卡。
 	logger := opts.Logger
 	if logger == nil {
-		logger = zap.L()
+		logger = logx.Default()
 	}
 	logger.Warn("local IP not found on any interface, falling back to default detection",
-		zap.String("local_ip", localIP))
+		"local_ip", localIP)
 	return chooseInterface(ifaces, opts)
 }

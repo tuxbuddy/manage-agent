@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -37,7 +37,7 @@ func TestConfigFetchHandler_HappyPath(t *testing.T) {
 	}
 
 	fw := &fakeFW{}
-	h := NewConfigFetchHandler(fw, path, zap.NewNop())
+	h := NewConfigFetchHandler(fw, path, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdConfigFetchPayload{TaskId: "tk-002"})
 	h.Handle(&protocol.Frame{Type: protocol.TypeCmdConfigFetch, Payload: body})
@@ -58,7 +58,7 @@ func TestConfigFetchHandler_FileMissing(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "does-not-exist.yaml")
 	fw := &fakeFW{}
-	h := NewConfigFetchHandler(fw, missing, zap.NewNop())
+	h := NewConfigFetchHandler(fw, missing, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdConfigFetchPayload{TaskId: "tk-003"})
 	h.Handle(&protocol.Frame{Type: protocol.TypeCmdConfigFetch, Payload: body})
@@ -77,7 +77,7 @@ func TestConfigFetchHandler_FileMissing(t *testing.T) {
 
 func TestConfigFetchHandler_BadPayload(t *testing.T) {
 	fw := &fakeFW{}
-	h := NewConfigFetchHandler(fw, "/dev/null", zap.NewNop())
+	h := NewConfigFetchHandler(fw, "/dev/null", logx.Nop())
 
 	h.Handle(&protocol.Frame{Type: protocol.TypeCmdConfigFetch, Payload: []byte{0xff}})
 	ack := ackOf(t, fw)

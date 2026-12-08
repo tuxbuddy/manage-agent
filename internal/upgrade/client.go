@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -77,7 +77,7 @@ type responseDispatcher interface {
 // 并发的物料操作共享。
 type artifactClient struct {
 	conn    FrameWriter
-	log     *zap.Logger
+	log     logx.Logger
 	timeout time.Duration
 
 	seq atomic.Uint32
@@ -91,9 +91,9 @@ type artifactClient struct {
 // （否则 Dispatcher 会持续向陈旧的 map 投递帧）。
 //
 // log 为 nil 时使用 no-op 日志记录器。
-func NewArtifactClient(conn FrameWriter, d responseDispatcher, log *zap.Logger) *artifactClient {
+func NewArtifactClient(conn FrameWriter, d responseDispatcher, log logx.Logger) *artifactClient {
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	c := &artifactClient{
 		conn:    conn,
@@ -143,8 +143,8 @@ func (c *artifactClient) onResponse(f *protocol.Frame) {
 	c.mu.Unlock()
 	if !ok {
 		c.log.Debug("artifact response with unknown seq, dropping",
-			zap.String("type", f.Type.String()),
-			zap.Uint32("seq", f.SeqID))
+			"type", f.Type.String(),
+			"seq", f.SeqID)
 		return
 	}
 	// 非阻塞发送；若 waiter 已经放弃，我们绝不能阻塞 Dispatcher 的读
@@ -153,8 +153,8 @@ func (c *artifactClient) onResponse(f *protocol.Frame) {
 	case ch <- f:
 	default:
 		c.log.Debug("artifact response waiter busy, dropping",
-			zap.String("type", f.Type.String()),
-			zap.Uint32("seq", f.SeqID))
+			"type", f.Type.String(),
+			"seq", f.SeqID)
 	}
 }
 

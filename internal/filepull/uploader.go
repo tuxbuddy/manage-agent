@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -80,7 +80,7 @@ type handlerSnapshotter interface {
 // artifactUploader 是 ArtifactUploader 的生产实现。
 type artifactUploader struct {
 	conn    FrameWriter
-	log     *zap.Logger
+	log     logx.Logger
 	timeout time.Duration
 
 	seq atomic.Uint32
@@ -102,9 +102,9 @@ type artifactUploader struct {
 // 当 d 同时实现 handlerSnapshotter 时（生产环境的 Dispatcher 目前
 // 不实现，但测试夹具可以实现），既有的 0x3F 处理器会被保留为后备；
 // 否则后备为 nil，未匹配的错误帧会以 DEBUG 级别静默丢弃。
-func NewArtifactUploader(conn FrameWriter, d responseDispatcher, log *zap.Logger) *artifactUploader {
+func NewArtifactUploader(conn FrameWriter, d responseDispatcher, log logx.Logger) *artifactUploader {
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	u := &artifactUploader{
 		conn:    conn,
@@ -154,16 +154,16 @@ func (u *artifactUploader) onResponse(f *protocol.Frame) {
 	u.mu.Unlock()
 	if !ok {
 		u.log.Debug("upload response with unknown seq, dropping",
-			zap.String("type", f.Type.String()),
-			zap.Uint32("seq", f.SeqID))
+			"type", f.Type.String(),
+			"seq", f.SeqID)
 		return
 	}
 	select {
 	case ch <- f:
 	default:
 		u.log.Debug("upload response waiter busy, dropping",
-			zap.String("type", f.Type.String()),
-			zap.Uint32("seq", f.SeqID))
+			"type", f.Type.String(),
+			"seq", f.SeqID)
 	}
 }
 
@@ -182,7 +182,7 @@ func (u *artifactUploader) onError(f *protocol.Frame) {
 		case ch <- f:
 		default:
 			u.log.Debug("upload error waiter busy, dropping",
-				zap.Uint32("seq", f.SeqID))
+				"seq", f.SeqID)
 		}
 		return
 	}
@@ -191,7 +191,7 @@ func (u *artifactUploader) onError(f *protocol.Frame) {
 		return
 	}
 	u.log.Debug("artifact error with unknown seq and no fallback, dropping",
-		zap.Uint32("seq", f.SeqID))
+		"seq", f.SeqID)
 }
 
 // register 分配一个 SeqID 与对应的响应通道；调用方必须配套调用 unregister。

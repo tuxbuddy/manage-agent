@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // ReportSpool 把"上报失败"的 Report 落盘成 JSON 文件，供 agent 重启后
@@ -31,7 +31,7 @@ import (
 // 文件格式：JSON（spooledReport），非二进制，便于人工排障。
 type ReportSpool struct {
 	dir string
-	log *zap.Logger
+	log logx.Logger
 	mu  sync.Mutex // 保护 dir 维度的并发写；文件名自带 rand 大概率不冲突但加锁兜底
 }
 
@@ -48,7 +48,7 @@ type spooledReport struct {
 const spoolSchemaV1 = 1
 
 // NewReportSpool 构造 spool，确保 dir 存在（0755）。
-func NewReportSpool(dir string, log *zap.Logger) (*ReportSpool, error) {
+func NewReportSpool(dir string, log logx.Logger) (*ReportSpool, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("taskrunner: ReportSpool dir is required")
 	}
@@ -56,7 +56,7 @@ func NewReportSpool(dir string, log *zap.Logger) (*ReportSpool, error) {
 		return nil, fmt.Errorf("mkdir spool dir: %w", err)
 	}
 	if log == nil {
-		log = zap.NewNop()
+		log = logx.Nop()
 	}
 	return &ReportSpool{dir: dir, log: log}, nil
 }
@@ -90,9 +90,9 @@ func (s *ReportSpool) Persist(taskID string, agentID uint64, rpt Report) (string
 		return "", fmt.Errorf("rename tmp: %w", err)
 	}
 	s.log.Info("report spooled",
-		zap.String("task_id", taskID),
-		zap.Uint64("agent_id", agentID),
-		zap.String("path", dst))
+		"task_id", taskID,
+		"agent_id", agentID,
+		"path", dst)
 	return dst, nil
 }
 
@@ -115,7 +115,7 @@ func (s *ReportSpool) Replay(ctx context.Context,
 		if readErr != nil {
 			// 坏文件直接挪到 .corrupt 防阻塞后续重放。
 			s.log.Warn("spool record corrupt; quarantining",
-				zap.String("path", path), zap.Error(readErr))
+				"path", path, logx.ErrKey, readErr)
 			_ = os.Rename(path, path+".corrupt")
 			failure++
 			if firstErr == nil {
@@ -125,8 +125,8 @@ func (s *ReportSpool) Replay(ctx context.Context,
 		}
 		if sendErr := send(ctx, rec.TaskID, rec.AgentID, rec.Report); sendErr != nil {
 			s.log.Warn("spool replay failed; keep on disk",
-				zap.String("task_id", rec.TaskID),
-				zap.Error(sendErr))
+				"task_id", rec.TaskID,
+				logx.ErrKey, sendErr)
 			failure++
 			if firstErr == nil {
 				firstErr = sendErr
@@ -136,7 +136,7 @@ func (s *ReportSpool) Replay(ctx context.Context,
 		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
 			// 发送已成功但删文件失败；记 warn，不影响后续 send。
 			s.log.Warn("spool replay sent but rm failed",
-				zap.String("path", path), zap.Error(rmErr))
+				"path", path, logx.ErrKey, rmErr)
 		}
 		success++
 	}

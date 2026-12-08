@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // ------------------------------------------------------------------
@@ -134,7 +134,7 @@ func writeTempFile(t *testing.T, dir, name string, content []byte) string {
 }
 
 func newTestPuller(up ArtifactUploader, rep Reporter) *FilePuller {
-	return NewFilePuller(up, rep, Config{AgentID: 9}, zap.NewNop())
+	return NewFilePuller(up, rep, Config{AgentID: 9}, logx.Nop())
 }
 
 func hexMD5(b []byte) string {
@@ -266,7 +266,7 @@ func TestPuller_Truncation_HardCap(t *testing.T) {
 	p := NewFilePuller(up, rep, Config{
 		AgentID:     9,
 		HardMaxSize: 1024,
-	}, zap.NewNop())
+	}, logx.Nop())
 
 	if err := p.Execute(context.Background(), "task-5", FilePullAction{
 		LocalPath: path,

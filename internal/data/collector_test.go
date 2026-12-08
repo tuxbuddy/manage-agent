@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // TestCollector_DisabledIsNoOp 验证默认关闭态下 Start 不会启动任何协程。
 func TestCollector_DisabledIsNoOp(t *testing.T) {
-	c := NewCollector(DefaultCollectorConfig(), nil, 1, zap.NewNop())
+	c := NewCollector(DefaultCollectorConfig(), nil, 1, logx.Nop())
 	c.Start()
 	c.Stop()
 	if c.SentCount() != 0 {
@@ -24,7 +24,7 @@ func TestCollector_DisabledIsNoOp(t *testing.T) {
 }
 
 func TestCollector_ConcurrentStopIsSafe(t *testing.T) {
-	c := NewCollector(DefaultCollectorConfig(), nil, 1, zap.NewNop())
+	c := NewCollector(DefaultCollectorConfig(), nil, 1, logx.Nop())
 	c.Start()
 
 	const callers = 64
@@ -53,7 +53,7 @@ func TestCollector_ConcurrentStopIsSafe(t *testing.T) {
 
 // TestCollector_BuildPayload_Default 验证占位 JSON 可被解析。
 func TestCollector_BuildPayload_Default(t *testing.T) {
-	c := NewCollector(DefaultCollectorConfig(), nil, 42, zap.NewNop())
+	c := NewCollector(DefaultCollectorConfig(), nil, 42, logx.Nop())
 	body, err := c.buildPayload()
 	if err != nil {
 		t.Fatalf("buildPayload err: %v", err)
@@ -70,7 +70,7 @@ func TestCollector_BuildPayload_Default(t *testing.T) {
 // TestCollector_BuildPayload_Padded 验证 PayloadSize 会补齐到目标大小。
 func TestCollector_BuildPayload_Padded(t *testing.T) {
 	cfg := CollectorConfig{Enabled: true, Interval: time.Second, PayloadSize: 512}
-	c := NewCollector(cfg, nil, 1, zap.NewNop())
+	c := NewCollector(cfg, nil, 1, logx.Nop())
 	body, err := c.buildPayload()
 	if err != nil {
 		t.Fatalf("buildPayload err: %v", err)
@@ -83,7 +83,7 @@ func TestCollector_BuildPayload_Padded(t *testing.T) {
 // TestCollector_RunWithContextStops 验证 context 取消后采集器会退出。
 func TestCollector_RunWithContextStops(t *testing.T) {
 	cfg := CollectorConfig{Enabled: false} // Enabled=false 即可验证生命周期接线。
-	c := NewCollector(cfg, nil, 1, zap.NewNop())
+	c := NewCollector(cfg, nil, 1, logx.Nop())
 	ctx, cancel := context.WithCancel(context.Background())
 	c.RunWithContext(ctx)
 	cancel()

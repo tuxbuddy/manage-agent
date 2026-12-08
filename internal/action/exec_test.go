@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
@@ -19,7 +19,7 @@ func (c *captureReporter) ReportTaskStatus(_ context.Context, _ string, _ uint64
 
 func TestExecExecutorReportsOutput(t *testing.T) {
 	reporter := &captureReporter{}
-	exec := NewExecExecutor(reporter, zap.NewNop())
+	exec := NewExecExecutor(reporter, logx.Nop())
 	if err := exec.Execute(context.Background(), "1", ExecCmdAction{Command: "printf hello"}); err != nil {
 		t.Fatalf("exec: %v", err)
 	}

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
@@ -30,7 +30,7 @@ func TestConfigPushAndFetch(t *testing.T) {
 	report, restart := executeOpsTask(context.Background(), cfg, t.TempDir(),
 		taskFor("config_push", configPushPayload{Files: []NodeConfigFile{
 			{Path: "/etc/demo.conf", Content: "hello", Mode: "0640"},
-		}}), nil, 0, zap.NewNop(), nil)
+		}}), nil, 0, logx.Nop(), nil)
 	if report.Status != "success" || restart {
 		t.Fatalf("push report = %+v restart=%v", report, restart)
 	}
@@ -40,7 +40,7 @@ func TestConfigPushAndFetch(t *testing.T) {
 	}
 
 	report, _ = executeOpsTask(context.Background(), cfg, t.TempDir(),
-		taskFor("config_fetch", configFetchPayload{Paths: []string{"/etc/demo.conf"}}), nil, 0, zap.NewNop(), nil)
+		taskFor("config_fetch", configFetchPayload{Paths: []string{"/etc/demo.conf"}}), nil, 0, logx.Nop(), nil)
 	if report.Status != "success" {
 		t.Fatalf("fetch report = %+v", report)
 	}
@@ -61,7 +61,7 @@ func TestConfigPushRejectsTraversal(t *testing.T) {
 	report, _ := executeOpsTask(context.Background(), cfg, t.TempDir(),
 		taskFor("config_push", configPushPayload{Files: []NodeConfigFile{
 			{Path: "/etc/../../secret", Content: "x"},
-		}}), nil, 0, zap.NewNop(), nil)
+		}}), nil, 0, logx.Nop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("traversal accepted: %+v", report)
 	}
@@ -79,7 +79,7 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 		t.TempDir(), taskFor("run_artifact", runArtifactPayload{
 			URL: server.URL + "/run.sh", SHA256: hex.EncodeToString(sum[:]), Filename: "run.sh",
 			Interpreter: "sh", TimeoutSec: 10,
-		}), nil, 0, zap.NewNop(), nil)
+		}), nil, 0, logx.Nop(), nil)
 	if report.Status != "success" || restart {
 		t.Fatalf("run report = %+v", report)
 	}
@@ -92,7 +92,7 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("run_artifact", runArtifactPayload{
 			URL: server.URL + "/run.sh", SHA256: "deadbeef", Filename: "run.sh",
-		}), nil, 0, zap.NewNop(), nil)
+		}), nil, 0, logx.Nop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("bad sha accepted: %+v", report)
 	}
@@ -100,19 +100,19 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 
 func TestOpsGuards(t *testing.T) {
 	report, _ := executeOpsTask(context.Background(), config.ControlPlaneConfig{},
-		t.TempDir(), taskFor("restart", map[string]any{}), nil, 0, zap.NewNop(), nil)
+		t.TempDir(), taskFor("restart", map[string]any{}), nil, 0, logx.Nop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("restart without allow = %+v", report)
 	}
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("package_install", packageInstallPayload{Packages: []string{"nginx"}}),
-		nil, 0, zap.NewNop(), nil)
+		nil, 0, logx.Nop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("package install without allow = %+v", report)
 	}
 	report, _ = executeOpsTask(context.Background(), config.ControlPlaneConfig{},
 		t.TempDir(), taskFor("package_install", packageInstallPayload{Packages: []string{"bad name;rm"}}),
-		nil, 0, zap.NewNop(), nil)
+		nil, 0, logx.Nop(), nil)
 	if report.Status != "failed" {
 		t.Fatalf("invalid package name accepted = %+v", report)
 	}
@@ -146,27 +146,27 @@ func TestPluginActionContract(t *testing.T) {
 		Name: "demo", Enabled: true, Status: "idle", Cron: "* * * * * *",
 	}}}
 	report, _ := executeOpsTask(context.Background(), config.ControlPlaneConfig{}, t.TempDir(),
-		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, zap.NewNop(), controller)
+		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, logx.Nop(), controller)
 	if report.Status != "failed" {
 		t.Fatalf("plugin action without allow = %+v", report)
 	}
 
 	enabled := config.ControlPlaneConfig{AllowPluginManagement: true}
 	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
-		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, zap.NewNop(), controller)
+		taskFor("plugin_action", pluginActionPayload{Action: "list"}), nil, 0, logx.Nop(), controller)
 	if report.Status != "success" || !strings.Contains(string(report.Result), `"demo"`) {
 		t.Fatalf("plugin list = %+v", report)
 	}
 
 	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
 		taskFor("plugin_action", pluginActionPayload{Action: "run", Plugin: "demo"}), nil, 0,
-		zap.NewNop(), controller)
+		logx.Nop(), controller)
 	if report.Status != "success" || controller.lastAction != "run:demo" {
 		t.Fatalf("plugin run = %+v action=%q", report, controller.lastAction)
 	}
 
 	report, _ = executeOpsTask(context.Background(), enabled, t.TempDir(),
-		taskFor("plugin_action", pluginActionPayload{Action: "enable"}), nil, 0, zap.NewNop(), controller)
+		taskFor("plugin_action", pluginActionPayload{Action: "enable"}), nil, 0, logx.Nop(), controller)
 	if report.Status != "failed" {
 		t.Fatalf("plugin enable without name = %+v", report)
 	}
@@ -215,7 +215,7 @@ func TestPluginInstallAndUninstall(t *testing.T) {
 		taskFor("plugin_action", pluginActionPayload{
 			Plugin: "demo", Action: "install", ArtifactID: 3, Filename: "demo.sh",
 			Config: "name: demo\ncron: '0 */5 * * * *'\ntimeout: 30\n", Enable: true,
-		}), client, 7, zap.NewNop(), &fakePluginController{})
+		}), client, 7, logx.Nop(), &fakePluginController{})
 	if report.Status != "success" || !restart {
 		t.Fatalf("install = %+v restart=%v", report, restart)
 	}
@@ -239,7 +239,7 @@ func TestPluginInstallAndUninstall(t *testing.T) {
 
 	report, restart = executeOpsTask(context.Background(), cfg, dataDir,
 		taskFor("plugin_action", pluginActionPayload{Plugin: "demo", Action: "uninstall"}),
-		client, 7, zap.NewNop(), &fakePluginController{})
+		client, 7, logx.Nop(), &fakePluginController{})
 	if report.Status != "success" || !restart {
 		t.Fatalf("uninstall = %+v restart=%v", report, restart)
 	}

@@ -6,7 +6,7 @@ package command
 import (
 	"testing"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -15,7 +15,7 @@ import (
 
 func TestUpgradeHandler_WellFormed(t *testing.T) {
 	fw := &fakeFW{}
-	h := NewUpgradeHandler(fw, zap.NewNop())
+	h := NewUpgradeHandler(fw, logx.Nop())
 
 	body, _ := proto.Marshal(&commandpb.CmdUpgradePayload{
 		TaskId:        "tk-200",
@@ -40,7 +40,7 @@ func TestUpgradeHandler_WellFormed(t *testing.T) {
 
 func TestUpgradeHandler_BadPayload(t *testing.T) {
 	fw := &fakeFW{}
-	h := NewUpgradeHandler(fw, zap.NewNop())
+	h := NewUpgradeHandler(fw, logx.Nop())
 
 	h.Handle(&protocol.Frame{Type: protocol.TypeCmdUpgrade, Payload: []byte{0xff, 0xff}})
 	ack := ackOf(t, fw)

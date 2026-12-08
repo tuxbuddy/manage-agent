@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -34,7 +34,7 @@ func captureExit(t *testing.T) <-chan int {
 func TestRestartHandler_HappyPath(t *testing.T) {
 	exitCh := captureExit(t)
 	fw := &fakeFW{}
-	h := NewRestartHandler(fw, zap.NewNop())
+	h := NewRestartHandler(fw, logx.Nop())
 
 	body, err := proto.Marshal(&commandpb.CmdRestartPayload{
 		TaskId: "tk-001",
@@ -82,7 +82,7 @@ func TestRestartHandler_HappyPath(t *testing.T) {
 func TestRestartHandler_BadPayload(t *testing.T) {
 	exitCh := captureExit(t)
 	fw := &fakeFW{}
-	h := NewRestartHandler(fw, zap.NewNop())
+	h := NewRestartHandler(fw, logx.Nop())
 
 	frame := &protocol.Frame{Type: protocol.TypeCmdRestart, Payload: []byte{0xff, 0xff}}
 	h.Handle(frame) // bad payload 路径必须同步返回，不退进程

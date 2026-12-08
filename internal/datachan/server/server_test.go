@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 )
 
 // shortTempDir 返回一个尽量短的临时目录路径，避免 unix socket 因 macOS
@@ -30,7 +30,7 @@ func newTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "t.sock")
-	return NewServer(sock, zap.NewNop(), nil), sock
+	return NewServer(sock, logx.Nop(), nil), sock
 }
 
 // dialSock 在带超时的前提下连接 unix 域套接字。
@@ -87,7 +87,7 @@ func TestServer_StartRemovesStaleSocket(t *testing.T) {
 		t.Fatalf("close stale socket: %v", err)
 	}
 
-	s := NewServer(sock, zap.NewNop(), nil)
+	s := NewServer(sock, logx.Nop(), nil)
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start should succeed by removing stale socket: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestServer_StartRefusesDirectoryPath(t *testing.T) {
 		t.Fatalf("write marker: %v", err)
 	}
 
-	s := NewServer(dir, zap.NewNop(), nil)
+	s := NewServer(dir, logx.Nop(), nil)
 	if err := s.Start(); err == nil {
 		t.Fatal("expected Start to reject a directory path")
 	}
@@ -125,7 +125,7 @@ func TestServer_StartRefusesRegularFilePath(t *testing.T) {
 		t.Fatalf("write regular file: %v", err)
 	}
 
-	s := NewServer(path, zap.NewNop(), nil)
+	s := NewServer(path, logx.Nop(), nil)
 	if err := s.Start(); err == nil {
 		t.Fatal("expected Start to reject a regular file path")
 	}
@@ -140,7 +140,7 @@ func TestServer_StartRefusesRegularFilePath(t *testing.T) {
 
 func TestServer_StartFailsWhenPathInvalid(t *testing.T) {
 	// 父目录不存在 → net.Listen 应失败
-	s := NewServer("/no/such/dir/should/not/exist.sock", zap.NewNop(), nil)
+	s := NewServer("/no/such/dir/should/not/exist.sock", logx.Nop(), nil)
 	if err := s.Start(); err == nil {
 		t.Fatalf("expected Start error for invalid path")
 		s.Stop()

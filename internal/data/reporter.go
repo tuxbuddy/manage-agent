@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.uber.org/zap"
+	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
@@ -49,7 +49,7 @@ type reporterMetrics struct {
 type Reporter struct {
 	conn     *connector.Connector
 	agentID  uint64
-	log      *zap.Logger
+	log      logx.Logger
 	pending  *PendingQueue
 	metrics  reporterMetrics
 	stopCh   chan struct{}
@@ -62,7 +62,7 @@ type Reporter struct {
 
 // NewReporter 创建一个新的数据上报器。调用方必须调用 Start 启动重试
 // 调度协程，并在结束时调用 Stop 干净地关闭。
-func NewReporter(conn *connector.Connector, agentID uint64, log *zap.Logger) *Reporter {
+func NewReporter(conn *connector.Connector, agentID uint64, log logx.Logger) *Reporter {
 	return &Reporter{
 		conn:    conn,
 		agentID: agentID,
@@ -116,8 +116,8 @@ func (r *Reporter) Report(data []byte, taskID uint64) error {
 	r.largeMu.Unlock()
 	if lr == nil {
 		r.log.Warn("large-data report rejected: no LargeReporter configured",
-			zap.Int("payload_size", len(data)),
-			zap.Uint64("task_id", taskID))
+			"payload_size", len(data),
+			"task_id", taskID)
 		atomic.AddUint64(&r.metrics.dropTotal, 1)
 		return ErrLargeReporterNotConfigured
 	}
@@ -149,7 +149,7 @@ func (r *Reporter) reportSmall(data []byte) error {
 		Attempts:    1,
 	}); evicted != 0 {
 		r.log.Warn("pending queue full, dropped oldest",
-			zap.Uint64("evicted_seq_id", evicted))
+			"evicted_seq_id", evicted)
 	}
 
 	frame := &protocol.Frame{
@@ -161,7 +161,7 @@ func (r *Reporter) reportSmall(data []byte) error {
 	if err := r.conn.SendFrame(frame); err != nil {
 		// 保留条目在队列中——一旦连接恢复，重试循环会再次拾起它。
 		r.log.Warn("send small-data frame failed",
-			zap.Uint64("seq_id", seqID), zap.Error(err))
+			"seq_id", seqID, logx.ErrKey, err)
 		r.conn.TriggerReconnect("reporter_send_failed")
 		return err
 	}
@@ -174,7 +174,7 @@ func (r *Reporter) reportSmall(data []byte) error {
 func (r *Reporter) HandleAck(frame *protocol.Frame) {
 	ack := &datapb.SmallDataAck{}
 	if err := proto.Unmarshal(frame.Payload, ack); err != nil {
-		r.log.Warn("unmarshal SmallDataAck failed", zap.Error(err))
+		r.log.Warn("unmarshal SmallDataAck failed", logx.ErrKey, err)
 		return
 	}
 	if ack.Success {
@@ -187,7 +187,7 @@ func (r *Reporter) HandleAck(frame *protocol.Frame) {
 	r.pending.AckFail(ack.SeqId)
 	atomic.AddUint64(&r.metrics.ackFailTotal, 1)
 	r.log.Warn("small-data ack failure",
-		zap.Uint64("seq_id", ack.SeqId), zap.String("err_msg", ack.ErrMsg))
+		"seq_id", ack.SeqId, "err_msg", ack.ErrMsg)
 }
 
 // retryLoop 每秒唤醒一次，对到期的报文执行重传。
@@ -206,9 +206,9 @@ func (r *Reporter) retryLoop() {
 					r.pending.Drop(e.SeqID)
 					atomic.AddUint64(&r.metrics.dropTotal, 1)
 					r.log.Warn("small-data retry budget exhausted, dropping",
-						zap.Uint64("seq_id", e.SeqID),
-						zap.Int("attempts", e.Attempts),
-						zap.Int("payload_size", len(e.Payload)))
+						"seq_id", e.SeqID,
+						"attempts", e.Attempts,
+						"payload_size", len(e.Payload))
 					continue
 				}
 
@@ -220,7 +220,7 @@ func (r *Reporter) retryLoop() {
 				}
 				if err := r.conn.SendFrame(frame); err != nil {
 					r.log.Debug("retry send failed, will try again later",
-						zap.Uint64("seq_id", e.SeqID), zap.Error(err))
+						"seq_id", e.SeqID, logx.ErrKey, err)
 					continue
 				}
 				r.pending.MarkRetried(e.SeqID, now)
@@ -241,13 +241,13 @@ func (r *Reporter) metricsLoop() {
 			return
 		case <-ticker.C:
 			r.log.Info("small-data metrics",
-				zap.Uint64("sent_total", atomic.LoadUint64(&r.metrics.sentTotal)),
-				zap.Uint64("ack_success_total", atomic.LoadUint64(&r.metrics.ackSuccessTotal)),
-				zap.Uint64("ack_fail_total", atomic.LoadUint64(&r.metrics.ackFailTotal)),
-				zap.Uint64("retry_total", atomic.LoadUint64(&r.metrics.retryTotal)),
-				zap.Uint64("drop_total", atomic.LoadUint64(&r.metrics.dropTotal)),
-				zap.Uint64("queue_drop_total", r.pending.DropOldestCount()),
-				zap.Int("queue_depth", r.pending.Depth()),
+				"sent_total", atomic.LoadUint64(&r.metrics.sentTotal),
+				"ack_success_total", atomic.LoadUint64(&r.metrics.ackSuccessTotal),
+				"ack_fail_total", atomic.LoadUint64(&r.metrics.ackFailTotal),
+				"retry_total", atomic.LoadUint64(&r.metrics.retryTotal),
+				"drop_total", atomic.LoadUint64(&r.metrics.dropTotal),
+				"queue_drop_total", r.pending.DropOldestCount(),
+				"queue_depth", r.pending.Depth(),
 			)
 		}
 	}
