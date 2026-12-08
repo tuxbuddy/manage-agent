@@ -5,10 +5,12 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"fmt"
-	"google.golang.org/protobuf/proto"
 	"net"
 	"os"
 	"strings"
+	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 )
@@ -76,6 +78,8 @@ func Push(pluginName string, data []byte) error {
 	}
 	defer conn.Close()
 
+	// 写超时保护：agent 侧卡死时 Write 不能无限阻塞插件的采集循环。
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err = conn.Write(msg)
 	if err != nil {
 		return fmt.Errorf("failed to send data, plugin name: '%s', error: '%v'", pluginName, err)

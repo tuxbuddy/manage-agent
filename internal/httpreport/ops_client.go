@@ -129,10 +129,10 @@ func (c *Client) DownloadArtifact(ctx context.Context, agentID, artifactID uint6
 	if err != nil {
 		return err
 	}
-	if c.agentToken != "" {
-		req.Header.Set("X-Agent-Token", c.agentToken)
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.transfer.Do(req)
 	if err != nil {
 		return err
 	}
@@ -177,10 +177,10 @@ func (c *Client) UploadArtifact(ctx context.Context, agentID uint64, name, filen
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.ContentLength = -1
-	if c.agentToken != "" {
-		req.Header.Set("X-Agent-Token", c.agentToken)
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.transfer.Do(req)
 	if err != nil {
 		return nil, err
 	}

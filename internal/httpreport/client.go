@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -24,9 +25,16 @@ const requestTimeout = 30 * time.Second
 
 // Client 是 manage-service 的 HTTP 客户端。
 type Client struct {
-	baseURL    string
-	http       *http.Client
-	transport  *http.Transport
+	baseURL   string
+	http      *http.Client
+	// transfer 用于大文件上传/下载：不带整体超时，仅受请求 ctx 约束，
+	// 避免 30s 请求超时掐断慢速链路上的物料传输。
+	transfer *http.Client
+	transport *http.Transport
+
+	// tokenMu 保护 agentToken：重注册会更新令牌，而心跳/指标/命令等
+	// goroutine 并发读它，直接读写 string 头是数据竞争。
+	tokenMu    sync.RWMutex
 	agentToken string
 }
 
@@ -62,18 +70,42 @@ func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
 		}
 		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
-	transport := &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment}
+	transport := newTransport(tlsConfig)
 	return &Client{
 		baseURL:    baseURL,
 		http:       &http.Client{Timeout: requestTimeout, Transport: transport},
+		transfer:   &http.Client{Transport: transport},
 		transport:  transport,
 		agentToken: strings.TrimSpace(cfg.AgentToken),
 	}, nil
 }
 
+// newTransport 构造共享 Transport：控制面并发环（心跳/命令/ops/指标/清单/插件数据）
+// 都打向同一个 host，默认 MaxIdleConnsPerHost=2 会导致连接频繁重建（TLS 每两次请求
+// 就要重新握手），这里显式放大并设置空闲连接回收。
+func newTransport(tlsConfig *tls.Config) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:       tlsConfig,
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
 // SetAgentToken 更新 per-agent 接入令牌。
 func (c *Client) SetAgentToken(token string) {
+	c.tokenMu.Lock()
 	c.agentToken = strings.TrimSpace(token)
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) agentTokenValue() string {
+	c.tokenMu.RLock()
+	defer c.tokenMu.RUnlock()
+	return c.agentToken
 }
 
 // SetClientCertificate 安装服务端签发的客户端证书（mTLS）。
@@ -101,8 +133,14 @@ func (c *Client) SetRootCA(caPEM []byte) error {
 }
 
 func (c *Client) resetTransport(tlsConfig *tls.Config) {
-	c.transport = &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment}
+	old := c.transport
+	c.transport = newTransport(tlsConfig)
 	c.http.Transport = c.transport
+	c.transfer.Transport = c.transport
+	// 旧 Transport 的空闲连接（含旧证书的 TLS 会话）不会立即被服务端关闭，主动回收。
+	if old != nil {
+		old.CloseIdleConnections()
+	}
 }
 
 // Identity 是注册时上报的节点身份。
@@ -228,8 +266,8 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if c.agentToken != "" {
-		req.Header.Set("X-Agent-Token", c.agentToken)
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -281,8 +319,8 @@ func (c *Client) call(ctx context.Context, method, path string, body any, header
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.agentToken != "" {
-		req.Header.Set("X-Agent-Token", c.agentToken)
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)

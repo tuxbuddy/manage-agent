@@ -68,6 +68,10 @@ type Manager struct {
 	Lock           sync.Mutex
 	RunningPlugins map[string]*RunningPlugin
 
+	// opsMu 序列化插件生命周期操作（停止→拉起序列）。进程停止最长等待 3s，
+	// 放在 opsMu 上而不是 Lock 上，避免阻塞 Snapshot/监控循环等只读路径。
+	opsMu sync.Mutex
+
 	entryIDs    map[string]cron.EntryID
 	recordMu    sync.Mutex
 	records     map[string]RunRecord
@@ -178,14 +182,23 @@ func (m *Manager) schedulePlugin(plugin *Plugin) error {
 }
 
 // runScheduled 是 cron 回调：停止上一轮实例（常驻进程除外）后拉起新一轮。
+// 停止进程（最长 3s）发生在 opsMu 上，Lock 只保护状态表读写。
 func (m *Manager) runScheduled(plugin *Plugin) {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
 	m.Lock.Lock()
-	defer m.Lock.Unlock()
 	if !plugin.Enable {
+		m.Lock.Unlock()
 		return
 	}
 	rp, ok := m.RunningPlugins[plugin.Name]
-	if ok && rp.Plugin.Timeout < 0 { // 常驻进程仍在运行，不重复拉起
+	resident := ok && rp.Plugin.Timeout < 0 // 常驻进程仍在运行，不重复拉起
+	if ok && !resident {
+		delete(m.RunningPlugins, plugin.Name)
+	}
+	m.Lock.Unlock()
+	if resident {
 		m.log.Debug("Plugin is already running", zap.String("plugin", plugin.Name))
 		return
 	}
@@ -194,75 +207,102 @@ func (m *Manager) runScheduled(plugin *Plugin) {
 			m.log.Error("Failed to stop plugin", zap.String("plugin", plugin.Name), zap.Error(err))
 			return
 		}
-		delete(m.RunningPlugins, plugin.Name)
 	}
-	m.log.Info("Running plugin", zap.String("plugin", plugin.Name))
-	rp, err := m.RunPlugin(plugin)
-	if err != nil {
-		m.log.Error("Failed to run plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+	m.Lock.Lock()
+	// 停止期间可能被禁用，重新检查。
+	if !plugin.Enable {
+		m.Lock.Unlock()
 		return
 	}
-	m.RunningPlugins[plugin.Name] = rp
+	m.log.Info("Running plugin", zap.String("plugin", plugin.Name))
+	newRp, err := m.RunPlugin(plugin)
+	if err == nil {
+		m.RunningPlugins[plugin.Name] = newRp
+	}
+	m.Lock.Unlock()
+	if err != nil {
+		m.log.Error("Failed to run plugin", zap.String("plugin", plugin.Name), zap.Error(err))
+	}
 }
 
 // RunNow 立即执行一次指定插件；常驻插件已在运行时返回错误。
 func (m *Manager) RunNow(name string) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
 	m.Lock.Lock()
-	defer m.Lock.Unlock()
 	plugin, ok := m.AllPlugins[name]
 	if !ok {
+		m.Lock.Unlock()
 		return fmt.Errorf("plugin %s not found", name)
 	}
-	if rp, running := m.RunningPlugins[name]; running {
-		if rp.Plugin.Timeout < 0 {
-			return fmt.Errorf("plugin %s is already running", name)
-		}
+	rp, running := m.RunningPlugins[name]
+	if running && rp.Plugin.Timeout < 0 {
+		m.Lock.Unlock()
+		return fmt.Errorf("plugin %s is already running", name)
+	}
+	if running {
+		delete(m.RunningPlugins, name)
+	}
+	m.Lock.Unlock()
+
+	if running {
 		if err := rp.Stop(); err != nil {
 			return err
 		}
-		delete(m.RunningPlugins, name)
 	}
-	rp, err := m.RunPlugin(plugin)
-	if err != nil {
-		return err
+
+	m.Lock.Lock()
+	newRp, err := m.RunPlugin(plugin)
+	if err == nil {
+		m.RunningPlugins[name] = newRp
 	}
-	m.RunningPlugins[name] = rp
-	return nil
+	m.Lock.Unlock()
+	return err
 }
 
 // StopNow 停止指定插件的当前运行实例；未运行时视为成功。
 func (m *Manager) StopNow(name string) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
 	m.Lock.Lock()
-	defer m.Lock.Unlock()
 	rp, ok := m.RunningPlugins[name]
+	if ok {
+		delete(m.RunningPlugins, name)
+	}
+	m.Lock.Unlock()
 	if !ok {
 		return nil
 	}
-	if err := rp.Stop(); err != nil {
-		return err
-	}
-	delete(m.RunningPlugins, name)
-	return nil
+	return rp.Stop()
 }
 
 // SetEnabled 修改插件启用状态并回写配置文件；禁用时会移除 cron 任务并停止运行实例。
 func (m *Manager) SetEnabled(name string, enabled bool) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
 	m.Lock.Lock()
-	defer m.Lock.Unlock()
 	plugin, ok := m.AllPlugins[name]
 	if !ok {
+		m.Lock.Unlock()
 		return fmt.Errorf("plugin %s not found", name)
 	}
 	if plugin.Enable == enabled {
+		m.Lock.Unlock()
 		return nil
 	}
 	if plugin.SourcePath == "" {
+		m.Lock.Unlock()
 		return fmt.Errorf("plugin %s has no source config file", name)
 	}
 	if err := persistEnabled(plugin.SourcePath, enabled); err != nil {
+		m.Lock.Unlock()
 		return fmt.Errorf("persist plugin config: %w", err)
 	}
 	plugin.Enable = enabled
+	var stopped *RunningPlugin
 	if enabled {
 		m.Plugins[name] = plugin
 		if m.started {
@@ -270,9 +310,11 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 				plugin.Enable = false
 				delete(m.Plugins, name)
 				_ = persistEnabled(plugin.SourcePath, false)
+				m.Lock.Unlock()
 				return fmt.Errorf("schedule plugin: %w", err)
 			}
 		}
+		m.Lock.Unlock()
 		return nil
 	}
 	delete(m.Plugins, name)
@@ -281,10 +323,12 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 		delete(m.entryIDs, name)
 	}
 	if rp, running := m.RunningPlugins[name]; running {
-		if err := rp.Stop(); err != nil {
-			return err
-		}
 		delete(m.RunningPlugins, name)
+		stopped = rp
+	}
+	m.Lock.Unlock()
+	if stopped != nil {
+		return stopped.Stop()
 	}
 	return nil
 }
@@ -418,7 +462,7 @@ func (m *Manager) Stop() {
 // 以便后续使用负 PID kill能一次性清理整个进程组），
 // 并启动一个 goroutine 等待进程退出、将 error 写入 doneCh 以供后续回收。
 func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
-	cmd := exec.Command(plugin.ExecPath, plugin.Args)
+	cmd := exec.Command(plugin.ExecPath, plugin.ResolvedArgs()...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	startTime := time.Now()

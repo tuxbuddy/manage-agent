@@ -35,9 +35,28 @@ func pushMetricData(data *pb.MetricsData) {
 	}
 }
 
+// pkgsPerMessage 是单个软件包上报分片包含的条数。SDK 单条消息上限 200KB，
+// 真实主机数百上千个包整包上报必然超限被整体丢弃，必须分片。
+const pkgsPerMessage = 500
+
+// splitMetricGroup 把一个 MetricGroup 按固定条数拆成多个分片；
+// 非分片场景（条数不超限）原样返回。
+func splitMetricGroup(group *pb.MetricGroup, size int) []*pb.MetricGroup {
+	if group == nil || len(group.Metrics) <= size {
+		return []*pb.MetricGroup{group}
+	}
+	var chunks []*pb.MetricGroup
+	for i := 0; i < len(group.Metrics); i += size {
+		end := min(i+size, len(group.Metrics))
+		chunks = append(chunks, &pb.MetricGroup{Metrics: group.Metrics[i:end]})
+	}
+	return chunks
+}
+
 // main 是 sysinfo_collector 插件的入口：
 // 1) 顺序采集基础信息、内核模块、用户、硬件、系统参数、systemd、已安装软件包、日志；
-// 2) 将这些 MetricGroup 合并为一个 MetricsData 并通过 SDK 上报。
+// 2) 按 MetricGroup 逐组上报（软件包列表按固定条数分片），
+//    避免单条消息超过 SDK 200KB 上限导致整份报告被丢弃。
 func main() {
 	// 识别操作系统家族：后续据此选择软件包查询命令与软件源配置
 	info := osinfo.Detect()
@@ -67,5 +86,13 @@ func main() {
 		dumpGroups(allGroups)
 		return
 	}
-	pushMetricData(combineMetricsGroup(allGroups...))
+	for _, group := range []*pb.MetricGroup{baseInfo, modules, users, systemd, sysArgs, logs} {
+		pushMetricData(combineMetricsGroup(group))
+	}
+	for _, hw := range hardwares {
+		pushMetricData(combineMetricsGroup(hw))
+	}
+	for _, chunk := range splitMetricGroup(pkgs, pkgsPerMessage) {
+		pushMetricData(combineMetricsGroup(chunk))
+	}
 }

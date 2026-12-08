@@ -2,6 +2,7 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -16,6 +17,10 @@ import (
 const (
 	PluginName    = "os_monitor"
 	PluginVersion = "v1.0.0"
+
+	// maxBufferedMetrics 限制待推送缓冲：agent 长时间不可达时丢最旧，
+	// 防止内存无界增长。
+	maxBufferedMetrics = 20000
 )
 
 // Worker 主工作器
@@ -26,8 +31,12 @@ type Worker struct {
 	running bool
 	stopCh  chan struct{}
 
+	// collecting/pushing 防止上一轮采集/推送未完成时重复起 goroutine 堆积。
+	collecting atomic.Bool
+	pushing    atomic.Bool
+
 	// mu 保护 metrics 切片：collectData 在定时器 goroutine 中 append，
-	// 主循环在 pushTicker 触发时读取并重置。无锁并发访问会触发数据竞争
+	// 推送时读取并重置。无锁并发访问会触发数据竞争
 	// （go test -race 可检出），高频采集下可能导致 panic 或数据丢失。
 	mu      sync.Mutex
 	metrics []*agent.Metric
@@ -59,20 +68,33 @@ func (w *Worker) Start() {
 	for w.running {
 		select {
 		case <-collectTicker.C:
-			go w.collectData()
+			// 上一轮采集未结束时跳过本轮，避免慢采集时 goroutine 堆积。
+			if w.collecting.CompareAndSwap(false, true) {
+				go func() {
+					defer w.collecting.Store(false)
+					w.collectData()
+				}()
+			}
 		case <-pushTicker.C:
-			// 在锁内取快照并重置，避免与 collectData 的 append 并发竞争；
-			// 推送在网络 IO 期间不持锁，期间新采集的数据进入新一轮 metrics。
-			w.mu.Lock()
-			toPush := w.metrics
-			w.metrics = nil
-			w.mu.Unlock()
+			// 推送移出主循环：SDK 写超时兜底后单次推送最多阻塞 10s，
+			// 但仍不应挡住采集 tick；进行中的推送期间新数据留在缓冲区。
+			if w.pushing.CompareAndSwap(false, true) {
+				go func() {
+					defer w.pushing.Store(false)
+					// 在锁内取快照并重置，避免与 collectData 的 append 并发竞争；
+					// 推送在网络 IO 期间不持锁，期间新采集的数据进入新一轮 metrics。
+					w.mu.Lock()
+					toPush := w.metrics
+					w.metrics = nil
+					w.mu.Unlock()
 
-			err := w.pushMetrics(toPush)
-			if err != nil {
-				logger.Error("Failed to push metrics, metric size: %d, error: %v", len(toPush), err)
-			} else {
-				logger.Info("Pushed %d metrics successfully", len(toPush))
+					err := w.pushMetrics(toPush)
+					if err != nil {
+						logger.Error("Failed to push metrics, metric size: %d, error: %v", len(toPush), err)
+					} else {
+						logger.Info("Pushed %d metrics successfully", len(toPush))
+					}
+				}()
 			}
 		}
 	}
@@ -107,9 +129,14 @@ func (w *Worker) collectData() {
 		return
 	}
 
-	// 添加到指标列表，等待上报（与主循环的 push 快照/重置互斥）
+	// 添加到指标列表，等待上报（与推送的快照/重置互斥）；超上限丢最旧。
 	w.mu.Lock()
 	w.metrics = append(w.metrics, metrics...)
+	if len(w.metrics) > maxBufferedMetrics {
+		dropped := len(w.metrics) - maxBufferedMetrics
+		w.metrics = w.metrics[dropped:]
+		logger.Warn("Metric buffer overflow, dropped %d oldest metrics", dropped)
+	}
 	w.mu.Unlock()
 	logger.Info("Collected %d metrics at %s", len(metrics), timestamp.Format("2006-01-02 15:04:05"))
 }

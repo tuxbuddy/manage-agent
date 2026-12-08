@@ -3,6 +3,7 @@ package httpreport
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,10 +19,45 @@ import (
 const (
 	minHeartbeatInterval = 5 * time.Second
 	defaultHeartbeat     = 60 * time.Second
+
+	registerBackoffInit    = time.Second
+	registerBackoffMax     = 5 * time.Minute
+	errRegisterTokenAbsent = "register_token is required"
 )
 
+// jitterInterval 返回 ±15% 抖动后的间隔：集群批量重启后各 agent 的轮询相位
+// 错开，避免对控制面形成同步请求尖峰。
+func jitterInterval(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	factor := 0.85 + 0.30*rand.Float64()
+	return time.Duration(float64(d) * factor)
+}
+
+// identityGuard 并发安全地暴露当前 agent id：重注册发生在心跳/仓库循环里，
+// 而命令、ops、指标 goroutine 都会同时读取它。
+type identityGuard struct {
+	mu      sync.RWMutex
+	agentID uint64
+}
+
+func (g *identityGuard) set(id uint64) {
+	g.mu.Lock()
+	g.agentID = id
+	g.mu.Unlock()
+}
+
+func (g *identityGuard) id() uint64 {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.agentID
+}
+
 // Run 运行 HTTP 上报循环，直到 quit 关闭。
-// 启动时先注册（无持久状态时）并立即心跳/拉取一次，之后按间隔重复。
+// 启动时先注册（无持久状态时，失败按指数退避重试）并立即心跳/拉取一次，
+// 之后按间隔重复；命令拉取与仓库应用在独立 goroutine 中执行，
+// 不会阻塞心跳与退出响应。
 func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log *zap.Logger,
 	plugins PluginController,
 ) error {
@@ -46,9 +82,16 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		state.AgentToken = token
 	}
 
+	ids := &identityGuard{}
+	if state.AgentID != 0 {
+		ids.set(state.AgentID)
+	}
+
+	// 运行期重注册用 TryLock 去重：心跳与仓库循环同时收到 401 时只触发一次。
+	var reRegMu sync.Mutex
 	setRegister := func() error {
 		if strings.TrimSpace(cfg.RegisterToken) == "" {
-			return fmt.Errorf("control_plane.register_token is required for first registration")
+			return fmt.Errorf("control_plane.%s for first registration", errRegisterTokenAbsent)
 		}
 		result, err := client.Register(context.Background(), identity, cfg.RegisterToken)
 		if err != nil {
@@ -56,6 +99,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		}
 		state.AgentID = result.AgentID
 		state.AgentToken = result.AgentToken
+		ids.set(result.AgentID)
 		if err := saveState(statePath, *state); err != nil {
 			return fmt.Errorf("persist agent state: %w", err)
 		}
@@ -67,13 +111,28 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 			zap.String("hostname", identity.Hostname))
 		return nil
 	}
+	ensureRegistered := func(cause string) {
+		if !reRegMu.TryLock() {
+			return
+		}
+		defer reRegMu.Unlock()
+		if err := setRegister(); err != nil {
+			log.Error("re-register after "+cause+" failed", zap.Error(err))
+		}
+	}
+
 	needRegister := state.AgentID == 0 || state.AgentToken == ""
 	if !needRegister && strings.TrimSpace(cfg.ClientCertFile) == "" && strings.TrimSpace(cfg.RegisterToken) != "" {
 		// 已有令牌但没有客户端证书（例如服务端启用了 mTLS 签发）：重新注册换取证书。
 		needRegister = true
 	}
 	if needRegister {
-		if err := setRegister(); err != nil {
+		// 服务短暂不可用不再直接退出（此前 systemd 会立刻拉起，形成紧重启风暴），
+		// 指数退避重试直至成功或收到退出信号。
+		if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
+			log.Info("HTTP reporter stopped before registration finished")
+			return nil
+		} else if err != nil {
 			return fmt.Errorf("register: %w", err)
 		}
 	} else {
@@ -94,6 +153,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 	defer cancelRun()
 	commandQueue := make(chan CommandTask, 64)
 	var commandWorkers sync.WaitGroup
+	var loops sync.WaitGroup
 	commandInterval := time.Duration(cfg.CommandPollIntervalSec) * time.Second
 	if commandInterval <= 0 {
 		commandInterval = defaultCommandPollInterval
@@ -113,7 +173,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		if workDir == "" {
 			workDir = dataDir
 		}
-		worker := newCommandWorker(client, state.AgentID, workDir, cfg.CommandMaxOutputBytes, log)
+		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, log)
 		for i := 0; i < workerCount; i++ {
 			commandWorkers.Add(1)
 			go func() {
@@ -121,65 +181,154 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 				worker.loop(runCtx, commandQueue)
 			}()
 		}
+		// 命令拉取独立成环：队列满且 worker 全忙时只拖慢拾取，不影响心跳/退出。
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			commandPollLoop(runCtx, client, ids.id, commandQueue, commandInterval, log)
+		}()
 		log.Info("command execution enabled",
 			zap.Int("workers", workerCount),
 			zap.String("work_dir", workDir),
 			zap.Duration("poll_interval", commandInterval))
 	}
 
-	currentAgentID := func() uint64 { return state.AgentID }
-	pluginServer := startPluginSocket(cfg, client, currentAgentID, log)
+	// 仓库下发应用独立成环：ApplyRepository 会写文件并执行 shell 命令，
+	// 放主循环会阻塞心跳与退出响应（此前单轮最长可拖住约 60s）。
+	loops.Add(1)
+	go func() {
+		defer loops.Done()
+		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered("auth failure") }, cfg, interval, log)
+	}()
+
+	pluginServer := startPluginSocket(runCtx, cfg, client, ids.id, log)
 	if pluginServer != nil {
 		defer pluginServer.Stop()
 	}
 	if cfg.EnableOps {
-		go runOpsLoop(runCtx, client, currentAgentID, cfg, dataDir, log, plugins)
+		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
 		log.Info("ops task execution enabled", zap.Int("poll_interval_sec", cfg.OpsPollIntervalSec))
 	}
 	if cfg.EnableMetrics {
-		go runMetricsLoop(runCtx, client, currentAgentID, cfg, log)
+		go runMetricsLoop(runCtx, client, ids.id, cfg, log)
 		log.Info("metrics collection enabled", zap.Int("interval_sec", cfg.MetricsIntervalSec))
 	}
 	if cfg.EnableInventory {
-		go runInventoryLoop(runCtx, client, currentAgentID, cfg, dataDir, log, plugins)
+		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
 		log.Info("inventory collection enabled", zap.Int("interval_sec", cfg.InventoryIntervalSec))
 	}
 
-	pollCommands := func() {
-		if !cfg.ExecuteCommands {
-			return
+	heartbeat := func() {
+		if err := client.Heartbeat(context.Background(), ids.id(), version); err != nil {
+			log.Warn("HTTP heartbeat failed", zap.Error(err))
+			if isAuthError(err) {
+				ensureRegistered("auth failure")
+			}
 		}
-		tasks, err := client.CommandTasks(runCtx, state.AgentID, 5)
+	}
+
+	heartbeat()
+	ticker := time.NewTicker(jitterInterval(interval))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-quit:
+			cancelRun()
+			stopped := make(chan struct{})
+			go func() {
+				commandWorkers.Wait()
+				loops.Wait()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(reportTimeout):
+				log.Warn("http reporter loops did not stop in time")
+			}
+			log.Info("HTTP reporter stopped")
+			return nil
+		case <-ticker.C:
+			heartbeat()
+		}
+	}
+}
+
+// registerWithBackoff 以指数退避重试注册，直到成功或 quit 关闭。
+// stopped=true 表示因退出信号中止（不算失败）。
+func registerWithBackoff(quit <-chan struct{}, register func() error, log *zap.Logger) (bool, error) {
+	delay := registerBackoffInit
+	for {
+		err := register()
+		if err == nil {
+			return false, nil
+		}
+		// 配置缺失是永久错误，不重试。
+		if strings.Contains(err.Error(), errRegisterTokenAbsent) {
+			return false, err
+		}
+		log.Error("register failed; retrying with backoff",
+			zap.Duration("delay", delay), zap.Error(err))
+		timer := time.NewTimer(delay)
+		select {
+		case <-quit:
+			timer.Stop()
+			return true, err
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > registerBackoffMax {
+			delay = registerBackoffMax
+		}
+	}
+}
+
+// commandPollLoop 拉取命令任务并入队；ctx 取消时退出。
+func commandPollLoop(ctx context.Context, client *Client, agentID func() uint64,
+	queue chan<- CommandTask, interval time.Duration, log *zap.Logger,
+) {
+	poll := func() {
+		tasks, err := client.CommandTasks(ctx, agentID(), 5)
 		if err != nil {
-			if runCtx.Err() == nil {
+			if ctx.Err() == nil {
 				log.Warn("pull command tasks failed", zap.Error(err))
 			}
 			return
 		}
 		for _, task := range tasks {
 			select {
-			case commandQueue <- task:
-			case <-runCtx.Done():
+			case queue <- task:
+			case <-ctx.Done():
 				return
 			}
 		}
 	}
+	poll()
+	ticker := time.NewTicker(jitterInterval(interval))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		}
+	}
+}
 
-	tick := func() {
-		if err := client.Heartbeat(context.Background(), state.AgentID, version); err != nil {
-			log.Warn("HTTP heartbeat failed", zap.Error(err))
+// repositoryLoop 拉取仓库下发配置并应用/ack；ctx 取消时退出。
+func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
+	reRegister func(), cfg config.ControlPlaneConfig, interval time.Duration, log *zap.Logger,
+) {
+	apply := func() {
+		items, err := client.RepositoryConfigs(ctx, agentID())
+		if err != nil {
 			if isAuthError(err) {
-				if registerErr := setRegister(); registerErr != nil {
-					log.Error("re-register after auth failure failed", zap.Error(registerErr))
-					return
-				}
-			} else {
+				reRegister()
 				return
 			}
-		}
-		items, err := client.RepositoryConfigs(context.Background(), state.AgentID)
-		if err != nil {
-			log.Warn("pull repository configs failed", zap.Error(err))
+			if ctx.Err() == nil {
+				log.Warn("pull repository configs failed", zap.Error(err))
+			}
 			return
 		}
 		for _, item := range items {
@@ -192,7 +341,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 					zap.String("repository", item.RepositoryName))
 				continue
 			}
-			applyErr := ApplyRepository(context.Background(), cfg.RepoApplyRoot, true, *item.Config)
+			applyErr := ApplyRepository(ctx, cfg.RepoApplyRoot, true, *item.Config)
 			status, message := "applied", fmt.Sprintf("applied %d files", len(item.Config.Files))
 			if applyErr != nil {
 				status, message = "failed", applyErr.Error()
@@ -204,42 +353,21 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 					zap.String("repository", item.RepositoryName),
 					zap.String("revision", item.Revision))
 			}
-			if err := client.Ack(context.Background(), state.AgentID, item.DistributionID, status, message); err != nil {
+			if err := client.Ack(ctx, agentID(), item.DistributionID, status, message); err != nil {
 				log.Warn("ack repository config failed",
 					zap.Uint64("distribution_id", item.DistributionID), zap.Error(err))
 			}
 		}
 	}
-
-	tick()
-	pollCommands()
-	ticker := time.NewTicker(interval)
+	apply()
+	ticker := time.NewTicker(jitterInterval(interval))
 	defer ticker.Stop()
-	var commandTicker *time.Ticker
-	if cfg.ExecuteCommands {
-		commandTicker = time.NewTicker(commandInterval)
-		defer commandTicker.Stop()
-	}
 	for {
 		select {
-		case <-quit:
-			cancelRun()
-			stopped := make(chan struct{})
-			go func() {
-				commandWorkers.Wait()
-				close(stopped)
-			}()
-			select {
-			case <-stopped:
-			case <-time.After(reportTimeout):
-				log.Warn("command workers did not stop in time")
-			}
-			log.Info("HTTP reporter stopped")
-			return nil
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
-			tick()
-		case <-commandTicker.C:
-			pollCommands()
+			apply()
 		}
 	}
 }
@@ -247,7 +375,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 // startPluginSocket 在 HTTP 模式下启动本机插件数据 Unix socket。
 // 旧 TCP 模式由 main.go 启动该 socket；HTTP 模式此前直接返回，导致
 // sysinfo_collector / os_monitor 等插件的数据被丢弃。
-func startPluginSocket(cfg config.ControlPlaneConfig, client *Client,
+func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, client *Client,
 	agentID func() uint64, log *zap.Logger,
 ) *dc.Server {
 	socket := strings.TrimSpace(cfg.PluginSocket)
@@ -259,7 +387,7 @@ func startPluginSocket(cfg config.ControlPlaneConfig, client *Client,
 			zap.String("socket", socket), zap.Error(err))
 		return nil
 	}
-	reporter := NewPluginReporter(client, agentID, log)
+	reporter := NewPluginReporter(ctx, client, agentID, log)
 	server := dc.NewServer(socket, log, reporter)
 	if err := server.Start(); err != nil {
 		log.Warn("plugin socket start failed; plugin data will not be reported",

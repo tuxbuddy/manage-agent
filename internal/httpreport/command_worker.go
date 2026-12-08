@@ -18,14 +18,15 @@ const (
 
 // commandWorker 负责执行单条命令并回传结果。
 type commandWorker struct {
-	client    *Client
-	agentID   uint64
+	client *Client
+	// agentID 动态读取当前节点 ID：重注册会换发新 ID，上报必须跟随。
+	agentID   func() uint64
 	workDir   string
 	maxOutput int64
 	log       *zap.Logger
 }
 
-func newCommandWorker(client *Client, agentID uint64, workDir string, maxOutput int64,
+func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
 	log *zap.Logger,
 ) *commandWorker {
 	return &commandWorker{
@@ -78,7 +79,7 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 	delay := time.Second
 	for attempt := 1; attempt <= reportAttempts; attempt++ {
 		reportCtx, cancel := context.WithTimeout(context.Background(), reportTimeout)
-		err := w.client.ReportCommandTask(reportCtx, w.agentID, task.ActionID, report)
+		err := w.client.ReportCommandTask(reportCtx, w.agentID(), task.ActionID, report)
 		cancel()
 		if err == nil {
 			return

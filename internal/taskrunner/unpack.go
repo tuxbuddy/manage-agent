@@ -232,3 +232,9 @@ func defaultZipOpen(name string) (*zipReadCloser, error) {
 type zipReadCloser struct {
 	*archiveZip.ReadCloser
 }
+
+// UnpackTarGz 是 unpackTarGz 的导出包装：供 httpreport 等 Web 通道
+// 执行器复用同一套带 path-traversal 防护的解包实现。
+func UnpackTarGz(src, workDir string) error {
+	return unpackTarGz(src, workDir)
+}

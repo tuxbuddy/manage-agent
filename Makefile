@@ -6,7 +6,8 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 DATE    ?= $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
 LDFLAGS := -X gitee.com/OpenCloudOS/ocmanager/tms/pkg/version.Version=$(VERSION) \
            -X gitee.com/OpenCloudOS/ocmanager/tms/pkg/version.Commit=$(COMMIT) \
-           -X gitee.com/OpenCloudOS/ocmanager/tms/pkg/version.BuildDate=$(DATE)
+           -X gitee.com/OpenCloudOS/ocmanager/tms/pkg/version.BuildDate=$(DATE) \
+           -s -w
 
 BINDIR ?= ../bin
 BIN    := ocm-agent
@@ -31,7 +32,7 @@ endif
 
 build:
 	@mkdir -p $(BINDIR)
-	CGO_ENABLED=1 go build $(AGENT_TAGS) -ldflags "$(LDFLAGS) $(AGENT_LDFLAGS)" -o $(BINDIR)/$(BIN) ./cmd/$(BIN)
+	CGO_ENABLED=1 go build -trimpath $(AGENT_TAGS) -ldflags "$(LDFLAGS) $(AGENT_LDFLAGS)" -o $(BINDIR)/$(BIN) ./cmd/$(BIN)
 	$(PLUGIN_CGO) ./plugins/os-monitor/build.sh
 	$(PLUGIN_CGO) ./plugins/sysinfo-collector/build.sh
 

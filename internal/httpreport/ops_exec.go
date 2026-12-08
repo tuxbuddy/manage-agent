@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"gopkg.in/yaml.v3"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -429,6 +431,21 @@ func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 	return OpsReport{Status: "success", Message: "upgraded", Result: result}, true
 }
 
+// isGzipTarFile 判断文件头是否为 gzip 魔数（0x1f 0x8b）：
+// 制品文件名不可靠时按内容识别 tar.gz 形态。
+func isGzipTarFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [2]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return false
+	}
+	return magic[0] == 0x1f && magic[1] == 0x8b
+}
+
 func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
 	task OpsTask, client *Client, agentID uint64, log *zap.Logger,
 ) (OpsReport, bool) {
@@ -460,8 +477,21 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 	}
 	args := payload.Args
 	command := target
-	interpreter := strings.TrimSpace(payload.Interpreter)
-	if interpreter != "" {
+	// tar_gz 形态制品（diaglite manage 后端默认形态）：解包后执行根目录
+	// run.sh，与 legacy TCP 通道 agent 的 `sh run.sh $1` 语义一致——同一
+	// wrapper 形态在两类通道上通用，混合机型不需要按 agent 通道选 wrapper。
+	if isGzipTarFile(target) || strings.HasSuffix(filename, ".tar.gz") || strings.HasSuffix(filename, ".tgz") {
+		if err := taskrunner.UnpackTarGz(target, workDir); err != nil {
+			return failed("extract tar_gz artifact: " + err.Error())
+		}
+		runScript := filepath.Join(workDir, "run.sh")
+		if _, err := os.Stat(runScript); err != nil {
+			return failed("tar_gz artifact has no run.sh at its root")
+		}
+		command = "sh"
+		args = append([]string{runScript}, payload.Args...)
+	} else if strings.TrimSpace(payload.Interpreter) != "" {
+		interpreter := strings.TrimSpace(payload.Interpreter)
 		switch interpreter {
 		case "bash", "sh", "python3", "perl":
 		default:
