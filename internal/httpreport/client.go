@@ -25,11 +25,11 @@ const requestTimeout = 30 * time.Second
 
 // Client 是 manage-service 的 HTTP 客户端。
 type Client struct {
-	baseURL   string
-	http      *http.Client
+	baseURL string
+	http    *http.Client
 	// transfer 用于大文件上传/下载：不带整体超时，仅受请求 ctx 约束，
 	// 避免 30s 请求超时掐断慢速链路上的物料传输。
-	transfer *http.Client
+	transfer  *http.Client
 	transport *http.Transport
 
 	// tokenMu 保护 agentToken：重注册会更新令牌，而心跳/指标/命令等
@@ -145,15 +145,19 @@ func (c *Client) resetTransport(tlsConfig *tls.Config) {
 
 // Identity 是注册时上报的节点身份。
 type Identity struct {
-	AgentUUID    string `json:"agent_uuid"`
-	Hostname     string `json:"hostname"`
-	IP           string `json:"ip"`
-	MAC          string `json:"mac"`
-	OSName       string `json:"os_name"`
-	OSFamily     string `json:"os_family"`
-	OSVersionID  string `json:"os_version_id"`
-	Arch         string `json:"arch"`
-	AgentVersion string `json:"agent_version"`
+	AgentUUID   string `json:"agent_uuid"`
+	Hostname    string `json:"hostname"`
+	IP          string `json:"ip"`
+	MAC         string `json:"mac"`
+	OSName      string `json:"os_name"`
+	OSFamily    string `json:"os_family"`
+	OSVersionID string `json:"os_version_id"`
+	// OSKernel 是宿主内核版本（容器内 /proc/sys/kernel/osrelease 即宿主内核）。
+	OSKernel string `json:"os_kernel"`
+	// ServerSubType 是设备类型：physical / virtual / unknown，控制台据此统计物理机与虚拟机。
+	ServerSubType string `json:"server_sub_type"`
+	Arch          string `json:"arch"`
+	AgentVersion  string `json:"agent_version"`
 }
 
 // RegisterResult 是注册响应中的节点 ID、接入令牌与（可选的）客户端证书。
