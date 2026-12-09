@@ -1,6 +1,6 @@
 module github.com/tuxbuddy/manage-agent
 
-go 1.26.0
+go 1.27.0
 
 require (
 	gitee.com/OpenCloudOS/ocmanager/tms/pkg v0.0.0-20260612085435-10fa3415a2cc
