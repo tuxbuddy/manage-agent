@@ -173,7 +173,15 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		if workDir == "" {
 			workDir = dataDir
 		}
-		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, log)
+		hostRoot := strings.TrimSpace(cfg.CommandHostRoot)
+		if hostRoot != "" {
+			if info, err := os.Stat(hostRoot); err != nil || !info.IsDir() {
+				log.Warn("command_host_root is not a directory; commands will run inside the container",
+					"command_host_root", hostRoot, logx.ErrKey, err)
+				hostRoot = ""
+			}
+		}
+		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, log)
 		for i := 0; i < workerCount; i++ {
 			commandWorkers.Add(1)
 			go func() {
@@ -190,6 +198,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		log.Info("command execution enabled",
 			"workers", workerCount,
 			"work_dir", workDir,
+			"host_root", hostRoot,
 			"poll_interval", commandInterval)
 	}
 

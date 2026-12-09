@@ -54,6 +54,10 @@ type ControlPlaneConfig struct {
 	CommandWorkDir string `yaml:"command_work_dir" json:"command_work_dir,omitempty"`
 	// CommandMaxOutputBytes 单条命令回传输出上限；缺省 256 KiB。
 	CommandMaxOutputBytes int64 `yaml:"command_max_output_bytes" json:"command_max_output_bytes,omitempty"`
+	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
+	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
+	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
+	CommandHostRoot string `yaml:"command_host_root" json:"command_host_root,omitempty"`
 
 	// EnableOps 开启运维任务轮询（升级/重启/配置下发回取/物料执行/包安装）。
 	// 远程运维属于高危能力，默认关闭，需显式启用。

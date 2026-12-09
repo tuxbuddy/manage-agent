@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -27,9 +28,63 @@ type CommandExecution struct {
 	FinishedAt int64
 }
 
+// 宿主机执行模式使用的 shell 与 PATH。
+//
+// 不能沿用容器的 PATH：里面首位是 /opt/ocm-agent/bin（chroot 包装脚本），
+// 切到宿主机根后该目录依然存在，脚本会再次 chroot /host，而 /host 在新根里并不存在。
+const (
+	hostShell    = "/bin/sh"
+	hostExecPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+// commandSpec 是一次命令执行的启动参数；单独拆出来便于单测断言
+// （真正的 chroot 需要 root，测试环境里跑不了）。
+type commandSpec struct {
+	Name string
+	Args []string
+	Dir  string
+	Env  []string
+}
+
+// buildCommandSpec 决定命令在容器内还是宿主机根内执行。
+// hostRoot 为空时沿用容器内执行（向后兼容）；非空时 chroot 到宿主机根，
+// 这样 df / tail /var/log/... 看到的是宿主机而不是容器。
+func buildCommandSpec(hostRoot, workDir, commandLine string) commandSpec {
+	hostRoot = strings.TrimSpace(hostRoot)
+	if hostRoot == "" {
+		return commandSpec{
+			Name: shellPath(),
+			Args: []string{"-c", commandLine},
+			Dir:  workDir,
+			Env:  os.Environ(),
+		}
+	}
+	// chroot 会把工作目录切到新根（/）：容器里的 workDir 在新根下没有对应路径，
+	// 设置 Dir 只会把相对路径解析到容器目录，因此这里不设 Dir。
+	return commandSpec{
+		Name: "chroot",
+		Args: []string{hostRoot, hostShell, "-c", commandLine},
+		Env:  []string{"PATH=" + hostExecPath},
+	}
+}
+
 // ExecuteCommand 在 workDir 下用 bash（无 bash 时退回 sh）执行命令。
 // 超时或 ctx 取消时先 SIGTERM 整个进程组，宽限期后 SIGKILL。
 func ExecuteCommand(ctx context.Context, workDir, commandLine string, timeout time.Duration,
+	maxOutput int64,
+) CommandExecution {
+	return executeCommand(ctx, buildCommandSpec("", workDir, commandLine), timeout, maxOutput)
+}
+
+// ExecuteCommandInHost 在 hostRoot 指向的宿主机根文件系统内执行命令
+// （k8s DaemonSet 里通常把宿主 / 挂到 /host）。cwd 为宿主机 /。
+func ExecuteCommandInHost(ctx context.Context, hostRoot, workDir, commandLine string, timeout time.Duration,
+	maxOutput int64,
+) CommandExecution {
+	return executeCommand(ctx, buildCommandSpec(hostRoot, workDir, commandLine), timeout, maxOutput)
+}
+
+func executeCommand(ctx context.Context, spec commandSpec, timeout time.Duration,
 	maxOutput int64,
 ) CommandExecution {
 	if timeout <= 0 {
@@ -45,11 +100,11 @@ func ExecuteCommand(ctx context.Context, workDir, commandLine string, timeout ti
 	result := CommandExecution{StartedAt: started.Unix()}
 
 	output := &limitedBuffer{limit: maxOutput}
-	cmd := exec.Command(shellPath(), "-c", commandLine)
-	if workDir != "" {
-		cmd.Dir = workDir
+	cmd := exec.Command(spec.Name, spec.Args...)
+	if spec.Dir != "" {
+		cmd.Dir = spec.Dir
 	}
-	cmd.Env = os.Environ()
+	cmd.Env = spec.Env
 	cmd.Stdout = output
 	cmd.Stderr = output
 	// 独立进程组：超时可以一次清理整棵进程树。

@@ -55,6 +55,44 @@ func TestExecuteCommandTruncatesOutput(t *testing.T) {
 	}
 }
 
+// 宿主机模式只断言启动参数：真正的 chroot 需要 root，测试环境跑不了。
+func TestBuildCommandSpecHostRoot(t *testing.T) {
+	spec := buildCommandSpec(" /host ", "/opt/ocm-agent/data", "df -h")
+	if spec.Name != "chroot" {
+		t.Fatalf("name = %q", spec.Name)
+	}
+	want := []string{"/host", "/bin/sh", "-c", "df -h"}
+	if len(spec.Args) != len(want) {
+		t.Fatalf("args = %v", spec.Args)
+	}
+	for i := range want {
+		if spec.Args[i] != want[i] {
+			t.Fatalf("args[%d] = %q, want %q", i, spec.Args[i], want[i])
+		}
+	}
+	// chroot 会把 cwd 切到新根，容器里的 workDir 不能带进去。
+	if spec.Dir != "" {
+		t.Fatalf("dir = %q", spec.Dir)
+	}
+	// PATH 必须是宿主机默认值：容器 PATH 首位是 chroot 包装脚本目录，会自我递归。
+	if len(spec.Env) != 1 || !strings.HasPrefix(spec.Env[0], "PATH=/usr/local/sbin:") {
+		t.Fatalf("env = %v", spec.Env)
+	}
+}
+
+func TestBuildCommandSpecContainer(t *testing.T) {
+	spec := buildCommandSpec("", "/tmp/work", "echo hi")
+	if spec.Name != shellPath() || strings.Join(spec.Args, " ") != "-c echo hi" {
+		t.Fatalf("spec = %+v", spec)
+	}
+	if spec.Dir != "/tmp/work" {
+		t.Fatalf("dir = %q", spec.Dir)
+	}
+	if len(spec.Env) == 0 {
+		t.Fatal("env should inherit the process environment")
+	}
+}
+
 func TestExecuteCommandHonorsCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -88,7 +126,7 @@ func TestCommandWorkerReportsResult(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 	client.SetAgentToken("mat_test")
-	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, logx.Nop())
+	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", logx.Nop())
 	worker.process(context.Background(), CommandTask{
 		ActionID: 42, Title: "echo", CommandLine: "echo worker-output", TimeoutSec: 5,
 	})

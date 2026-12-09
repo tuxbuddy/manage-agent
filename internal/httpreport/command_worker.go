@@ -23,17 +23,21 @@ type commandWorker struct {
 	agentID   func() uint64
 	workDir   string
 	maxOutput int64
-	log       logx.Logger
+	// hostRoot 非空时命令在宿主机根文件系统内执行（k8s 里是 /host），
+	// 让 df、tail /var/log/... 这类命令看到宿主机而不是容器。
+	hostRoot string
+	log      logx.Logger
 }
 
 func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
-	log logx.Logger,
+	hostRoot string, log logx.Logger,
 ) *commandWorker {
 	return &commandWorker{
 		client:    client,
 		agentID:   agentID,
 		workDir:   workDir,
 		maxOutput: maxOutput,
+		hostRoot:  hostRoot,
 		log:       log,
 	}
 }
@@ -58,10 +62,17 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 	w.log.Info("executing command task",
 		"action_id", task.ActionID,
 		"title", task.Title,
-		"batch_id", task.BatchID)
+		"batch_id", task.BatchID,
+		"host_root", w.hostRoot)
 	started := time.Now()
-	execution := ExecuteCommand(ctx, w.workDir, task.CommandLine,
-		time.Duration(task.TimeoutSec)*time.Second, w.maxOutput)
+	var execution CommandExecution
+	if w.hostRoot != "" {
+		execution = ExecuteCommandInHost(ctx, w.hostRoot, w.workDir, task.CommandLine,
+			time.Duration(task.TimeoutSec)*time.Second, w.maxOutput)
+	} else {
+		execution = ExecuteCommand(ctx, w.workDir, task.CommandLine,
+			time.Duration(task.TimeoutSec)*time.Second, w.maxOutput)
+	}
 	w.log.Info("command task finished",
 		"action_id", task.ActionID,
 		"status", execution.Status,
