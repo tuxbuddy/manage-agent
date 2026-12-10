@@ -1,6 +1,11 @@
 package httpreport
 
-import "testing"
+import (
+	"encoding/binary"
+	"strings"
+	"testing"
+	"time"
+)
 
 // /etc/passwd 存在畸形行（缺字段、空姓名）时不能崩，也不能把畸形行塞进清单。
 func TestParsePasswd(t *testing.T) {
@@ -89,5 +94,47 @@ func TestParseDpkgStatus(t *testing.T) {
 	}
 	if packages[0].Source != "deb" {
 		t.Fatalf("source = %q, want deb", packages[0].Source)
+	}
+}
+
+// lastlog 是定长记录 + 按 UID 索引的稀疏二进制库。这里构造 3 条记录验证：
+// UID 0 有真实登录（时间 + 终端 + 来源），UID 1 全零（从未登录），UID 2 不在文件里。
+func TestParseLastlog(t *testing.T) {
+	const recordSize = 296
+	data := make([]byte, recordSize*2)
+
+	// UID 0：记录里的时间取 43 上真实的值 0x6b1a1600 = 1796871680 = 2026-12-10 03:01:20 UTC
+	//（格式化到宿主 Asia/Shanghai 应为 11:01），终端 pts/0，来源 10.60.64.11
+	stamp := time.Date(2026, 12, 10, 3, 1, 20, 0, time.UTC)
+	record := data[:recordSize]
+	binary.LittleEndian.PutUint64(record[:8], uint64(stamp.Unix()))
+	copy(record[8:40], []byte("pts/0"))
+	copy(record[40:], []byte("10.60.64.11"))
+	// UID 1 保持全零 → 从未登录
+
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load tz: %v", err)
+	}
+	parsed := parseLastlogAt(data, recordSize, shanghai, "")
+	// 03:01 UTC = 11:01 北京时间，格式化必须按宿主时区而不是容器 UTC。
+	if got := parsed["0"]; got != "pts/0 10.60.64.11 2026-12-10 11:01" {
+		t.Fatalf("uid 0 last login = %q, want 北京时间 11:01", got)
+	}
+	if parsed["1"] != "从未登录" {
+		t.Fatalf("uid 1 (all zero) = %q, want 从未登录", parsed["1"])
+	}
+	if _, ok := parsed["2"]; ok {
+		t.Fatal("uid 2 must not exist (not present in file)")
+	}
+
+	// 32 位记录（time_t 4 字节）：必须按 292 字节正确切分，不把时间读错位。
+	data32 := make([]byte, 292)
+	binary.LittleEndian.PutUint32(data32[:4], uint32(stamp.Unix()))
+	copy(data32[4:36], []byte("tty1"))
+	copy(data32[36:], []byte("host-a"))
+	parsed32 := parseLastlogAt(data32, 292, time.UTC, " UTC")
+	if got := parsed32["0"]; !strings.Contains(got, "tty1") || !strings.Contains(got, "host-a") {
+		t.Fatalf("32-bit record parse = %q", got)
 	}
 }

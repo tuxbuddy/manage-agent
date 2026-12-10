@@ -2,13 +2,17 @@ package httpreport
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // 主机资产采集（用户 / 网卡 / 磁盘 / PCI）。
@@ -87,7 +91,26 @@ func hostMountsPath() string {
 func collectUsers() []InventoryUser {
 	groupByGID := readGroupNames()
 	lastLogin := readLastLogin()
-	return parsePasswd(readLines(hostPath("etc", "passwd")), groupByGID, lastLogin)
+	users := parsePasswd(readLines(hostPath("etc", "passwd")), groupByGID, lastLogin)
+	// 镜像里没有 lastlog 命令时（43 的 alpine 镜像就没有），改读宿主 lastlog 二进制库。
+	// 两处来源都拿不到时留空，界面显示「未知」，不编造登录时间。
+	if hostRootEnv() != "" {
+		byUID, ok := readHostLastlog()
+		if ok {
+			for i := range users {
+				if users[i].LastLogin != "" {
+					continue
+				}
+				// lastlog 库读到了但该 UID 没有记录 → 从未登录过（不是「未知」）。
+				if text, found := byUID[users[i].UID]; found {
+					users[i].LastLogin = text
+				} else {
+					users[i].LastLogin = neverLoggedIn
+				}
+			}
+		}
+	}
+	return users
 }
 
 // parsePasswd 把 /etc/passwd 的行解析成账号列表，并补上主组名与最近登录。
@@ -123,6 +146,9 @@ func readGroupNames() map[string]string {
 	}
 	return names
 }
+
+// neverLoggedIn 表示宿主机 lastlog 里没有该账号的登录记录。
+const neverLoggedIn = "从未登录"
 
 // readLastLogin 解析 lastlog / lastlog2 输出，返回 用户名 -> 最近登录描述。
 // 两个命令都可能不存在（Ubuntu 26.04 起 lastlog 被 lastlog2 取代，且 lastlog2 是可选包），
@@ -362,4 +388,96 @@ func readOneLineFile(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// lastlog 记录长度：64 位 glibc 为 int64 时间 + line[32] + host[256] = 296 字节；
+// 32 位系统 time_t 是 4 字节，记录为 292 字节。文件按 UID 索引，是稀疏文件。
+const (
+	lastlogRecordSize64 = 296
+	lastlogRecordSize32 = 292
+)
+
+// readHostLastlog 解析宿主 /var/log/lastlog，返回 UID -> 最近登录描述。
+// 读不到或格式对不上时返回空映射（界面显示「未知」）。
+func readHostLastlog() (map[string]string, bool) {
+	data, err := os.ReadFile(hostPath("var", "log", "lastlog"))
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	recordSize := lastlogRecordSize64
+	// 用文件长度对齐推断记录长度：只有 UID 0 登录过时文件正好 1 条记录。
+	if len(data)%lastlogRecordSize64 != 0 && len(data)%lastlogRecordSize32 == 0 {
+		recordSize = lastlogRecordSize32
+	}
+	loc, suffix := hostLocation()
+	return parseLastlogAt(data, recordSize, loc, suffix), true
+}
+
+// parseLastlog 把 lastlog 二进制库解析成 UID -> 「终端 来源 时间」。
+// 时间为 0 的记录表示从未登录（sparse 空洞与全零记录都是这个语义）。
+func parseLastlogAt(data []byte, recordSize int, loc *time.Location, suffix string) map[string]string {
+	out := make(map[string]string, 32)
+	if recordSize != lastlogRecordSize64 && recordSize != lastlogRecordSize32 {
+		return out
+	}
+	lineSize, hostSize := 32, 256
+	timeSize := recordSize - lineSize - hostSize
+	for offset := 0; offset+recordSize <= len(data); offset += recordSize {
+		record := data[offset : offset+recordSize]
+		var seconds int64
+		if timeSize == 8 {
+			seconds = int64(binary.LittleEndian.Uint64(record[:8]))
+		} else {
+			seconds = int64(int32(binary.LittleEndian.Uint32(record[:4])))
+		}
+		uid := strconv.Itoa(offset / recordSize)
+		if seconds <= 0 {
+			out[uid] = neverLoggedIn
+			continue
+		}
+		line := trimCString(record[timeSize : timeSize+lineSize])
+		host := trimCString(record[timeSize+lineSize:])
+		// 用宿主时区格式化：容器里是 UTC，直接用 time.Local 会和页面上其它时间（浏览器本地时区）
+		// 差出整整一个时区，运维对不上账。
+		stamp := time.Unix(seconds, 0).In(loc).Format("2006-01-02 15:04") + suffix
+		switch {
+		case line != "" && host != "":
+			out[uid] = line + " " + host + " " + stamp
+		case line != "":
+			out[uid] = line + " " + stamp
+		case host != "":
+			out[uid] = host + " " + stamp
+		default:
+			out[uid] = stamp
+		}
+	}
+	return out
+}
+
+// trimCString 截断 C 字符串（到第一个 NUL）并去掉首尾空白。
+func trimCString(raw []byte) string {
+	if idx := bytes.IndexByte(raw, 0); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// hostLocation 返回宿主时区与需要追加的说明后缀。
+// 优先读 /etc/timezone（Debian/Ubuntu 的文本文件），取不到就用 /etc/localtime 的 TZif 数据；
+// 都取不到时退回 UTC，并在时间后标注 UTC，避免把 UTC 当成当地时间。
+func hostLocation() (*time.Location, string) {
+	if data, err := os.ReadFile(hostPath("etc", "timezone")); err == nil {
+		name := strings.TrimSpace(string(data))
+		if name != "" {
+			if loc, loadErr := time.LoadLocation(name); loadErr == nil {
+				return loc, ""
+			}
+		}
+	}
+	if data, err := os.ReadFile(hostPath("etc", "localtime")); err == nil && len(data) > 0 {
+		if loc, loadErr := time.LoadLocationFromTZData("host", data); loadErr == nil {
+			return loc, ""
+		}
+	}
+	return time.UTC, " UTC"
 }
