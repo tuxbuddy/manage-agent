@@ -2,9 +2,11 @@ package httpreport
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -21,11 +23,71 @@ import (
 // 全量上报既没意义也会撑大载荷（原版同样只展示常见挂载点）。
 const maxInventoryMounts = 100
 
+// ignoredFilesystems 是伪文件系统与容器运行时噪音：宿主机 /proc/1/mounts 里有成百上千条
+// containerd 的 overlay 与 tmpfs（每个 Pod 一套），全量上报既命中条数上限，也把真正的
+// 数据盘挤出视野。这里只保留能衡量容量的真实块设备挂载。
+var ignoredFilesystems = map[string]bool{
+	"overlay": true, "tmpfs": true, "devtmpfs": true, "proc": true, "sysfs": true,
+	"cgroup": true, "cgroup2": true, "devpts": true, "mqueue": true, "hugetlbfs": true,
+	"debugfs": true, "securityfs": true, "pstore": true, "bpf": true, "tracefs": true,
+	"configfs": true, "fusectl": true, "nsfs": true, "autofs": true, "ramfs": true,
+	"binfmt_misc": true, "rpc_pipefs": true, "squashfs": true, "fuse.lxcfs": true,
+	"efivarfs": true,
+}
+
+// ignoredMountPrefixes 是 k3s / containerd 自身的工作目录挂载（含每个 Pod 的卷）。
+var ignoredMountPrefixes = []string{
+	"/var/lib/k3s/", "/run/k3s/", "/var/lib/containerd/",
+	// kubelet 把每个 Pod 的卷/配置文件 bind 到这些目录，宿主机上能看到十几个挂载点，
+	// 但它们量到的都是同一个根盘（/dev/mapper/...），既重复又盖住真实数据盘。
+	"/var/lib/kubelet/", "/var/lib/rancher/", "/var/lib/docker/", "/snap/", "/var/snap/",
+}
+
+// shouldSkipMount 判断某条挂载是否应从磁盘资产里剔除。
+func shouldSkipMount(mountPoint, filesystem string) bool {
+	if ignoredFilesystems[strings.ToLower(filesystem)] {
+		return true
+	}
+	for _, prefix := range ignoredMountPrefixes {
+		if strings.HasPrefix(mountPoint, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostRootEnv 指定宿主机根目录前缀（k8s 部署时 DaemonSet 把宿主 / 挂到 /host，并设此变量）。
+//
+// 为什么需要它：agent 以 DaemonSet 形式运行在 Pod 里，直接读 /etc/passwd 读到的是镜像
+// 自己的账号（alpine 的 27 个系统账号、shell 全是 /bin/ash），读 /proc/mounts 读到的是
+// 容器的 overlay 根；只有加前缀拿到宿主文件，控制台看到的才是这台机器的真实资产。
+// 裸机 systemd 部署不设该变量，行为与以前一致。
+func hostRootEnv() string {
+	return strings.TrimSpace(os.Getenv("OCM_HOST_ROOT"))
+}
+
+// hostPath 把容器内路径映射到宿主根下的同名路径。
+func hostPath(parts ...string) string {
+	return filepath.Join(append([]string{hostRootEnv()}, parts...)...)
+}
+
+// hostMountsPath 返回宿主机的挂载表路径。
+//
+// /proc/mounts 是 /proc/self/mounts 的软链，无论通过哪个路径打开，反映的都是「读取进程」
+// 所在挂载命名空间的挂载表——所以 /host/proc/mounts 拿到的仍是容器的。DaemonSet 已开
+// hostPID，宿主 init 在容器内是 PID 1，/proc/1/mounts 才是宿主的挂载表。
+func hostMountsPath() string {
+	if hostRootEnv() == "" {
+		return "/proc/mounts"
+	}
+	return "/proc/1/mounts"
+}
+
 // collectUsers 采集本机账号：名称 / UID / GID / 主组名 / 家目录 / shell / 最近登录。
 func collectUsers() []InventoryUser {
 	groupByGID := readGroupNames()
 	lastLogin := readLastLogin()
-	return parsePasswd(readLines("/etc/passwd"), groupByGID, lastLogin)
+	return parsePasswd(readLines(hostPath("etc", "passwd")), groupByGID, lastLogin)
 }
 
 // parsePasswd 把 /etc/passwd 的行解析成账号列表，并补上主组名与最近登录。
@@ -52,7 +114,7 @@ func parsePasswd(lines []string, groupByGID, lastLogin map[string]string) []Inve
 // readGroupNames 返回 GID -> 组名；/etc/group 缺失时返回空映射。
 func readGroupNames() map[string]string {
 	names := make(map[string]string, 32)
-	for _, line := range readLines("/etc/group") {
+	for _, line := range readLines(hostPath("etc", "group")) {
 		fields := strings.Split(line, ":")
 		if len(fields) < 3 {
 			continue
@@ -141,7 +203,7 @@ func collectNICs() []InventoryNIC {
 // collectDisks 采集挂载点：设备 / 挂载点 / 文件系统 / 总量 / 已用 / 可用（字节）。
 // 与 sysinfo-collector 的 disk 采集保持一致：statfs 失败或 blocks 为 0 的伪文件系统跳过。
 func collectDisks() []InventoryDisk {
-	file, err := os.Open("/proc/mounts")
+	file, err := os.Open(hostMountsPath())
 	if err != nil {
 		return nil
 	}
@@ -154,8 +216,12 @@ func collectDisks() []InventoryDisk {
 			continue
 		}
 		device, mountPoint, filesystem := fields[0], fields[1], fields[2]
+		if shouldSkipMount(mountPoint, filesystem) {
+			continue
+		}
+		// 容量要 statfs 宿主机上的同一路径（/host/var 等），否则量到的是容器 overlay。
 		var stat syscall.Statfs_t
-		if err := syscall.Statfs(mountPoint, &stat); err != nil || stat.Blocks == 0 {
+		if err := syscall.Statfs(hostPath(mountPoint), &stat); err != nil || stat.Blocks == 0 {
 			continue
 		}
 		blockSize := uint64(stat.Bsize)
@@ -176,11 +242,12 @@ func collectDisks() []InventoryDisk {
 	return out
 }
 
-// collectPCI 调用 lspci 采集 PCI 设备：槽位 / 设备类型 / 厂商描述。
-// 极简镜像通常不带 pciutils，取不到就返回空。
+// collectPCI 采集 PCI 设备：槽位 / 设备类型 / 厂商。
+// 优先用 lspci（输出人类可读的设备名）；镜像里没装 pciutils 时退化为读 sysfs
+// （/host/sys/bus/pci/devices），给出类别名与 厂商:设备 ID，而不是直接返回空。
 func collectPCI() []InventoryPCIDevice {
 	if _, err := exec.LookPath("lspci"); err != nil {
-		return nil
+		return collectPCIFromSysfs()
 	}
 	out, err := exec.Command("lspci").Output()
 	if err != nil {
@@ -220,4 +287,79 @@ func readLines(path string) []string {
 		out = append(out, line)
 	}
 	return out
+}
+
+// pciClassNames 把 sysfs 的 class 高字节映射成与 lspci 相近的类别名（只列常见类）。
+var pciClassNames = map[string]string{
+	"01": "Mass storage controller",
+	"02": "Network controller",
+	"03": "Display controller",
+	"04": "Multimedia controller",
+	"05": "Memory controller",
+	"06": "Bridge",
+	"07": "Communication controller",
+	"08": "System peripheral",
+	"09": "Input device controller",
+	"0b": "Processor",
+	"0c": "Serial bus controller",
+	"0d": "Wireless controller",
+	"11": "Encryption controller",
+	"12": "Signal processing controller",
+}
+
+// pciVendorNames 只覆盖常见厂商；其余原样显示 16 进制 ID，比编造名称诚实。
+var pciVendorNames = map[string]string{
+	"0x8086": "Intel", "0x10de": "NVIDIA", "0x1002": "AMD/ATI", "0x1022": "AMD",
+	"0x1af4": "Red Hat (virtio)", "0x1b36": "Red Hat (QEMU)", "0x15ad": "VMware",
+	"0x1d0f": "Amazon", "0x14e4": "Broadcom", "0x1a03": "ASPEED",
+}
+
+// collectPCIFromSysfs 在缺少 lspci 时读宿主 sysfs 枚举 PCI 设备。
+// 只能拿到类别码与 厂商:设备 ID，没有设备型号名——这是 sysfs 的信息上限，
+// 比「整块 PCI 面板空白」更有用，也不编造型号。
+func collectPCIFromSysfs() []InventoryPCIDevice {
+	base := hostPath("sys", "bus", "pci", "devices")
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return nil
+	}
+	out := make([]InventoryPCIDevice, 0, len(entries))
+	for _, entry := range entries {
+		slot := entry.Name()
+		dir := filepath.Join(base, slot)
+		vendor := strings.TrimSpace(readOneLineFile(filepath.Join(dir, "vendor")))
+		device := strings.TrimSpace(readOneLineFile(filepath.Join(dir, "device")))
+		class := strings.TrimSpace(readOneLineFile(filepath.Join(dir, "class")))
+		typeName := "Unknown device"
+		if len(class) >= 4 {
+			if name, ok := pciClassNames[strings.ToLower(class[2:4])]; ok {
+				typeName = name
+			}
+		}
+		vendorName := pciVendorNames[strings.ToLower(vendor)]
+		if vendorName == "" {
+			vendorName = vendor
+		}
+		// lspci 的槽位形如 00:00.0，sysfs 目录名多了 4 位 PCI 域前缀 0000:。
+		displaySlot := slot
+		if idx := strings.Index(slot, ":"); idx == 4 {
+			displaySlot = slot[5:]
+		}
+		out = append(out, InventoryPCIDevice{
+			Slot: displaySlot,
+			Type: typeName,
+			Vendor: fmt.Sprintf("%s [%s:%s]", vendorName,
+				strings.TrimPrefix(vendor, "0x"), strings.TrimPrefix(device, "0x")),
+		})
+	}
+	return out
+}
+
+// readOneLineFile 读取单行文本文件（sysfs 属性都是单行），失败返回空串。
+func readOneLineFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
