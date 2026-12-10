@@ -56,3 +56,38 @@ func TestShouldSkipMount(t *testing.T) {
 		}
 	}
 }
+
+// dpkg status 里既有已安装包，也有 config-files/deinstall 等残留记录，只应采已安装的；
+// Version 带 epoch 与 release 时按容器内 dpkg-query 分支的同一规则拆开。
+func TestParseDpkgStatus(t *testing.T) {
+	raw := "Package: bash\n" +
+		"Status: install ok installed\n" +
+		"Version: 5.2.21-2ubuntu4\n" +
+		"Architecture: amd64\n" +
+		"\n" +
+		"Package: curl\n" +
+		"Status: install ok installed\n" +
+		"Version: 1:8.5.0-2ubuntu10.6\n" +
+		"Architecture: amd64\n" +
+		"\n" +
+		"Package: removed-pkg\n" +
+		"Status: deinstall ok config-files\n" +
+		"Version: 1.0-1\n" +
+		"Architecture: all\n" +
+		"\n" +
+		"garbage line without colon\n"
+	packages := parseDpkgStatus(raw)
+	if len(packages) != 2 {
+		t.Fatalf("packages = %d, want 2 (config-files must be skipped): %+v", len(packages), packages)
+	}
+	if packages[0].Name != "bash" || packages[0].Version != "5.2.21" || packages[0].Release != "2ubuntu4" {
+		t.Fatalf("bash row = %+v", packages[0])
+	}
+	// epoch 前缀要去掉，否则版本列显示成 1:8.5.0。
+	if packages[1].Name != "curl" || packages[1].Version != "8.5.0" || packages[1].Release != "2ubuntu10.6" {
+		t.Fatalf("curl row = %+v", packages[1])
+	}
+	if packages[0].Source != "deb" {
+		t.Fatalf("source = %q, want deb", packages[0].Source)
+	}
+}

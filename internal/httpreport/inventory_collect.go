@@ -68,6 +68,13 @@ func readKernel() string {
 }
 
 func collectPackages() ([]InventoryPackage, bool) {
+	// k8s 部署：容器里没有 rpm/dpkg-query，必须读宿主数据库（见 inventory_packages.go）。
+	// 裸机 / systemd 部署没有 OCM_HOST_ROOT，仍走原来的本地命令。
+	if hostRootEnv() != "" {
+		if packages, ok := collectHostPackages(); ok {
+			return packages, true
+		}
+	}
 	if pathExists("/usr/bin/rpm") || pathExists("/bin/rpm") {
 		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n").Output()
 		if err != nil {
