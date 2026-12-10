@@ -469,8 +469,16 @@ func hostLocation() (*time.Location, string) {
 	if data, err := os.ReadFile(hostPath("etc", "timezone")); err == nil {
 		name := strings.TrimSpace(string(data))
 		if name != "" {
+			// alpine 镜像默认不含 /usr/share/zoneinfo，靠二进制里嵌入的 tzdata
+			// （见 inventory_assets_tz.go 的 blank import）加载。
 			if loc, loadErr := time.LoadLocation(name); loadErr == nil {
 				return loc, ""
+			}
+			// 嵌入库也没有时，直接读宿主自己的 zoneinfo 文件。
+			if data, readErr := os.ReadFile(hostPath("usr", "share", "zoneinfo", name)); readErr == nil {
+				if loc, parseErr := time.LoadLocationFromTZData(name, data); parseErr == nil {
+					return loc, ""
+				}
 			}
 		}
 	}

@@ -2,6 +2,8 @@ package httpreport
 
 import (
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -136,5 +138,30 @@ func TestParseLastlog(t *testing.T) {
 	parsed32 := parseLastlogAt(data32, 292, time.UTC, " UTC")
 	if got := parsed32["0"]; !strings.Contains(got, "tty1") || !strings.Contains(got, "host-a") {
 		t.Fatalf("32-bit record parse = %q", got)
+	}
+}
+
+// 宿主时区必须生效：否则「最近登录」会以容器 UTC 显示，和页面上其它时间差 8 小时。
+// 这里把 OCM_HOST_ROOT 指到临时目录，写入 etc/timezone 模拟一台 Debian 系宿主机。
+func TestHostLocationFromHostTimezone(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "etc", "timezone"), []byte("Asia/Shanghai\n"), 0o644); err != nil {
+		t.Fatalf("write timezone: %v", err)
+	}
+	t.Setenv("OCM_HOST_ROOT", dir)
+
+	loc, suffix := hostLocation()
+	if suffix != "" {
+		t.Fatalf("suffix = %q, want empty (Asia/Shanghai should resolve via embedded tzdata)", suffix)
+	}
+	if loc.String() != "Asia/Shanghai" {
+		t.Fatalf("location = %q, want Asia/Shanghai", loc)
+	}
+	// UTC 03:01 在宿主时区应是 11:01。
+	if got := time.Unix(1796871680, 0).In(loc).Format("15:04"); got != "11:01" {
+		t.Fatalf("formatted = %s, want 11:01", got)
 	}
 }
