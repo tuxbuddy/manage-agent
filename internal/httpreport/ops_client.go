@@ -90,6 +90,43 @@ type InventorySystemArg struct {
 	Value string `json:"value"`
 }
 
+// InventoryUser 是主机账号资产（原版主机详情「用户」页签）。
+type InventoryUser struct {
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
+	GID       string `json:"gid"`
+	Group     string `json:"group"`
+	Home      string `json:"home"`
+	Shell     string `json:"shell"`
+	LastLogin string `json:"last_login"`
+}
+
+// InventoryNIC 是一块网卡（原版「网卡」页签）。
+type InventoryNIC struct {
+	Name  string `json:"name"`
+	MAC   string `json:"mac"`
+	MTU   int    `json:"mtu"`
+	State string `json:"state"`
+	IPs   string `json:"ips"`
+}
+
+// InventoryDisk 是一个挂载点（原版「磁盘」页签：挂载点 / 总大小 / 剩余 / 文件系统）。
+type InventoryDisk struct {
+	Device     string `json:"device"`
+	MountPoint string `json:"mount_point"`
+	Filesystem string `json:"filesystem"`
+	TotalBytes uint64 `json:"total_bytes"`
+	UsedBytes  uint64 `json:"used_bytes"`
+	AvailBytes uint64 `json:"avail_bytes"`
+}
+
+// InventoryPCIDevice 是一个 PCI 设备（原版「PCI」页签：编号 / 类型 / 厂商）。
+type InventoryPCIDevice struct {
+	Slot   string `json:"slot"`
+	Type   string `json:"type"`
+	Vendor string `json:"vendor"`
+}
+
 // Inventory 是清单上报载荷。
 type Inventory struct {
 	OSKernel   string               `json:"os_kernel"`
@@ -100,6 +137,11 @@ type Inventory struct {
 	Patches    []InventoryPatch     `json:"patches"`
 	Plugins    []InventoryPlugin    `json:"plugins"`
 	SystemArgs []InventorySystemArg `json:"system_args"`
+	// 主机资产四类（原版主机详情页签），采集见 inventory_assets.go。
+	Users []InventoryUser      `json:"users"`
+	NICs  []InventoryNIC       `json:"nics"`
+	Disks []InventoryDisk      `json:"disks"`
+	PCI   []InventoryPCIDevice `json:"pci"`
 }
 
 // UploadInventory 上报节点清单。

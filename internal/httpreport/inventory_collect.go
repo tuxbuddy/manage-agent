@@ -30,6 +30,11 @@ func CollectInventory(dataDir string, plugins PluginController) Inventory {
 	}
 	inventory.SystemArgs = collectSystemArgs()
 	inventory.Plugins = collectPluginInventory(dataDir, plugins)
+	// 主机资产四类：用户 / 网卡 / 磁盘 / PCI（原版主机详情页签的数据来源）。
+	inventory.Users = collectUsers()
+	inventory.NICs = collectNICs()
+	inventory.Disks = collectDisks()
+	inventory.PCI = collectPCI()
 	return inventory
 }
 
