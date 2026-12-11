@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package main
 
 import (
@@ -11,11 +8,11 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	pb "gitee.com/OpenCloudOS/ocmanager/tms/proto/task"
 	"github.com/tuxbuddy/manage-agent/internal/filepull"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/task"
 )
 
 // frameWriter is the minimal subset of *connector.Connector used by adapters.

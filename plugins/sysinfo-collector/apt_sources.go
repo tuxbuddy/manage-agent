@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
 )
 

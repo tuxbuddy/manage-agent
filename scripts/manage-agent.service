@@ -1,10 +1,10 @@
 [Unit]
-Description=旧系统 Agent
+Description=Manage Agent
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/opt/ocm-agent/ocm-agent -config /opt/ocm-agent/config.yaml
+ExecStart=/opt/manage-agent/manage-agent -config /opt/manage-agent/config.yaml
 Restart=always
 RestartSec=3
 LimitNOFILE=65536

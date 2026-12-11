@@ -1,6 +1,6 @@
 name: sample
 cron: "R(0-59) R(0-59) R(0-23) * * ?"
-exec_path: /opt/ocm-agent/plugins/sample/sample
+exec_path: /opt/manage-agent/plugins/sample/sample
 args:
 timeout: 10
 enable: true

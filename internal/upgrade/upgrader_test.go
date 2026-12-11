@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package upgrade
 
 import (
@@ -117,7 +114,7 @@ func newTestUpgrader(t *testing.T, execPath string, client ArtifactClient, rep R
 func TestUpgrader_AlreadyLatest(t *testing.T) {
 	dir := t.TempDir()
 	current := []byte("old-agent-binary")
-	execPath := writeBinary(t, dir, "ocm-agent", current)
+	execPath := writeBinary(t, dir, "manage-agent", current)
 
 	client := &fakeArtifactClient{}
 	rep := &capturingReporter{}
@@ -146,7 +143,7 @@ func TestUpgrader_AlreadyLatest(t *testing.T) {
 func TestUpgrader_HappyPath(t *testing.T) {
 	dir := t.TempDir()
 	oldBin := []byte("old-agent-binary-xyz")
-	execPath := writeBinary(t, dir, "ocm-agent", oldBin)
+	execPath := writeBinary(t, dir, "manage-agent", oldBin)
 
 	newBin := []byte("NEW-agent-binary-\x01\x02\x03")
 	client := &fakeArtifactClient{downloadPayload: newBin}
@@ -193,7 +190,7 @@ func TestUpgrader_HappyPath(t *testing.T) {
 func TestUpgrader_MD5Mismatch(t *testing.T) {
 	dir := t.TempDir()
 	oldBin := []byte("old")
-	execPath := writeBinary(t, dir, "ocm-agent", oldBin)
+	execPath := writeBinary(t, dir, "manage-agent", oldBin)
 
 	client := &fakeArtifactClient{downloadPayload: []byte("something-else")}
 	rep := &capturingReporter{}
@@ -226,7 +223,7 @@ func TestUpgrader_MD5Mismatch(t *testing.T) {
 
 func TestUpgrader_DownloadFailure(t *testing.T) {
 	dir := t.TempDir()
-	execPath := writeBinary(t, dir, "ocm-agent", []byte("old"))
+	execPath := writeBinary(t, dir, "manage-agent", []byte("old"))
 
 	client := &fakeArtifactClient{downloadErr: errors.New("conn lost")}
 	rep := &capturingReporter{}
@@ -254,7 +251,7 @@ func TestUpgrader_DownloadFailure(t *testing.T) {
 
 func TestUpgrader_ConcurrentRejected(t *testing.T) {
 	dir := t.TempDir()
-	execPath := writeBinary(t, dir, "ocm-agent", []byte("old"))
+	execPath := writeBinary(t, dir, "manage-agent", []byte("old"))
 
 	// 慢速下载，使我们能在第一次仍在进行中时发起第二次调用。
 	gate := make(chan struct{})
@@ -306,7 +303,7 @@ func TestUpgrader_ConcurrentRejected(t *testing.T) {
 
 func TestUpgrader_MissingMD5Rejected(t *testing.T) {
 	dir := t.TempDir()
-	execPath := writeBinary(t, dir, "ocm-agent", []byte("old"))
+	execPath := writeBinary(t, dir, "manage-agent", []byte("old"))
 
 	client := &fakeArtifactClient{}
 	rep := &capturingReporter{}

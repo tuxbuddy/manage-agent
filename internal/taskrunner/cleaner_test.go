@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package taskrunner
 
 import (
@@ -64,7 +61,7 @@ func TestCleaner_SkipsFilesOnlyDirs(t *testing.T) {
 
 // TestCleaner_TasksDirMissing 根目录不存在时不报错，removed=0。
 func TestCleaner_TasksDirMissing(t *testing.T) {
-	c := NewWorkDirCleaner("/nonexistent/path/ocm-tasks", time.Hour, 0, nil)
+	c := NewWorkDirCleaner("/nonexistent/path/manage-tasks", time.Hour, 0, nil)
 	removed, err := c.SweepOnce()
 	if err != nil {
 		t.Fatalf("should swallow ENOENT, err=%v", err)

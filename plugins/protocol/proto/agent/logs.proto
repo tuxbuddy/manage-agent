@@ -1,0 +1,15 @@
+syntax = "proto3";
+package tuxbuddy.agent;
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/agent";
+
+
+// LogEntry  日志项
+message LogEntry {
+  fixed64 ts_ns = 1;
+  uint64 seq = 2;
+  string name = 3;
+  map<string, string> tags = 4; // tags 值标签
+  bytes value = 5;
+}
+
+

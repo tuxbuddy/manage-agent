@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package connector
 
 import (
@@ -9,7 +6,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 )
 
 // TestDispatcher_RegisterAndDispatch 验证已注册的处理器会被调用。

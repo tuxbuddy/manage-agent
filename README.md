@@ -1,15 +1,16 @@
-> 本服务是 旧系统 重构后的受管节点 agent，与 `manage-service`（控制面）、`manage-frontend`（管理台）组成三件套。
+> 受管节点 agent，与 `manage-service`（控制面）、`manage-frontend`（管理台）组成三件套。
 
-# manage-agent — 主机采集与执行 Agent（原 ocm-agent）
+# manage-agent — 主机采集与执行 Agent
 
-`ocm-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它与 `gateway` 之间通过 TCP + mTLS 长连接保持双向通信，负责把本机指标 / 资产 / 事件推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
+`manage-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它与 `gateway` 之间通过 TCP + mTLS 长连接保持双向通信，负责把本机指标 / 资产 / 事件推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
 
-## 迁移说明（从 ocm-agent 到 manage-agent）
+## 仓库结构与运行时标识
 
-- **已改名**：Go module 为 `github.com/tuxbuddy/manage-agent`；子模块为 `.../plugins/{sdk,os-monitor,sysinfo-collector}`，插件通过 `replace ... => ../sdk` 引用本地 sdk。
-- **刻意保留的运行时标识**：二进制名 `ocm-agent`、安装目录 `/opt/ocm-agent`、systemd 单元 `ocm-agent.service`、配置路径与 `/opt/ocm-agent/data` 数据目录。这些标识与现有控制面的安装包、升级流程、监控项绑定，改名会破坏存量节点的升级路径；如需统一为 `manage-agent`，建议与 `manage-service` 的 agent 接入协议改造一起做（见下文）。
-- **跨仓协议依赖**：仍引用 `gitee.com/OpenCloudOS/ocmanager/tms/{pkg,proto}` 与 `.../manager/backend/protocol`（帧协议、任务 proto、指标 proto）。协议重新归位属于第二阶段：控制面侧先实现 agent 接入，再同步替换这两处依赖。
-- **与旧仓库的差异**：本仓包含多发行版适配（Debian 系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建），改动明细见 `docs/deployment.md` 与 git 历史。
+- **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；子模块 `.../plugins/{sdk,os-monitor,sysinfo-collector,protocol}`，插件通过 `replace` 引用本地 sdk 与 protocol。
+- **协议自维护**：帧编解码在 `internal/protocol`，protobuf 契约（`.proto` 与生成代码）在 `plugins/protocol`，仓内自洽，不依赖任何外部模块。
+- **运行时标识**：二进制名 `manage-agent`、安装目录 `/opt/manage-agent`、systemd 单元 `manage-agent.service`、数据目录 `/opt/manage-agent/data`。
+- **存量节点升级**：从旧版安装就地迁移用 `scripts/migrate-to-manage-agent.sh`——它会停用旧单元、搬迁安装目录并改写配置路径，agent 身份与证书保持不变，控制面上仍是同一个节点。
+- **多发行版适配**：Debian/RHEL 两系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建，明细见 `docs/deployment.md`。
 
 
 
@@ -31,20 +32,20 @@
 
 ```yaml
 gateway_addrs: []
-data_dir: /opt/ocm-agent/data
+data_dir: /opt/manage-agent/data
 control_plane:
   enabled: true
   base_url: https://control.example.com:18081
   register_token: "mrt_xxx"          # 控制台签发的是一次性令牌；共享模式下填 AGENT_REGISTER_TOKEN
-  ca_file: /etc/ocm-agent/ca.crt     # 校验控制面 TLS；首装也可由注册响应下发
-  # client_cert_file: /opt/ocm-agent/data/client.crt
-  # client_key_file:  /opt/ocm-agent/data/client.key
+  ca_file: /etc/manage-agent/ca.crt     # 校验控制面 TLS；首装也可由注册响应下发
+  # client_cert_file: /opt/manage-agent/data/client.crt
+  # client_key_file:  /opt/manage-agent/data/client.key
   heartbeat_interval_sec: 60
   apply_repositories: false          # 首次接入建议 false，确认配置后再开启
   execute_commands: false            # 远程命令执行默认关闭；确认控制面鉴权后再开启
   command_poll_interval_sec: 5       # 命令任务轮询周期（最小 2 秒）
   command_workers: 2                 # 并发执行数（1~8）
-  # command_work_dir: /opt/ocm-agent/data
+  # command_work_dir: /opt/manage-agent/data
   # command_max_output_bytes: 262144
 ```
 
@@ -62,7 +63,7 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 ```
    ┌──────────────── CVM 内部（主机侧） ──────────────┐
    │                                                  │
-   │     本机 OS  ──采集──▶  [ ocm-agent ]  ◀──指令── │
+   │     本机 OS  ──采集──▶  [ manage-agent ]  ◀──指令── │
    │                            │  ▲                  │
    └────────────────────────────┼──┼──────────────────┘
                                 │  │
@@ -82,13 +83,13 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 
 ## 端口与接口
 
-`ocm-agent` **不监听任何对外端口**——它只作为客户端发起一条到 `gateway:8989` 的长连接。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
+`manage-agent` **不监听任何对外端口**——它只作为客户端发起一条到 `gateway:8989` 的长连接。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
 
 ## 目录结构
 
 ```
 agent/
-├── cmd/ocm-agent/            # 进程入口（main.go）
+├── cmd/manage-agent/            # 进程入口（main.go）
 ├── config.yaml.example       # 配置示例（gateway 地址 / mTLS 证书路径 / 心跳周期）
 ├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
 ├── internal/
@@ -111,7 +112,7 @@ agent/
 ├── scripts/
 │   ├── build-tar.sh          # 打包离线安装包
 │   ├── install.sh            # 一键安装
-│   ├── ocm-agent.service     # systemd unit
+│   ├── manage-agent.service     # systemd unit
 │   └── uninstall.sh          # 一键卸载
 └── docs/
     ├── agent-v3.md           # 架构与运行时模型
@@ -147,34 +148,34 @@ Agent 按**操作系统家族**适配，不针对单一发行版写死逻辑：
 # === 控制平面所在机器 ===
 
 # 1. 把控制平面对外地址写入 server 证书 SAN
-#    首次部署或新增对外地址（如绑公网 IP / 域名）时执行；CA 默认目录 /data/ocm/ca
+#    首次部署或新增对外地址（如绑公网 IP / 域名）时执行；CA 默认目录 /data/manage/ca
 sudo EXTRA_SAN="IP:<Gateway地址>" bash <旧系统-repo>/tms/deploy/scripts/init-ca.sh --force
 
 # 2. 重启 tms gateway / asset-manager 让新证书生效
 bash <旧系统-repo>/scripts/deploy.sh tms restart
 
 # 3. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
-cd ocm-agent
+cd manage-agent
 GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
-# 产物例如 ../bin/ocm-agent-linux-amd64.tar.gz（arm64 构建机为 ocm-agent-linux-arm64.tar.gz）
+# 产物例如 ../bin/manage-agent-linux-amd64.tar.gz（arm64 构建机为 manage-agent-linux-arm64.tar.gz）
 ```
 
 ### 方式二: 在控制平面所在机器构建，ca证书已生成
 ```bash 
-cd ocm-agent
+cd manage-agent
 GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
 ```
 
 ### 方式三: 在其他机器构建
 ```bash
-# 1. 将ca.crt放到/data/ocm/ca/ca.crt, 如果没有，可参考方式一中的方式生成并导出
-mkdir -p /data/ocm/ca/
-cp ca.crt /data/ocm/ca/
+# 1. 将ca.crt放到/data/manage/ca/ca.crt, 如果没有，可参考方式一中的方式生成并导出
+mkdir -p /data/manage/ca/
+cp ca.crt /data/manage/ca/
 
 # 2. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
-cd ocm-agent
+cd manage-agent
 GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
-# 产物例如 ../bin/ocm-agent-linux-amd64.tar.gz（arm64 构建机为 ocm-agent-linux-arm64.tar.gz）
+# 产物例如 ../bin/manage-agent-linux-amd64.tar.gz（arm64 构建机为 manage-agent-linux-arm64.tar.gz）
 
 ```
 
@@ -183,39 +184,38 @@ GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
 
 ```bash
 # 1. 准备 CA 证书（同“方式三”）
-mkdir -p /data/ocm/ca && cp ca.crt /data/ocm/ca/
+mkdir -p /data/manage/ca && cp ca.crt /data/manage/ca/
 
 # 2. 在 golang:<Go 版本>-alpine 容器内构建（musl 工具链下产物最干净）。
 #    产物固定输出到仓库的同级 bin/ 目录，因此把仓库的上级目录挂进容器。
 docker run --rm -v "$(dirname "$PWD")":/work -w "/work/$(basename "$PWD")" \
-  -v /data/ocm/ca:/data/ocm/ca:ro \
+  -v /data/manage/ca:/data/manage/ca:ro \
   -e GATEWAY_ADDR=<Gateway地址>:8989 -e STATIC=1 golang:1.25-alpine \
   sh -c 'apk add --no-cache bash make gcc musl-dev && bash scripts/build-tar.sh'
-# 产物 ../bin/ocm-agent-linux-<架构>.tar.gz，<架构> 跟随构建机 CPU（amd64 / arm64）
+# 产物 ../bin/manage-agent-linux-<架构>.tar.gz，<架构> 跟随构建机 CPU（amd64 / arm64）
 ```
 
 ## 运行部署
 
 ```bash
 # 目标机安装（需 root）
-tar -xzf ocm-agent-linux-amd64.tar.gz
+tar -xzf manage-agent-linux-amd64.tar.gz
 sudo bash ./install.sh
 
 # 查看服务状态
-systemctl status ocm-agent
-journalctl -u ocm-agent -f
+systemctl status manage-agent
+journalctl -u manage-agent -f
 
 # 排查采集：只采集并打印、不上报，用于确认该节点实际能采到什么
 # （base_info 全量输出，其余指标组输出样例）
-SYSINFO_COLLECTOR_DUMP=1 /opt/ocm-agent/plugins/sysinfo_collector/sysinfo_collector
+SYSINFO_COLLECTOR_DUMP=1 /opt/manage-agent/plugins/sysinfo_collector/sysinfo_collector
 ```
 
 ## 延伸阅读
 
 - [docs/agent-v3.md](./docs/agent-v3.md) — Agent v3 架构与运行时详解
 - [docs/deployment.md](./docs/deployment.md) — 离线安装、升级与运维手册
-- [旧系统/tms/gateway/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/gateway/README.md) — 配对的接入服务
-- [旧系统/tms/pkg/README.md](https://gitee.com/OpenCloudOS/ocmanager/blob/master/tms/pkg/README.md) — 自定义帧协议（agent ↔ gateway 使用）
+- [docs/agent-v3.md](./docs/agent-v3.md#帧协议) — 帧协议与接入语义
 - [plugins/sample/README.md](./plugins/sample/README.md) - 插件开发指引
 
 ## HTTP 控制面模式新增能力（2026-12-06）
@@ -236,7 +236,7 @@ control_plane:
   inventory_interval_sec: 21600
   artifact_dir: ""              # 缺省 <data_dir>/artifacts
   allow_plugin_management: false # 允许控制面 plugin_action 启停/安装插件
-  plugin_socket: "/opt/ocm-agent/var/chan.sock" # 插件 SDK 数据入口
+  plugin_socket: "/opt/manage-agent/var/chan.sock" # 插件 SDK 数据入口
 ```
 
 插件数据：HTTP 模式会在 `plugin_socket` 启动 Unix socket，接收 `sysinfo_collector` / `os_monitor`

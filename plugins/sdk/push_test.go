@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"google.golang.org/protobuf/proto"
 )
 

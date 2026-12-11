@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package taskrunner 执行 run_artifact 动作：下载 tar.gz 制品，
 // 解压到 work 目录后执行 run.sh，
 // 并把 stdout/stderr/exit_code 上报回 TaskManager。
@@ -9,7 +6,7 @@
 // TASK_PUSH 帧分发表上。run_artifact 的四步线性流程：
 //
 //	filepull  → 从 gateway 下载由 artifact_md5 标识的 tar.gz
-//	unpack    → 解压到 /var/lib/ocm-agent/tasks/<task_id>/work/，拒绝
+//	unpack    → 解压到 /var/lib/manage-agent/tasks/<task_id>/work/，拒绝
 //	            path traversal
 //	exec      → 以 work 目录为 cwd 执行 `sh run.sh $ARGS`，合并 stdout+stderr
 //	            超过 timeout_seconds 先 SIGTERM 再 5s 后 SIGKILL

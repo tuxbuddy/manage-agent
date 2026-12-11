@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package taskrunner
 
 import (
@@ -18,7 +15,7 @@ import (
 //     因 report 失败而把 task 标成异常（task-manager 侧 sweeper 会兜住
 //     超时场景）。
 //
-// 字段全是 public，生产装配在 cmd/ocm-agent/main.go 赋值即可。
+// 字段全是 public，生产装配在 cmd/manage-agent/main.go 赋值即可。
 type RetryingReporter struct {
 	Inner  Reporter      // 真正的传输层 Reporter（如 trpc client）
 	Spool  *ReportSpool  // 可为 nil → 重试耗尽直接返回 error

@@ -12,7 +12,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // 协议常量定义。
@@ -25,13 +25,13 @@ import (
 const (
 	// PluginNameLen 是协议中插件名字段的固定字节长度，不足部分用 0 填充。
 	PluginNameLen = 64
-	// DefaultSocketPath 是 ocm-agent 监听的 Unix 域套接字默认路径。
-	DefaultSocketPath = "/opt/ocm-agent/var/chan.sock"
+	// DefaultSocketPath 是 manage-agent 监听的 Unix 域套接字默认路径。
+	DefaultSocketPath = "/opt/manage-agent/var/chan.sock"
 	// MaxDataLen 是单次推送数据的最大字节数（200KB）。
 	MaxDataLen = 200 * 1024
 )
 
-// SocketPath 是当前用于连接 ocm-agent 的 Unix 域套接字路径。
+// SocketPath 是当前用于连接 manage-agent 的 Unix 域套接字路径。
 // 默认值为 DefaultSocketPath，导出该变量主要是为了在单元测试中
 // 临时替换为临时目录下的 socket。
 var SocketPath = DefaultSocketPath
@@ -50,7 +50,7 @@ func buildMessage(pluginName string, data []byte) []byte {
 	return buf
 }
 
-// Push 将 data 通过 Unix 域套接字推送给本机 ocm-agent。
+// Push 将 data 通过 Unix 域套接字推送给本机 manage-agent。
 //
 // 入参校验规则：
 //   - data 不可为空，且长度不能超过 MaxDataLen；
@@ -90,7 +90,7 @@ func Push(pluginName string, data []byte) error {
 	return nil
 }
 
-// PushMetricsData 将指标数据封装为 PluginData 并经 zlib 压缩后推送给 ocm-agent。
+// PushMetricsData 将指标数据封装为 PluginData 并经 zlib 压缩后推送给 manage-agent。
 //
 // 参数：
 //   - pluginName: 插件名，会作为协议头部插件名字段，同时填入 PluginData.Name；

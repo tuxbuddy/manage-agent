@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package data
 
 import (
@@ -15,9 +12,9 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	datapb "gitee.com/OpenCloudOS/ocmanager/tms/proto/data"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
+	datapb "github.com/tuxbuddy/manage-agent/plugins/protocol/data"
 )
 
 // fakeSender 捕获 reporter 发送的帧，并提供一个钩子让"服务端"

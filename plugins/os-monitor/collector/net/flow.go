@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // FlowTask 网络流量采集任务

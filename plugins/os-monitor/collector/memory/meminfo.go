@@ -5,10 +5,10 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/utils"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // MemInfoTask 内存信息采集任务

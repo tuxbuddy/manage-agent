@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package agentlog 为 agent 模块提供统一的 logx 日志记录器，
 // 用于替代已删除的 pkg/logger 包（2026-12 起 zap 换栈为 oekit/logx）。
 package agentlog

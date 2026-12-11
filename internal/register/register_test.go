@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package register
 
 import (
@@ -13,8 +10,8 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	assetpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/asset"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	assetpb "github.com/tuxbuddy/manage-agent/plugins/protocol/asset"
 )
 
 // fakeConn 实现 FrameConn；一次 SendFrame + 一次预置响应 ReadFrame。

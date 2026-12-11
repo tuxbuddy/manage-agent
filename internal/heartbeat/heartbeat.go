@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package heartbeat
 
 import (
@@ -10,11 +7,11 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	hbpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/version"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
+	hbpb "github.com/tuxbuddy/manage-agent/plugins/protocol/heartbeat"
 )
 
 // Reporter 周期性地向心跳网关发送心跳。

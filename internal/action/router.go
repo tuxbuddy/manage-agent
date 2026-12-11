@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package action 提供 agent 端的路由器，负责把入站的 TASK_PUSH 帧
 // 拆分成带类型的结构化动作。线上信封是 task-manager 的
 // structuredEnvelope 序列化出的 JSON，形如 {kind, task_id, category,
@@ -17,9 +14,9 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
 	"github.com/tuxbuddy/manage-agent/internal/filepull"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )

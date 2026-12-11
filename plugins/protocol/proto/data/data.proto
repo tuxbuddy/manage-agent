@@ -1,0 +1,204 @@
+syntax = "proto3";
+
+package tuxbuddy.data;
+
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/data";
+
+import "common/common.proto";
+
+// DataSvc handles data reporting from agents (small packets and large-data pull sessions).
+service DataSvc {
+  // ReportSmallData receives a small data packet (<=64KB) and publishes to Kafka.
+  rpc ReportSmallData(SmallDataRequest) returns (DataResponse);
+  // NewDataSession establishes or resumes a large-data pull session. The
+  // gateway forwards a DATA_REQ_NEW (0x10) frame's payload to this RPC; the
+  // response dictates the next fragment the agent should upload (or instructs
+  // RESTART / FINISH).
+  rpc NewDataSession(NewDataSessionRequest) returns (NewDataSessionResponse);
+  // UploadFragment ingests a single fragment of an in-progress large-data
+  // session. The gateway forwards a DATA_UPLOAD_FRAG (0x13) frame's payload
+  // to this RPC; the response carries the session-state transition for the
+  // agent's next action.
+  rpc UploadFragment(UploadFragmentRequest) returns (UploadFragmentResponse);
+  // ReportError is invoked when the agent terminates a session with a fatal
+  // error (DATA_ERROR 0x17 uplink). DataProxy uses this to release the
+  // session resources and emit diagnostic events.
+  rpc ReportError(ReportErrorRequest) returns (ReportErrorResponse);
+}
+
+// SessionStatus encodes the large-data session state transitions returned by
+// DataProxy. Values are aligned with the state labels in the doc §D.2 sequence
+// diagram.
+enum SessionStatus {
+  SESSION_STATUS_UNKNOWN          = 0;  // proto3 default; SHOULD never appear on the wire
+  SESSION_STATUS_REQUIRE_FRAGMENT = 1;  // session established, awaiting the first fragment
+  SESSION_STATUS_REQUIRE_NEXT     = 2;  // continue with the next fragment indicated by offset/size/fragment_id
+  SESSION_STATUS_FINISH           = 3;  // all fragments received; payload assembled and published
+  SESSION_STATUS_RESTART          = 4;  // restart from fragment 0 (e.g. task_id mismatch, MD5 failure)
+}
+
+message SmallDataRequest {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  bytes payload = 2;
+  int64 timestamp = 3;
+  // seq_id is the sequence identifier used by DataProxy for idempotent dedup.
+  // Gateway copies this from the incoming DATA_SMALL frame header SeqID.
+  // A value of 0 means "idempotency disabled" (legacy / backward compatible).
+  uint64 seq_id = 4;
+}
+
+message DataResponse {
+  bool success = 1;
+  string error_message = 2;
+}
+
+// ==== RPC message pairs for the large-data pull protocol ====
+
+message NewDataSessionRequest {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  uint64 task_id = 2;     // 0 = first request; non-zero = resume
+  uint64 data_id = 3;     // agent-generated business id, stable across retries
+  uint64 total_size = 4;  // total payload size (bytes)
+  string md5 = 5;         // hex MD5 of the full payload
+  uint32 req_times = 6;   // monotonically incremented retry counter on the agent side
+}
+
+message NewDataSessionResponse {
+  SessionStatus status = 1;
+  uint64 task_id = 2;       // session id allocated / echoed by DataProxy
+  uint64 offset = 3;        // byte offset of the fragment the agent should upload next
+  uint32 size = 4;          // size in bytes of the next fragment (<= 32KB)
+  uint64 fragment_id = 5;   // 0-based fragment index
+  string err_msg = 6;
+}
+
+message UploadFragmentRequest {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  uint64 task_id = 2;
+  uint64 offset = 3;
+  uint32 size = 4;
+  uint64 fragment_id = 5;
+  bytes data = 6;
+}
+
+message UploadFragmentResponse {
+  SessionStatus status = 1;
+  uint64 task_id = 2;
+  uint64 offset = 3;
+  uint32 size = 4;
+  uint64 fragment_id = 5;
+  string err_msg = 6;
+}
+
+message ReportErrorRequest {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  uint64 task_id = 2;
+  int32 err_code = 3;
+  string err_msg = 4;
+}
+
+message ReportErrorResponse {
+  bool success = 1;
+}
+
+// ==== Frame payload messages for the 0x10..0x17 large-data pull protocol ====
+// These are payloads of the on-wire frames (protocol.Frame.Payload), intentionally
+// decoupled from the RPC messages so each can evolve independently
+// (see add-large-data-pull-protocol/design.md §D4).
+
+message DataReqNewPayload {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  uint64 task_id = 2;
+  uint64 data_id = 3;
+  uint64 total_size = 4;
+  string md5 = 5;
+  uint32 req_times = 6;
+}
+
+message DataReqNewRespPayload {
+  SessionStatus status = 1;
+  uint64 task_id = 2;
+  uint64 offset = 3;
+  uint32 size = 4;
+  uint64 fragment_id = 5;
+  string err_msg = 6;
+}
+
+message DataRequireFragPayload {
+  uint64 task_id = 1;
+  uint64 offset = 2;
+  uint32 size = 3;
+  uint64 fragment_id = 4;
+}
+
+message DataUploadFragPayload {
+  tuxbuddy.common.AgentIdentity identity = 1;
+  uint64 task_id = 2;
+  uint64 offset = 3;
+  uint32 size = 4;
+  uint64 fragment_id = 5;
+  bytes data = 6;
+}
+
+message DataUploadFragRespPayload {
+  SessionStatus status = 1;
+  uint64 task_id = 2;
+  uint64 offset = 3;
+  uint32 size = 4;
+  uint64 fragment_id = 5;
+  string err_msg = 6;
+}
+
+message DataFinishPayload {
+  uint64 task_id = 1;
+  uint64 data_id = 2;
+}
+
+message DataRestartPayload {
+  uint64 task_id = 1;
+  uint64 data_id = 2;
+  string reason = 3;
+}
+
+message DataErrorPayload {
+  uint64 task_id = 1;
+  int32 err_code = 2;
+  string err_msg = 3;
+}
+
+// SmallDataAck is the payload of DATA_SMALL_RESP (0x0A) frame.
+// Sent from Gateway to Agent after a DATA_SMALL has been processed by DataProxy.
+message SmallDataAck {
+  uint64 seq_id = 1;
+  bool success = 2;
+  string err_msg = 3;
+}
+
+// TmsPluginDataPush is the message format published to Kafka.
+// Consumers deserialize this from Kafka messages. Field layout aligns with the
+// external consumer contract (agent_id is string, payload is opaque bytes).
+//
+// Field 5 (agent_ip) was appended on 2026-05-14 as a wire-backward-compatible
+// extension: 1..4 are unchanged, so consumers built against the previous
+// schema will still decode 1..4 correctly and treat agent_ip as an unknown
+// (preserved) field. The IP is the gateway-observed remote address of the
+// connected agent — a single source of truth, not whatever the agent might
+// self-report. May be empty for legacy / un-IP-resolved clients.
+message TmsPluginDataPush {
+  string agent_id  = 1;
+  int64  server_ts = 2;
+  bytes  payload   = 3;
+  bool   is_key    = 4;
+  string agent_ip  = 5;
+}
+
+// DataReport is the legacy Kafka message format. DEPRECATED: use TmsPluginDataPush.
+// Kept for one release cycle to avoid breaking any stray consumers.
+message DataReport {
+  option deprecated = true;
+  uint64 agent_id = 1;
+  string agent_ip = 2;
+  string agent_mac = 3;
+  int64 timestamp = 4;
+  bytes data = 5;
+}

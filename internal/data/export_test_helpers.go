@@ -1,9 +1,6 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package data
 
-import "gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+import "github.com/tuxbuddy/manage-agent/internal/protocol"
 
 // TestDispatchDownlink 把按帧类型分发的下行处理器暴露给外部测试包
 // （例如 /test/e2e 下的 e2e 测试夹具）的调用方。它不是生产 API 的一部分；

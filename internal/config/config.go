@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package config
 
 import (
@@ -79,7 +76,7 @@ type ControlPlaneConfig struct {
 	// 启动时由全局 plugins_conf_dir 注入。
 	PluginsConfDir string `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
 	// PluginSocket 是 HTTP 模式下接收本机插件数据的 Unix socket；缺省
-	// /opt/ocm-agent/var/chan.sock（与插件 SDK 的默认路径一致）。
+	// /opt/manage-agent/var/chan.sock（与插件 SDK 的默认路径一致）。
 	PluginSocket string `yaml:"plugin_socket" json:"plugin_socket,omitempty"`
 	// EnableMetrics 开启内置指标采集与上报。
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
@@ -163,12 +160,12 @@ func DefaultConfig() *Config {
 	return &Config{
 		GatewayAddrs:      []string{"127.0.0.1:8989"},
 		HeartbeatInterval: 60,
-		DataDir:           "/opt/ocm-agent/data",
+		DataDir:           "/opt/manage-agent/data",
 		CGroup: CGroupConfig{
 			Enabled:    false,
 			CPUPercent: 50,
 			MemoryMB:   256,
-			CGroupPath: "/sys/fs/cgroup/ocm-agent",
+			CGroupPath: "/sys/fs/cgroup/manage-agent",
 		},
 		Log: LogConfig{Level: "info", Output: "stdout"},
 		ControlPlane: ControlPlaneConfig{

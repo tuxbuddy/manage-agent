@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package data
 
 import (
@@ -16,10 +13,10 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	datapb "gitee.com/OpenCloudOS/ocmanager/tms/proto/data"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
+	datapb "github.com/tuxbuddy/manage-agent/plugins/protocol/data"
 )
 
 // LargeReporter 驱动 agent 端的拉取协议：
@@ -771,7 +768,7 @@ func (r *LargeReporter) onError(frame *protocol.Frame) {
 // 源文件缺失的行会被删除。
 //
 // Resume 是尽力而为的：单条失败仅以 WARN 记录，不会中断扫描。它应当
-// 在 cmd/ocm-agent/main.go 中、connector 完全建立之后调用一次。
+// 在 cmd/manage-agent/main.go 中、connector 完全建立之后调用一次。
 func (r *LargeReporter) Resume(agentDone <-chan struct{}) {
 	if r.store == nil {
 		return

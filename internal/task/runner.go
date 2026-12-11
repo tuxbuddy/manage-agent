@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package task
 
 import (
@@ -9,9 +6,9 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
 )
 
 // Runner 执行从 Gateway 接收到的任务。

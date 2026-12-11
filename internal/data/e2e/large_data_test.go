@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 //go:build never
 
 // 跨服务的端到端测试夹具（任务 §7）在当前 Go 模块布局下无法做到进程内一体化：

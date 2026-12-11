@@ -1,14 +1,11 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command
 
 import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
 
 // UpgradeHandler 是 CMD_UPGRADE (0x20) 的显式 stub。本 change 范围内

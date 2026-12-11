@@ -13,7 +13,7 @@
 #                  See Makefile for details. Default: not static.
 #
 # The package is named after the target architecture
-# (ocm-agent-linux-amd64.tar.gz / ocm-agent-linux-arm64.tar.gz). Set GOARCH to
+# (manage-agent-linux-amd64.tar.gz / manage-agent-linux-arm64.tar.gz). Set GOARCH to
 # cross-compile; a non-native build needs a matching C toolchain because the
 # agent uses cgo.
 #
@@ -31,7 +31,7 @@ set -e
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 OUTPUT_DIR="$PROJECT_ROOT/../bin"
-PACKAGE_DIR="$OUTPUT_DIR/ocm-agent-package"
+PACKAGE_DIR="$OUTPUT_DIR/manage-agent-package"
 GATEWAY_ADDR="${GATEWAY_ADDR:-}"
 STATIC="${STATIC:-0}"
 
@@ -47,13 +47,13 @@ if ! command -v go &>/dev/null; then
 fi
 
 if [ "$(go env GOOS)" != "linux" ]; then
-    echo "ERROR: ocm-agent must be built for Linux; set GOOS=linux (this host reports GOOS=$(go env GOOS))." >&2
+    echo "ERROR: manage-agent must be built for Linux; set GOOS=linux (this host reports GOOS=$(go env GOOS))." >&2
     exit 1
 fi
 ARCH="$(go env GOARCH)"
-PACKAGE_NAME="ocm-agent-linux-${ARCH}.tar.gz"
+PACKAGE_NAME="manage-agent-linux-${ARCH}.tar.gz"
 
-echo "Building ocm-agent for linux/${ARCH} (static=${STATIC})..."
+echo "Building manage-agent for linux/${ARCH} (static=${STATIC})..."
 cd "$PROJECT_ROOT"
 make build
 
@@ -61,11 +61,11 @@ echo "Creating package..."
 rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 
-cp "$OUTPUT_DIR/ocm-agent" "$PACKAGE_DIR/"
+cp "$OUTPUT_DIR/manage-agent" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/../config.yaml.example" "$PACKAGE_DIR/config.yaml"
 cp "$SCRIPT_DIR/install.sh" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/uninstall.sh" "$PACKAGE_DIR/"
-cp "$SCRIPT_DIR/ocm-agent.service" "$PACKAGE_DIR/"
+cp "$SCRIPT_DIR/manage-agent.service" "$PACKAGE_DIR/"
 cp -R "$OUTPUT_DIR/plugin-conf" "$PACKAGE_DIR"
 cp -R "$OUTPUT_DIR/plugins" "$PACKAGE_DIR"
 
@@ -82,12 +82,12 @@ else
 fi
 
 # Include CA cert if available.
-if [ -f "/data/ocm/ca/ca.crt" ]; then
-    cp /data/ocm/ca/ca.crt "$PACKAGE_DIR/"
-    echo "  ca.crt: included from /data/ocm/ca/ca.crt"
+if [ -f "/data/manage/ca/ca.crt" ]; then
+    cp /data/manage/ca/ca.crt "$PACKAGE_DIR/"
+    echo "  ca.crt: included from /data/manage/ca/ca.crt"
 else
     echo ""
-    echo "  ⚠  /data/ocm/ca/ca.crt 不存在，安装包中不含 CA 证书。"
+    echo "  ⚠  /data/manage/ca/ca.crt 不存在，安装包中不含 CA 证书。"
     echo "     远程安装前请手动将控制平面的 ca.crt 拷贝到安装包目录。"
     echo ""
 fi
@@ -100,7 +100,7 @@ OCM Agent 安装包
 快速安装（3 步）：
 
   1. 解压到临时目录：
-     tar xzf ocm-agent-linux-<架构>.tar.gz -C /tmp/ocm-agent-install
+     tar xzf manage-agent-linux-<架构>.tar.gz -C /tmp/manage-agent-install
      # 架构为 amd64 或 arm64，须与目标机器一致（uname -m：x86_64 → amd64，aarch64 → arm64）
 
   2. 检查 config.yaml 中 gateway_addrs 是否指向控制平面的真实地址：
@@ -111,8 +111,8 @@ OCM Agent 安装包
      sudo bash install.sh
 
 安装后验证：
-  sudo systemctl status ocm-agent
-  sudo journalctl -u ocm-agent -f
+  sudo systemctl status manage-agent
+  sudo journalctl -u manage-agent -f
 
 详细文档：docs/agent-deployment.md
 EOF
@@ -120,7 +120,7 @@ EOF
 chmod +x "$PACKAGE_DIR/install.sh" "$PACKAGE_DIR/uninstall.sh"
 
 cd "$OUTPUT_DIR"
-tar czf "$PACKAGE_NAME" -C ocm-agent-package .
+tar czf "$PACKAGE_NAME" -C manage-agent-package .
 rm -rf "$PACKAGE_DIR"
 
 echo "Package created: $OUTPUT_DIR/$PACKAGE_NAME"

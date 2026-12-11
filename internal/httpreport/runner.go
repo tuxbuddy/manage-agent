@@ -389,7 +389,7 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, clien
 ) *dc.Server {
 	socket := strings.TrimSpace(cfg.PluginSocket)
 	if socket == "" {
-		socket = "/opt/ocm-agent/var/chan.sock"
+		socket = "/opt/manage-agent/var/chan.sock"
 	}
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
 		log.Warn("plugin socket directory unavailable; plugin data will not be reported",

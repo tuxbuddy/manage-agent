@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package connector
 
 import (
@@ -10,7 +7,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 )
 
 // FrameHandler 处理单个入站帧。它必须快速返回；阻塞型处理器会拖死
@@ -88,7 +85,7 @@ func (d *Dispatcher) Dispatch(frame *protocol.Frame) {
 // 在 ctx 完成、连接关闭（io.EOF）或观察到不可恢复的解码错误时退出。
 //
 // ReadLoop 不会被 Connector.Connect 自动启动；调用方（通常是
-// cmd/ocm-agent/main.go）应在注册完所有处理器之后再启动它，
+// cmd/manage-agent/main.go）应在注册完所有处理器之后再启动它，
 // 以避免任何早期到达的帧被漏处理。
 func (d *Dispatcher) ReadLoop(ctx context.Context, c *Connector) {
 	defer c.TriggerReconnect("read_loop_exit")

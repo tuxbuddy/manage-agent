@@ -1,13 +1,13 @@
-# ocm-agent 部署手册
+# manage-agent 部署手册
 
-本手册面向首次部署 ocm-agent 的运维/研发人员，从"一台干净机器"
+本手册面向首次部署 manage-agent 的运维/研发人员，从"一台干净机器"
 出发一步步带到"服务稳定运行 + 会看日志 + 能处理故障"。整个过程
 大致 5 分钟。设计背景与模块代码结构见 [agent-v3.md](./agent-v3.md)
 与 `docs/TMS开源方案.md`。
 
 ## 1. 环境要求
 
-ocm-agent 是 Go 编译出的单二进制，跨 Linux 发行版通用；下列是
+manage-agent 是 Go 编译出的单二进制，跨 Linux 发行版通用；下列是
 **验证过**的最低要求：
 
 | 维度 | 要求 | 说明 |
@@ -18,11 +18,11 @@ ocm-agent 是 Go 编译出的单二进制，跨 Linux 发行版通用；下列�
 | 磁盘 | ≥ 500 MB | 二进制 + 日志 + `ongoing.db` + `tasks/work/` 解压临时区 |
 | 内存 | ≥ 128 MB 空闲 | cgroup 默认配额 256 MB，可调 |
 | 出站网络 | 能直连 Gateway `host:8989` | 可白名单，Gateway 侧见总部署文档 |
-| 权限 | root 或具备 `/opt/ocm-agent/` 写入权限的账号 | systemd 默认以 root 拉起 |
+| 权限 | root 或具备 `/opt/manage-agent/` 写入权限的账号 | systemd 默认以 root 拉起 |
 | 系统依赖 | `sh`, `chattr`（e2fsprogs 提供） | `run_artifact` 任务需要 shell（有 `bash` 时优先用 `bash`，否则用 `sh`）；`protect` 需要 `chattr` |
 | 可选依赖 | `bash`, `dmidecode`, `lspci`（pciutils）, `sysctl`（procps） | 只影响采集项：缺 `dmidecode` 时拿不到内存插槽和 BIOS / 主板详情，缺 `lspci` 时没有 PCI 设备，缺 `sysctl` 时没有内核参数；`install.sh` 发现缺失时会给出当前发行版的安装命令 |
 
-**端口**：ocm-agent **不监听任何端口**，所有通信走主动出站的 TCP 长连接，
+**端口**：manage-agent **不监听任何端口**，所有通信走主动出站的 TCP 长连接，
 因此无需在本机开入站防火墙。
 
 **关于二进制与 libc**：agent 依赖 cgo（SQLite），默认构建产物会动态链接构建机的
@@ -33,7 +33,7 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 ## 2. 快速部署（5 分钟跑通）
 
 部署包由 `manage-agent/scripts/build-tar.sh` 产出，产物是
-`bin/ocm-agent-linux-<架构>.tar.gz`（`amd64` / `arm64`，跟随构建机 CPU），
+`bin/manage-agent-linux-<架构>.tar.gz`（`amd64` / `arm64`，跟随构建机 CPU），
 内含二进制 + config.yaml + install.sh + uninstall.sh + systemd unit
 （+ 如果构建机有 CA，会带上 `ca.crt`）。
 
@@ -43,13 +43,13 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 
 ```bash
 ./manage-agent/scripts/build-tar.sh
-# => bin/ocm-agent-linux-amd64.tar.gz
+# => bin/manage-agent-linux-amd64.tar.gz
 ```
 
 默认构建依赖构建机的 libc（见 §1「关于二进制与 libc」）。加上 `STATIC=1`
 （建议在 `golang:<版本>-alpine` 容器里构建）产出静态链接包，
 可跨 glibc 版本、跨发行版分发，详见 README「方式四」。
-`install.sh` 会把二进制和配置拷到 `/opt/ocm-agent/`；如果系统缺少只影响采集项的
+`install.sh` 会把二进制和配置拷到 `/opt/manage-agent/`；如果系统缺少只影响采集项的
 可选工具（`dmidecode` / `lspci` / `sysctl`），会打印当前发行版对应的安装命令，不影响安装。
 
 ### 2.2 目标机安装
@@ -57,8 +57,8 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 把 tar 包拷到目标机任意目录后解压并运行 `install.sh`：
 
 ```bash
-tar xzf ocm-agent-linux-amd64.tar.gz -C /tmp/ocm-agent-install
-cd /tmp/ocm-agent-install
+tar xzf manage-agent-linux-amd64.tar.gz -C /tmp/manage-agent-install
+cd /tmp/manage-agent-install
 
 # 1) 按实际环境改 config.yaml，至少填 gateway_addrs
 vi config.yaml
@@ -67,26 +67,26 @@ vi config.yaml
 cp /path/to/your/ca.crt .    # 按需
 
 sudo ./install.sh
-# => 自动拷贝到 /opt/ocm-agent/，安装 systemd unit，enable + start
+# => 自动拷贝到 /opt/manage-agent/，安装 systemd unit，enable + start
 ```
 
 `install.sh` 做三件事：
-1. 把 `ocm-agent / config.yaml` 拷到 `/opt/ocm-agent/`；
-2. `ca.crt` 拷到 `/opt/ocm-agent/data/`（如果存在）；
+1. 把 `manage-agent / config.yaml` 拷到 `/opt/manage-agent/`；
+2. `ca.crt` 拷到 `/opt/manage-agent/data/`（如果存在）；
 3. 安装 systemd unit 并立即 `systemctl start`。
 
 ### 2.3 验证
 
 ```bash
-systemctl status ocm-agent           # active (running)
-journalctl -u ocm-agent -n 50 --no-pager  # 看前 50 行日志
+systemctl status manage-agent           # active (running)
+journalctl -u manage-agent -n 50 --no-pager  # 看前 50 行日志
 ```
 
 健康标志：看到 `agent running` 这条日志 + `agent_id` 非零。
 
 ## 3. 配置字典
 
-配置文件默认路径 `/opt/ocm-agent/config.yaml`，由启动参数
+配置文件默认路径 `/opt/manage-agent/config.yaml`，由启动参数
 `-config` 覆盖。下表按 YAML 层级展开，**字面**与 `config.yaml.example`
 对齐，语义以 `agent/internal/config/config.go` 的 `Config` 结构为准。
 
@@ -96,7 +96,7 @@ journalctl -u ocm-agent -n 50 --no-pager  # 看前 50 行日志
 |---|---|---|---|
 | `gateway_addrs` | `[]string` | `["127.0.0.1:8989"]` | Gateway 地址列表；按序尝试直到建连成功 |
 | `heartbeat_interval_sec` | `int` | `60` | HEARTBEAT 间隔秒数；小于 Gateway 侧 `offline_threshold` 的一半 |
-| `data_dir` | `string` | `/opt/ocm-agent/data` | 运行时数据目录（证书、`ongoing.db`） |
+| `data_dir` | `string` | `/opt/manage-agent/data` | 运行时数据目录（证书、`ongoing.db`） |
 
 ### 3.2 `cgroup`
 
@@ -107,7 +107,7 @@ journalctl -u ocm-agent -n 50 --no-pager  # 看前 50 行日志
 | `enabled` | `false` | 置 true 才会应用下面三项 |
 | `cpu_percent` | `50` | 目标 CPU 百分比（单核） |
 | `memory_mb` | `256` | 内存硬上限 MB |
-| `cgroup_path` | `/sys/fs/cgroup/ocm-agent` | cgroup v1/v2 自适应，见下 |
+| `cgroup_path` | `/sys/fs/cgroup/manage-agent` | cgroup v1/v2 自适应，见下 |
 
 两种 cgroup 版本下 `cgroup_path` 的用法：
 
@@ -126,7 +126,7 @@ journalctl -u ocm-agent -n 50 --no-pager  # 看前 50 行日志
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `level` | `info` | `debug / info / warn / error` |
-| `output` | `stdout` | `stdout` 由 journald 托管；或绝对路径如 `/var/log/ocm-agent.log`（需 logrotate） |
+| `output` | `stdout` | `stdout` 由 journald 托管；或绝对路径如 `/var/log/manage-agent.log`（需 logrotate） |
 
 ### 3.4 `large_data`（全部可选）
 
@@ -167,18 +167,18 @@ journalctl -u ocm-agent -n 50 --no-pager  # 看前 50 行日志
 
 ## 4. 进程管理
 
-ocm-agent 必须在 supervisor 下运行，因为 upgrade 动作以 "替换二进制 + 进程
+manage-agent 必须在 supervisor 下运行，因为 upgrade 动作以 "替换二进制 + 进程
 自退出 + supervisor 重拉" 的方式实现。仓库提供的 systemd unit：
 
 ```ini
-# /etc/systemd/system/ocm-agent.service （来自 scripts/ocm-agent.service）
+# /etc/systemd/system/manage-agent.service （来自 scripts/manage-agent.service）
 [Unit]
 Description=旧系统 Agent
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/opt/ocm-agent/ocm-agent -config /opt/ocm-agent/config.yaml
+ExecStart=/opt/manage-agent/manage-agent -config /opt/manage-agent/config.yaml
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
@@ -190,18 +190,18 @@ WantedBy=multi-user.target
 常用命令：
 
 ```bash
-systemctl status   ocm-agent          # 查看状态
-systemctl restart  ocm-agent          # 改配置后重启
-systemctl stop     ocm-agent          # 停止（uninstall 之外很少用）
-systemctl disable  ocm-agent          # 取消开机自启
-journalctl -u ocm-agent -f            # 跟随日志（log.output=stdout 时）
-journalctl -u ocm-agent --since "10min ago"
+systemctl status   manage-agent          # 查看状态
+systemctl restart  manage-agent          # 改配置后重启
+systemctl stop     manage-agent          # 停止（uninstall 之外很少用）
+systemctl disable  manage-agent          # 取消开机自启
+journalctl -u manage-agent -f            # 跟随日志（log.output=stdout 时）
+journalctl -u manage-agent --since "10min ago"
 ```
 
 ## 5. 日志与诊断
 
 - `log.output: stdout`（默认）：日志由 journald 接管，按上面命令查；
-- `log.output: /var/log/ocm-agent.log`：自行用 logrotate 轮转，仓库
+- `log.output: /var/log/manage-agent.log`：自行用 logrotate 轮转，仓库
   未强制提供样例（避免与发行版冲突）。
 
 关键日志字段（可 grep 定位）：
@@ -213,7 +213,7 @@ journalctl -u ocm-agent --since "10min ago"
 | `kind` | `upgrade / run_artifact` | 定位到具体执行器 |
 | `error_code` | `E_DOWNLOAD` | 在 `taskrunner/errors.go` 可查全量枚举 |
 
-典型健康日志序列：`starting ocm-agent` → `cgroup limits applied`
+典型健康日志序列：`starting manage-agent` → `cgroup limits applied`
 → `agent running agent_id=…` → 周期性 `heartbeat sent`。
 
 ## 6. 常见故障
@@ -232,7 +232,7 @@ journalctl -u ocm-agent --since "10min ago"
 **处理**：
 1. 确认 `data_dir/ca.crt` 是本集群 CA 的 PEM 证书；
 2. 已注册 agent：`data_dir/client.crt` 被误删后必须先
-   `systemctl stop ocm-agent && rm -rf /opt/ocm-agent/data/client.*`
+   `systemctl stop manage-agent && rm -rf /opt/manage-agent/data/client.*`
    让它走首次注册重新签发；
 3. Gateway 侧确认 CA 与 agent 一致。
 
@@ -247,7 +247,7 @@ journalctl -u ocm-agent --since "10min ago"
 **现象**：某业务 `Report()` 长时间无终态。
 **处理**：
 1. `grep task_id=<id>` 本地日志，定位会话 id；
-2. `sqlite3 /opt/ocm-agent/data/ongoing.db 'select * from ongoing_tasks'`
+2. `sqlite3 /opt/manage-agent/data/ongoing.db 'select * from ongoing_tasks'`
    看 state 停在哪一步；
 3. 确认是否超过 `large_data.session_timeout_sec`。
 
@@ -255,7 +255,7 @@ journalctl -u ocm-agent --since "10min ago"
 
 **现象**：日志 `cgroup apply failed`，但 agent 仍继续运行。
 **处理**：多数是 cgroup v2 环境 + `cgroup_path` 指了 v1 路径，或
-无权限创建。临时关闭 `cgroup.enabled`，或改为 `/sys/fs/cgroup/system.slice/ocm-agent`
+无权限创建。临时关闭 `cgroup.enabled`，或改为 `/sys/fs/cgroup/system.slice/manage-agent`
 （systemd 分片下）。
 
 逐项排查：
@@ -305,7 +305,7 @@ agent 层不提供"try fallback by uuid"的自动减级，防止隐藏白名单�
 
 任务平台下发 `kind=upgrade` 的 TASK_PUSH：agent 自行下载新二进制
 （走 Artifact 帧协议，见 `docs/pull-based-artifact-protocol.md`），
-MD5 校验通过后 `rename()` 替换 `/opt/ocm-agent/ocm-agent` 并 `exit(0)`，
+MD5 校验通过后 `rename()` 替换 `/opt/manage-agent/manage-agent` 并 `exit(0)`，
 systemd 立即拉起新进程。整个过程不需要登录目标机。
 
 上报终态在 task 平台的 `task_targets.result` 中可查，字段见
@@ -317,17 +317,17 @@ systemd 立即拉起新进程。整个过程不需要登录目标机。
 
 ```bash
 # 目标机
-sudo systemctl stop ocm-agent
+sudo systemctl stop manage-agent
 
 # 本地重新构建部署包后上传新的 tar.gz
-tar xzf ocm-agent-linux-amd64.tar.gz -C /tmp/ocm-agent-upgrade
-sudo cp /tmp/ocm-agent-upgrade/ocm-agent /opt/ocm-agent/
+tar xzf manage-agent-linux-amd64.tar.gz -C /tmp/manage-agent-upgrade
+sudo cp /tmp/manage-agent-upgrade/manage-agent /opt/manage-agent/
 # config.yaml 一般不动；若新版本新增字段，参考 §3 手动合并
 
-sudo systemctl start ocm-agent
+sudo systemctl start manage-agent
 ```
 
-**注意**：`/opt/ocm-agent/data/` 保留，`client.crt`、`ongoing.db` 不可丢失，
+**注意**：`/opt/manage-agent/data/` 保留，`client.crt`、`ongoing.db` 不可丢失，
 否则 agent_id 会作废重新注册。
 
 ## 8. 卸载
@@ -335,12 +335,12 @@ sudo systemctl start ocm-agent
 使用仓库提供的 `uninstall.sh`（`scripts/uninstall.sh`）：
 
 ```bash
-sudo /opt/ocm-agent/uninstall.sh    # 如未拷贝可直接用 tar 里的脚本
+sudo /opt/manage-agent/uninstall.sh    # 如未拷贝可直接用 tar 里的脚本
 # 脚本执行步骤：
-# 1) systemctl stop/disable ocm-agent
-# 2) rm /etc/systemd/system/ocm-agent.service + daemon-reload
-# 3) chattr -i /opt/ocm-agent/（去掉 protect 写保护）
-# 4) rm -rf /opt/ocm-agent/
+# 1) systemctl stop/disable manage-agent
+# 2) rm /etc/systemd/system/manage-agent.service + daemon-reload
+# 3) chattr -i /opt/manage-agent/（去掉 protect 写保护）
+# 4) rm -rf /opt/manage-agent/
 ```
 
 卸载后 Gateway 侧的 agent_id 将随心跳超时变为 OFFLINE；如需从
@@ -354,12 +354,12 @@ task-manager 清理注册记录，使用平台的下线接口。
 - hosts: agents
   become: yes
   vars:
-    pkg_local: ./bin/ocm-agent-linux-amd64.tar.gz
-    install_tmp: /tmp/ocm-agent-install
+    pkg_local: ./bin/manage-agent-linux-amd64.tar.gz
+    install_tmp: /tmp/manage-agent-install
   tasks:
-    - copy: { src: "{{ pkg_local }}", dest: /tmp/ocm-agent.tar.gz }
+    - copy: { src: "{{ pkg_local }}", dest: /tmp/manage-agent.tar.gz }
     - unarchive:
-        src: /tmp/ocm-agent.tar.gz
+        src: /tmp/manage-agent.tar.gz
         dest: "{{ install_tmp }}"
         remote_src: yes
         creates: "{{ install_tmp }}/install.sh"

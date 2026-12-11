@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package data
 
 import (
@@ -12,17 +9,17 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
-	datapb "gitee.com/OpenCloudOS/ocmanager/tms/proto/data"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
+	datapb "github.com/tuxbuddy/manage-agent/plugins/protocol/data"
 )
 
 const fragmentSize = 64 * 1024 // 64KB
 
 // ErrLargeReporterNotConfigured 在调用方传入大于 fragmentSize 的载荷
 // 但未通过 SetLargeReporter 接入 LargeReporter 时由 Report 返回。
-// 这是一个程序员错误：cmd/ocm-agent/main.go 必须调用 SetLargeReporter，
+// 这是一个程序员错误：cmd/manage-agent/main.go 必须调用 SetLargeReporter，
 // 或者接受超尺寸载荷会被拒绝的事实。
 var ErrLargeReporterNotConfigured = errors.New("large-data path not configured, call SetLargeReporter")
 

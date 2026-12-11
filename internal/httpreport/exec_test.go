@@ -57,7 +57,7 @@ func TestExecuteCommandTruncatesOutput(t *testing.T) {
 
 // 宿主机模式只断言启动参数：真正的 chroot 需要 root，测试环境跑不了。
 func TestBuildCommandSpecHostRoot(t *testing.T) {
-	spec := buildCommandSpec(" /host ", "/opt/ocm-agent/data", "df -h")
+	spec := buildCommandSpec(" /host ", "/opt/manage-agent/data", "df -h")
 	if spec.Name != "chroot" {
 		t.Fatalf("name = %q", spec.Name)
 	}

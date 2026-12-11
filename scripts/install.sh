@@ -1,8 +1,8 @@
 #!/bin/bash
-# OCM Agent install script
+# Manage Agent install script
 set -e
 
-INSTALL_DIR="/opt/ocm-agent"
+INSTALL_DIR="/opt/manage-agent"
 
 # --- Pre-flight checks ---
 if [ "$(id -u)" -ne 0 ]; then
@@ -10,8 +10,8 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-if [ ! -f "ocm-agent" ]; then
-    echo "ERROR: ocm-agent binary not found in current directory." >&2
+if [ ! -f "manage-agent" ]; then
+    echo "ERROR: manage-agent binary not found in current directory." >&2
     echo "  Please run this script from the extracted package directory." >&2
     exit 1
 fi
@@ -69,11 +69,11 @@ if grep -q 'gateway:8989' config.yaml 2>/dev/null; then
 fi
 
 # --- Install ---
-echo "Installing OCM Agent to $INSTALL_DIR..."
+echo "Installing Manage Agent to $INSTALL_DIR..."
 
 mkdir -p "$INSTALL_DIR/data"
-cp ocm-agent "$INSTALL_DIR/"
-chmod +x "$INSTALL_DIR/ocm-agent"
+cp manage-agent "$INSTALL_DIR/"
+chmod +x "$INSTALL_DIR/manage-agent"
 cp config.yaml "$INSTALL_DIR/"
 
 # Optional files: plugins, ca.crt
@@ -86,21 +86,21 @@ if [ -f "ca.crt" ]; then
 else
     echo ""
     echo "  ⚠  ca.crt 不存在。Agent 启动时将无法验证 Gateway 证书。"
-    echo "     请从控制平面拷贝 /data/ocm/ca/ca.crt 到 $INSTALL_DIR/data/"
+    echo "     请从控制平面拷贝 /data/manage/ca/ca.crt 到 $INSTALL_DIR/data/"
     echo ""
 fi
 
 # Install systemd service.
-if [ ! -f "ocm-agent.service" ]; then
-    echo "ERROR: ocm-agent.service not found in current directory." >&2
+if [ ! -f "manage-agent.service" ]; then
+    echo "ERROR: manage-agent.service not found in current directory." >&2
     exit 1
 fi
-cp ocm-agent.service /etc/systemd/system/
+cp manage-agent.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable ocm-agent
-systemctl start ocm-agent
+systemctl enable manage-agent
+systemctl start manage-agent
 
 echo ""
-echo "OCM Agent installed and started."
-echo "  Check status:  systemctl status ocm-agent"
-echo "  View logs:     journalctl -u ocm-agent -f"
+echo "Manage Agent installed and started."
+echo "  Check status:  systemctl status manage-agent"
+echo "  View logs:     journalctl -u manage-agent -f"

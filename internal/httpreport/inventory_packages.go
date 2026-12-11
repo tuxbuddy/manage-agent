@@ -3,6 +3,9 @@ package httpreport
 import (
 	"bufio"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -10,25 +13,107 @@ import (
 //
 // 为什么需要：k8s 部署下 agent 跑在 alpine 容器里，容器只有 apk，没有 rpm/dpkg-query，
 // 原来的 collectPackages 直接返回 nil，控制台「软件包」页恒为「共 0 个包」（真实缺陷）。
-// 宿主根可通过 OCM_HOST_ROOT 访问，Ubuntu/Debian 的已安装清单就是 /var/lib/dpkg/status。
-//
-// RPM 系主机暂不支持：rpmdb 是 sqlite / BerkeleyDB 二进制，需要 rpm 库解析头部，
-// 不在镜像里硬啃二进制格式；取不到就返回 false，让上层保持「0 个包」而不是编造数据。
+// 宿主根可通过 OCM_HOST_ROOT 访问：
+//   - Debian 系直接解析 /var/lib/dpkg/status；
+//   - RPM 系（Kylin/CentOS/Rocky）容器里没有 rpm，chroot 进宿主根执行 rpm -qa 后解析。
 func collectHostPackages() ([]InventoryPackage, bool) {
-	data, err := os.ReadFile(hostPath("var", "lib", "dpkg", "status"))
+	if data, err := os.ReadFile(hostPath("var", "lib", "dpkg", "status")); err == nil {
+		if packages := parseDpkgStatus(string(data)); len(packages) > 0 {
+			return packages, true
+		}
+	}
+	if packages, ok := collectRPMViaHost(); ok {
+		return packages, true
+	}
+	return nil, false
+}
+
+// collectRPMViaHost 在宿主根里执行 rpm -qa 获取已安装包。
+//
+// 容器是 alpine，没有 rpm 二进制，也无法直接解析 BerkeleyDB 版 rpmdb
+// （Kylin V10 的 /var/lib/rpm 是 Basenames/Packages 那套 BDB 文件），
+// 所以借用宿主自己的 rpm：chroot 进去执行，输出按行解析。
+func collectRPMViaHost() ([]InventoryPackage, bool) {
+	root := hostRootEnv()
+	if root == "" {
+		return nil, false
+	}
+	bin := "/usr/bin/rpm"
+	if !pathExists(filepath.Join(root, "usr", "bin", "rpm")) {
+		if pathExists(filepath.Join(root, "bin", "rpm")) {
+			bin = "/bin/rpm"
+		} else {
+			return nil, false
+		}
+	}
+	cmd := exec.Command("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, false
 	}
-	packages := parseDpkgStatus(string(data))
+	packages := parsePackageLines(string(out), "rpm", true)
 	if len(packages) == 0 {
 		return nil, false
 	}
 	return packages, true
 }
 
-// parseDpkgStatus 解析 dpkg 的 status 文件（RFC822 风格 stanza，空行分隔）。
-// 只保留 Status 形如 "install ok installed" 的包：config-files / deinstall 等状态
-// 在系统上并不存在可用文件，列出来会误导。
+// collectPatches 采集补丁清单。
+//
+// RPM 系没有统一的「补丁」概念：离线环境里 dnf updateinfo 常常没有元数据，
+// 所以这里取内核相关包（kernel / kernel-core / kernel-modules …）作为内核更新记录，
+// 一行对应一个已安装的内核包：Kernel=版本号，Name=包名，Status=installed。
+// Debian 系暂不提供（dpkg 侧没有等价的离线补丁源），保持为空而不是编数据。
+func collectPatches() []InventoryPatch {
+	root := hostRootEnv()
+	if root == "" {
+		return nil
+	}
+	bin := "/usr/bin/rpm"
+	if !pathExists(filepath.Join(root, "usr", "bin", "rpm")) {
+		if pathExists(filepath.Join(root, "bin", "rpm")) {
+			bin = "/bin/rpm"
+		} else {
+			return nil
+		}
+	}
+	cmd := exec.Command("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	patches := make([]InventoryPatch, 0, 16)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		if !strings.HasPrefix(name, "kernel") {
+			continue
+		}
+		if strings.HasSuffix(name, "-headers") || strings.HasSuffix(name, "-devel") {
+			continue
+		}
+		patches = append(patches, InventoryPatch{
+			Kernel: strings.TrimSpace(parts[1]),
+			Name:   name,
+			Status: "installed",
+		})
+	}
+	sort.Slice(patches, func(i, j int) bool {
+		if patches[i].Kernel != patches[j].Kernel {
+			return patches[i].Kernel < patches[j].Kernel
+		}
+		return patches[i].Name < patches[j].Name
+	})
+	return patches
+}
+
 func parseDpkgStatus(raw string) []InventoryPackage {
 	packages := make([]InventoryPackage, 0, 1024)
 	var name, version, arch string

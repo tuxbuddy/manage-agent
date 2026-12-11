@@ -30,7 +30,7 @@ type CommandExecution struct {
 
 // 宿主机执行模式使用的 shell 与 PATH。
 //
-// 不能沿用容器的 PATH：里面首位是 /opt/ocm-agent/bin（chroot 包装脚本），
+// 不能沿用容器的 PATH：里面首位是 /opt/manage-agent/bin（chroot 包装脚本），
 // 切到宿主机根后该目录依然存在，脚本会再次 chroot /host，而 /host 在新根里并不存在。
 const (
 	hostShell    = "/bin/sh"

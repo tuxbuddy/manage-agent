@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command
 
 // SwapOsExitForTest 仅用于测试：把 restart.go 中的包级 osExit 替换为传入函数，

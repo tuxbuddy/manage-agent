@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package tuxbuddy.command;
+
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/command";
+
+// ConfigMode selects how configuration is delivered to the agent.
+enum ConfigMode {
+  CONFIG_MODE_UNSPECIFIED = 0;
+  // INLINE: config bytes are embedded directly in the frame payload.
+  // Used when config_bytes size <= 16 KB.
+  CONFIG_MODE_INLINE = 1;
+  // REFERENCE: config bytes are stored as a blob; agent must fetch via FileSvc.
+  // Used when config size > 16 KB.
+  CONFIG_MODE_REFERENCE = 2;
+}
+
+// AckStatus indicates whether an agent successfully executed a command.
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  ACK_STATUS_SUCCESS = 1;
+  ACK_STATUS_FAILED = 2;
+}
+
+// CmdUpgradePayload is carried in a frame with Type=0x20 (CMD_UPGRADE).
+// Sent by Gateway to instruct an agent to download and install a new binary.
+message CmdUpgradePayload {
+  string task_id = 1;
+  string artifact_id = 2;
+  string target_version = 3;
+  // URL the agent uses to download the upgrade package via FileSvc.
+  string download_url = 4;
+  // MD5 hex digest of the expected package content (case-insensitive).
+  string md5 = 5;
+}
+
+// CmdConfigPushPayload is carried in a frame with Type=0x21 (CMD_CONFIG_PUSH).
+// Supports two delivery modes: inline (embed bytes) and reference (fetch by md5).
+message CmdConfigPushPayload {
+  string task_id = 1;
+  ConfigMode mode = 2;
+  // Populated iff mode == CONFIG_MODE_INLINE.
+  bytes config_bytes = 3;
+  // Populated iff mode == CONFIG_MODE_REFERENCE.
+  string config_md5 = 4;
+  // Optional download URL when mode == CONFIG_MODE_REFERENCE.
+  string download_url = 5;
+}
+
+// CmdConfigFetchPayload is carried in a frame with Type=0x22 (CMD_CONFIG_FETCH).
+// Sent by Gateway to ask the agent to report its current effective configuration.
+message CmdConfigFetchPayload {
+  string task_id = 1;
+}
+
+// CmdRestartPayload is carried in a frame with Type=0x23 (CMD_RESTART).
+// Sent by Gateway to instruct the agent to restart its process.
+message CmdRestartPayload {
+  string task_id = 1;
+  // Optional human-readable reason, up to 256 bytes.
+  string reason = 2;
+}
+
+// CmdAckPayload is carried in a frame with Type=0x2F (CMD_ACK).
+// Sent by agent to acknowledge any CMD_* command (0x20-0x23). Result bytes
+// carry command-specific data (for example, CMD_CONFIG_FETCH places the
+// current configuration bytes in result).
+message CmdAckPayload {
+  string task_id = 1;
+  AckStatus status = 2;
+  int32 error_code = 3;
+  string error_message = 4;
+  bytes result = 5;
+}

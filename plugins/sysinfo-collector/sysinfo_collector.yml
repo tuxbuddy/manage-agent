@@ -1,6 +1,6 @@
 name: sysinfo_collector
 cron: "R(0-59) R(0-59) R(0-23) * * ?"
-exec_path: /opt/ocm-agent/plugins/sysinfo_collector/sysinfo_collector
+exec_path: /opt/manage-agent/plugins/sysinfo_collector/sysinfo_collector
 args:
 timeout: 240
 enable: true

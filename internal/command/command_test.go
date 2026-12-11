@@ -1,13 +1,10 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command
 
 import (
 	"errors"
 	"sync"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 )
 
 // fakeFW 是一个内存 FrameWriter，按发送顺序记录帧。所有 handler 测试共用。

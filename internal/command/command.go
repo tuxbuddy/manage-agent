@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package command 实现 agent 侧 CMD_*（0x20-0x23）入站帧的处理器：
 // upgrade / config-push / config-fetch / restart。每个处理器都遵循同一约定：
 //
@@ -19,8 +16,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
 
 // FrameWriter 是 command 包向 gateway 写帧的最小接口。生产环境中由

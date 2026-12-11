@@ -1,0 +1,142 @@
+syntax = "proto3";
+package tuxbuddy.agent;
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/agent";
+
+import "agent/plugin.proto";
+
+// HeartbeatRequest 心跳 无数据
+message HeartbeatRequest {
+}
+
+// HeartbeatResponse 心跳 无数据
+message HeartbeatResponse {
+}
+
+// AccessAuthRequest agent接入认证
+message AccessAuthRequest {
+  string ip = 1; // IP address
+  string agent_id = 2; // client machine uuid
+}
+
+// AccessAuthResponse agent接入认证
+message AccessAuthResponse {
+}
+
+// PushPluginDataResponse 推送插件数据
+message PushPluginDataResponse {
+}
+
+// PullPluginDataRequest 拉取插件数据
+message PullPluginDataRequest {
+  string plugin_name = 1;
+}
+
+// PullPluginDataResponse 拉取插件数据
+message PullPluginDataResponse {
+}
+
+// InstallAgentRequest 安装 agent
+message InstallAgentRequest {
+  string uri = 1; // 下载路径
+}
+
+// InstallAgentResponse 安装 agent
+message InstallAgentResponse {
+}
+
+// UpdateAgentRequest Update agent
+message UpdateAgentRequest {
+  string uri = 1; // 下载路径
+}
+
+// UpdateAgentResponse Update agent
+message UpdateAgentResponse {
+}
+
+// UninstallAgentRequest Uninstall agent
+message UninstallAgentRequest {
+}
+
+// UninstallAgentResponse Uninstall agent
+message UninstallAgentResponse {
+}
+
+// UpdateAgentConfigRequest Update agent config
+message UpdateAgentConfigRequest {
+  string uri = 1; // 下载路径
+}
+
+// UpdateAgentConfigResponse Update agent config
+message UpdateAgentConfigResponse {
+}
+
+// InstallPluginRequest 安装 agent plugin
+message InstallPluginRequest {
+  string uri = 1; // 下载路径
+  string plugin_name = 2;
+}
+
+// InstallPluginResponse 安装 agent plugin
+message InstallPluginResponse {
+}
+
+// UpdatePluginRequest Update agent plugin
+message UpdatePluginRequest {
+  string uri = 1; // 下载路径
+  string plugin_name = 2;
+}
+
+// UpdatePluginResponse Update agent plugin
+message UpdatePluginResponse {
+}
+
+// UninstallPluginRequest Uninstall agent plugin
+message UninstallPluginRequest {
+  string plugin_name = 1;
+}
+
+// UninstallPluginResponse Uninstall agent plugin
+message UninstallPluginResponse {
+}
+
+// UpdatePluginConfigRequest Update agent plugin config
+message UpdatePluginConfigRequest {
+  string uri = 1; // 下载路径
+  string plugin_name = 2;
+}
+
+// UpdatePluginConfigResponse Update agent plugin config
+message UpdatePluginConfigResponse {
+}
+
+// SendTaskRequest task
+message SendTaskRequest {
+  string uri = 1; // 下载路径
+  string task_name = 2;
+  string task_id = 3;
+}
+
+// TaskStatus 任务状态
+enum TaskStatus {
+  UnspecifiedTaskStatus = 0;
+  Pending = 1; // 接收待处理中
+  Running = 2; // 运行中
+  Finished = 3; // 结束
+}
+
+// SendTaskResponse task
+message SendTaskResponse {
+  string task_id = 1;
+  TaskStatus status = 2;
+}
+
+// StopTaskRequest task
+message StopTaskRequest {
+  string task_id = 1;
+}
+
+// StopTaskResponse task
+message StopTaskResponse {
+  string task_id = 1;
+}
+

@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 	"time"
 )

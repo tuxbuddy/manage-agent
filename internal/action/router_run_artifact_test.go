@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package action
 
 import (
@@ -13,7 +10,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 

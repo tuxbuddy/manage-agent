@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command_test
 
 import (
@@ -12,10 +9,10 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
 	"github.com/tuxbuddy/manage-agent/internal/command"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
 
 // integFW 是与 _test.go 中 fakeFW 等价的内存桩；这里声明为黑盒包测，

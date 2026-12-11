@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package upgrade 实现 agent 端的自升级通道。
 //
 // ArtifactClient 封装 Artifact 帧协议（0x30-0x3F，参见
@@ -25,9 +22,9 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	filepb "gitee.com/OpenCloudOS/ocmanager/tms/proto/file"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	filepb "github.com/tuxbuddy/manage-agent/plugins/protocol/file"
 )
 
 // ChunkSize 是每次 ArtifactChunkReq 请求的字节数。

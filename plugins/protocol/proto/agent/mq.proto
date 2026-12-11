@@ -1,0 +1,22 @@
+syntax = "proto3";
+package tuxbuddy.agent;
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/agent";
+
+import "agent/plugin.proto";
+
+// AgentPluginDataPush 通道转发消息
+message AgentPluginDataPush {
+  string agent_ip = 1; // agent ip 在 payload
+  string agent_id = 2; // tms agent id
+  int64 server_ts = 3; // server timestamp seconds
+  bytes payload = 11; // request payload
+}
+
+// TmsPluginDataPush manage-agent 上报到 Kafka 的消息格式（与 oc-tms data.proto 对齐）
+message TmsPluginDataPush {
+  string agent_id = 1;   // agent 唯一标识（SN 或 UUID）
+  int64 server_ts = 2;   // 服务端时间戳（秒）
+  bytes payload = 3;     // zlib 压缩的插件数据
+  bool is_key = 4;       // 是否是关键包
+  string agent_ip = 5;   // agent IP 地址
+}

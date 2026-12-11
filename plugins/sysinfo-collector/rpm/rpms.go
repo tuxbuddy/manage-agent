@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"time"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // getRpmPackages 调用 `rpm -qa` 通过自定义 queryformat 输出 RPM 包列表，

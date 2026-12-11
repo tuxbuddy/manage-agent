@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // getNet 枚举 /sys/class/net/ 下的所有网口并采集其 MAC、IP、

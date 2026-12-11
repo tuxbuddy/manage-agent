@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package filepull
 
 // DefaultChunkSize 是单次 CHUNK_PUT 载荷的字节数。

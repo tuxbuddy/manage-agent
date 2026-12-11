@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package fingerprint 负责在 agent 首次注册时探测本机"身份指纹"：
 // 从本机网卡列表中按 "PreferIface → RFC1918/CGNAT 内网优先 → 任意 UP 网卡
 // 兜底" 的瀑布式优先级挑一张网卡，并从同一张网卡上取出 (IPv4, MAC)；

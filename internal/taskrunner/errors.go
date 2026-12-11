@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package taskrunner
 
 // 错误码 taxonomy。字符串被 task-manager 的 TaskReport 消费者直接

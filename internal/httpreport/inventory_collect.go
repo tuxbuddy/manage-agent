@@ -28,6 +28,9 @@ func CollectInventory(dataDir string, plugins PluginController) Inventory {
 	if packages, ok := collectPackages(); ok {
 		inventory.Packages = packages
 	}
+	if patches := collectPatches(); len(patches) > 0 {
+		inventory.Patches = patches
+	}
 	inventory.SystemArgs = collectSystemArgs()
 	inventory.Plugins = collectPluginInventory(dataDir, plugins)
 	// 主机资产四类：用户 / 网卡 / 磁盘 / PCI（原版主机详情页签的数据来源）。

@@ -1,6 +1,6 @@
 name: os_monitor
 cron: "*/6 * * * *"
-exec_path: /opt/ocm-agent/plugins/os_monitor/os_monitor
+exec_path: /opt/manage-agent/plugins/os_monitor/os_monitor
 args:
 timeout: -1
 version: v1.0.0

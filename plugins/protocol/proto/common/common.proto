@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package tuxbuddy.common;
+
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/common";
+
+// AgentIdentity contains the identity information of an agent.
+message AgentIdentity {
+  uint64 agent_id = 1;
+  string agent_ip = 2;
+  string agent_mac = 3;
+}
+
+// AgentInfo contains the registration information of an agent.
+message AgentInfo {
+  string uuid = 1;
+  string ip = 2;
+  string mac = 3;
+}
+
+// TaskAction represents a single action in a task primitive.
+message TaskAction {
+  ActionType type = 1;
+  string file_name = 2;
+  string file_md5 = 3;
+  string command = 4;
+  map<string, string> params = 5;
+}
+
+// ActionType defines the types of task actions.
+enum ActionType {
+  ACTION_UNKNOWN = 0;
+  ACTION_DOWNLOAD = 1;
+  ACTION_EXECUTE = 2;
+  ACTION_UPLOAD = 3;
+}
+
+// TaskStatus defines the lifecycle states of a task.
+enum TaskStatus {
+  TASK_UNKNOWN = 0;
+  TASK_PENDING = 1;
+  TASK_DEPLOYED = 2;
+  TASK_RUNNING = 3;
+  TASK_SUCCESS = 4;
+  TASK_FAILED = 5;
+}
+
+// HeartbeatState defines the three-level heartbeat state.
+enum HeartbeatState {
+  STATE_UNKNOWN = 0;
+  STATE_ONLINE = 1;
+  STATE_SUSPECT = 2;
+  STATE_OFFLINE = 3;
+}
+
+// ErrorInfo contains error details for error responses.
+message ErrorInfo {
+  int32 code = 1;
+  string message = 2;
+}

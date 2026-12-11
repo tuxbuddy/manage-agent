@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package main
 
 import (
@@ -21,8 +18,6 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/version"
 	"github.com/tuxbuddy/manage-agent/internal/action"
 	"github.com/tuxbuddy/manage-agent/internal/agentlog"
 	"github.com/tuxbuddy/manage-agent/internal/cgroup"
@@ -35,13 +30,15 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/httpreport"
 	"github.com/tuxbuddy/manage-agent/internal/identity"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/register"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-agent/internal/version"
 )
 
 const (
-	BasePath       = "/opt/ocm-agent"
+	BasePath       = "/opt/manage-agent"
 	VarPath        = BasePath + "/var"
 	UnixSocketPath = VarPath + "/chan.sock"
 )
@@ -68,7 +65,7 @@ func initFolders(paths ...string) error {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintf(os.Stderr, "ocm-agent: %v\n", err)
+		fmt.Fprintf(os.Stderr, "manage-agent: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -82,13 +79,13 @@ func run() error {
 		fmt.Printf("init folder failed, error: %v\n", err)
 	}
 
-	configPath := flag.String("config", "/opt/ocm-agent/config.yaml", "path to config file")
+	configPath := flag.String("config", "/opt/manage-agent/config.yaml", "path to config file")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	showShortVersion := flag.Bool("v", false, "show short version and exit")
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("ocm-agent", version.String())
+		fmt.Println("manage-agent", version.String())
 		os.Exit(0)
 	}
 
@@ -109,7 +106,7 @@ func run() error {
 	})
 	defer agentlog.Sync()
 
-	log.Info("starting ocm-agent", "version", version.String())
+	log.Info("starting manage-agent", "version", version.String())
 
 	// cgroup 资源限制
 	if cfg.CGroup.Enabled {

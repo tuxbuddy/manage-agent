@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command
 
 import (
@@ -10,9 +7,9 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
 	"github.com/tuxbuddy/manage-agent/internal/agentlog"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
 
 // osExit 在生产中等价于 os.Exit；测试时可被覆盖以观察 RESTART 路径而不真退进程。

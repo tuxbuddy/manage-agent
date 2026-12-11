@@ -1,11 +1,11 @@
 ---
-title: ocm-agent 实施记录
+title: manage-agent 实施记录
 status: implemented
 ---
 
-# ocm-agent 实施记录
+# manage-agent 实施记录
 
-本文档记录 ocm-agent 当前代码落地形态，作为二次开发与排障的快速索引。
+本文档记录 manage-agent 当前代码落地形态，作为二次开发与排障的快速索引。
 完整设计决策见 `docs/TMS开源方案.md` 与 `docs/architecture.md`；本文只讲
 "代码现在长什么样、怎么跑起来、出事去哪里看"。
 
@@ -13,12 +13,12 @@ status: implemented
 
 ## 1. 代码结构
 
-ocm-agent 是一个单二进制进程，入口在 `agent/cmd/ocm-agent/main.go`，
+manage-agent 是一个单二进制进程，入口在 `agent/cmd/manage-agent/main.go`，
 业务逻辑全部收敛在 `agent/internal/` 下。每个子包聚焦一个职责：
 
 ```
 agent/
-├── cmd/ocm-agent/            # 进程入口（main.go）
+├── cmd/manage-agent/            # 进程入口（main.go）
 ├── config.yaml.example       # 配置示例（gateway 地址 / mTLS 证书路径 / 心跳周期）
 ├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
 ├── internal/
@@ -41,7 +41,7 @@ agent/
 ├── scripts/
 │   ├── build-tar.sh          # 打包离线安装包
 │   ├── install.sh            # 一键安装
-│   ├── ocm-agent.service     # systemd unit
+│   ├── manage-agent.service     # systemd unit
 │   └── uninstall.sh          # 一键卸载
 └── docs/
     ├── agent-v3.md           # 架构与运行时模型
@@ -55,7 +55,7 @@ agent/
 
 1. 解析 `-config` 参数 → `config.Load()` 读 YAML 合并默认值；
 2. `agentlog.Init()` 初始化 zap logger；
-3. `protect.Protect(/opt/ocm-agent)` 给安装目录加 `chattr +i`；
+3. `protect.Protect(/opt/manage-agent)` 给安装目录加 `chattr +i`；
 4. 若 `cgroup.enabled=true`，`cgroup.Apply()` 写入 cpu/memory 配额；
 5. `connector.New()` 构造 TCP+mTLS 客户端；`NewReconnector()` 接管断连重连；
 6. 若本机还没客户端证书（首次上线），`register.Execute()` 交换 CSR
@@ -71,7 +71,7 @@ agent/
 
 ```mermaid
 sequenceDiagram
-    participant A as ocm-agent
+    participant A as manage-agent
     participant G as gateway
     A->>G: TCP 连接（含 mTLS 握手 / 首次注册走普通 TLS + CSR）
     G-->>A: TLS 握手完成
@@ -118,14 +118,14 @@ gateway → agent 的任务入口是 `TASK_PUSH` 帧，payload 是 `action.Envel
 
 ## 5. 本地持久化
 
-ocm-agent 在 `data_dir`（默认 `/opt/ocm-agent/data`）下维护三类数据：
+manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护三类数据：
 
 | 路径 | 用途 | 清理策略 |
 |---|---|---|
 | `data_dir/ca.crt` | Gateway CA，首次注册前由安装包预置 | 升级保留 |
 | `data_dir/client.crt` `data_dir/client.key` | 注册返回的客户端证书，用于后续 mTLS | 生命周期与 agent_id 绑定 |
 | `data_dir/ongoing.db` | 大数据上报的分片会话状态（SQLite WAL） | 进程启动时 `Resume()`；会话自然终结或 TTL 过期后自动清理 |
-| `/var/lib/ocm-agent/tasks/<task_id>/work/` | `run_artifact` 解压目录 | 任务终态后由 `taskrunner.cleaner` 异步回收 |
+| `/var/lib/manage-agent/tasks/<task_id>/work/` | `run_artifact` 解压目录 | 任务终态后由 `taskrunner.cleaner` 异步回收 |
 
 ## 6. 配置要点
 
@@ -144,7 +144,7 @@ ocm-agent 在 `data_dir`（默认 `/opt/ocm-agent/data`）下维护三类数据�
 
 ## 7. 观测与诊断
 
-ocm-agent 使用 zap 结构化日志，关键字段固定命名便于 grep：
+manage-agent 使用 zap 结构化日志，关键字段固定命名便于 grep：
 
 | 字段 | 语义 | 典型来源 |
 |---|---|---|

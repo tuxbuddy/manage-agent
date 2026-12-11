@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package tuxbuddy.task;
+
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/task";
+
+// KafkaRef 定位一条被写入消息队列的大结果（用于 >64KB 的结果溢出场景）。
+message KafkaRef {
+  string topic = 1;
+  int32 partition = 2;
+  int64 offset = 3;
+  // 可选。数据代理侧的去重标识。
+  string data_id = 4;
+}
+
+// CmdAckPayload 是 agent 对 Gateway 下发命令（CMD_* 帧）的回执载荷，
+// 承载在 Type=0x2F 帧的 payload 中。Gateway 只透传该字节流，
+// 由任务服务解码。
+message CmdAckPayload {
+  string task_id = 1;
+  bool success = 2;
+  int32 error_code = 3;
+  string error_message = 4;
+  // 命令相关的附加结果（例如 CONFIG_FETCH 的配置字节）。
+  bytes result = 5;
+  // 可选。结果超过 64KB 时经数据代理溢出到消息队列，此时 result 应为空。
+  KafkaRef kafka_ref = 6;
+}

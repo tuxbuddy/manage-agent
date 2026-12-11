@@ -1,7 +1,7 @@
 package task
 
 import (
-	"gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"time"
 )
 

@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package data —— 把大数据拉取协议的恢复状态持久化到 SQLite 中。
 //
 // ongoing_tasks 表每行记录一个进行中的大数据会话。Agent 启动时，

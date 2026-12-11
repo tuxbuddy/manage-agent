@@ -1,0 +1,57 @@
+syntax = "proto3";
+package tuxbuddy.agent;
+option go_package = "github.com/tuxbuddy/manage-agent/plugins/protocol/agent";
+
+//  PluginData
+//  +------------+
+//  |name        |
+//  |version     |
+//  |secret      |
+//  |data_type   |     +------------------------------------+
+//  |data        |---> |MetricsData, TracesData, ...        |
+//  +------------+     +------------------------------------+
+
+// PluginData 采集的数据编码字节流发送的数据 agent填充在payload
+// 需要告诉agent是什么插件，数据内容类型
+message PluginData {
+  // 插件名称
+  string name = 1;
+  string version = 2;
+  // 可选的, 插件秘钥 agent校验
+  string secret = 3;
+  // 可选的, 扩展属性 ：每个采集插件根据业务需要，可以选填 ip os_name kernel arch 等字段
+  map<string, string> attr = 4;
+  // 机器ip 从map attr[ip]单独转移出来定义一个属性
+  string ip = 5;
+  // 数据内容类型
+  DataType data_type = 10;
+  // 支持多个，采集数据编码字节流 如：MetricsData, LogEntry ...
+  repeated bytes data = 11;
+}
+
+// DataType 数据内容类型
+enum DataType {
+  UnspecifiedDataType = 0;
+  // OCManager Metrics proto
+  TMMetricsType = 1;
+  // OCManager Traces proto
+  TMTracesType = 2;
+  // OCManager Logs proto
+  TMLogsType = 3;
+  // OCManager Metrics json
+  TMMetricsJsonType = 4;
+  // 透传字节流类型 bytes
+  TMByteType = 5;
+  // 时序数据二进制串类型
+  TMTsByteType = 10;
+  // 时序数据指标类型
+  TMTsMetricType = 11;
+  // OpenTelemetry Protocol (OTLP) Metrics
+  OTLPMetricsType = 21;
+  // OpenTelemetry Protocol (OTLP) Traces
+  OTLPTracesType = 22;
+  // OpenTelemetry Protocol (OTLP) Logs
+  OTLPLogsType = 23;
+  // Prometheus Metrics
+  PrometheusMetricsType = 30;
+}

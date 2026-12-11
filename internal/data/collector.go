@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package data
 
 import (
@@ -144,7 +141,7 @@ func (c *Collector) buildPayload() ([]byte, error) {
 	sample := map[string]any{
 		"agent_id":    c.agentID,
 		"sampled_at":  time.Now().UnixMilli(),
-		"schema":      "ocm.builtin.placeholder.v1",
+		"schema":      "manage.builtin.placeholder.v1",
 		"description": "builtin collector placeholder sample",
 	}
 	body, err := json.Marshal(sample)

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/hardware"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
@@ -54,9 +54,9 @@ func splitMetricGroup(group *pb.MetricGroup, size int) []*pb.MetricGroup {
 }
 
 // main 是 sysinfo_collector 插件的入口：
-// 1) 顺序采集基础信息、内核模块、用户、硬件、系统参数、systemd、已安装软件包、日志；
-// 2) 按 MetricGroup 逐组上报（软件包列表按固定条数分片），
-//    避免单条消息超过 SDK 200KB 上限导致整份报告被丢弃。
+//  1. 顺序采集基础信息、内核模块、用户、硬件、系统参数、systemd、已安装软件包、日志；
+//  2. 按 MetricGroup 逐组上报（软件包列表按固定条数分片），
+//     避免单条消息超过 SDK 200KB 上限导致整份报告被丢弃。
 func main() {
 	// 识别操作系统家族：后续据此选择软件包查询命令与软件源配置
 	info := osinfo.Detect()

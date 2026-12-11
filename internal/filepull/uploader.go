@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package filepull 实现 agent 端的文件拉取（上传）通道。
 //
 // 本包与下载侧的 upgrade.ArtifactClient 是一对：两者共用同一条
@@ -29,9 +26,9 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	filepb "gitee.com/OpenCloudOS/ocmanager/tms/proto/file"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	filepb "github.com/tuxbuddy/manage-agent/plugins/protocol/file"
 )
 
 // DefaultRequestTimeout 是单个上传帧往返的耗时上限。

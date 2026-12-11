@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package taskrunner
 
 import (
@@ -19,7 +16,7 @@ import (
 )
 
 // DownloadFunc 是 runner 所需的"拉取 artifact 字节流"抽象。生产环境
-// 实现在 cmd/ocm-agent/main.go 把 upgrade.ArtifactClient.DownloadChunks
+// 实现在 cmd/manage-agent/main.go 把 upgrade.ArtifactClient.DownloadChunks
 // 适配进来（见该处装配点的 adapter）。
 type DownloadFunc func(ctx context.Context, md5, artifactID string, w io.Writer) error
 
@@ -47,7 +44,7 @@ func NewRunner(cfg Config, log logx.Logger) (*Runner, error) {
 		return nil, errors.New("taskrunner: Reporter is required")
 	}
 	if cfg.TasksDir == "" {
-		cfg.TasksDir = "/var/lib/ocm-agent/tasks"
+		cfg.TasksDir = "/var/lib/manage-agent/tasks"
 	}
 	if cfg.WorkDirTTL <= 0 {
 		cfg.WorkDirTTL = 24 * time.Hour

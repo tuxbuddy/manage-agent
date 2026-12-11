@@ -3,13 +3,13 @@ gateway_addrs:
 
 heartbeat_interval_sec: 60
 
-data_dir: /opt/ocm-agent/data
-plugins_conf_dir: /opt/ocm-agent/plugin-conf
+data_dir: /opt/manage-agent/data
+plugins_conf_dir: /opt/manage-agent/plugin-conf
 cgroup:
   enabled: false
   cpu_percent: 50
   memory_mb: 256
-  cgroup_path: /sys/fs/cgroup/ocm-agent
+  cgroup_path: /sys/fs/cgroup/manage-agent
 
 log:
   level: info
@@ -69,7 +69,7 @@ control_plane:
   allow_package_install: false
   allow_plugin_management: false
   # 插件数据 Unix socket（与插件 SDK 默认路径一致）；HTTP 模式下由 agent 监听
-  plugin_socket: "/opt/ocm-agent/var/chan.sock"
+  plugin_socket: "/opt/manage-agent/var/chan.sock"
   # 指标 / 清单
   enable_metrics: false
   metrics_interval_sec: 60

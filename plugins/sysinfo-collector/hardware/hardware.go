@@ -2,7 +2,7 @@
 package hardware
 
 import (
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // GetHardwares 获取所有硬件信息指标

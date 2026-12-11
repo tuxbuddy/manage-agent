@@ -3,3 +3,6 @@
 /bin/
 /data/
 /plugins/sample/sample
+
+# 本地构建产物（go build ./cmd/... 产物，21MB）
+/manage-agent

@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package cgroup
 
 import (
@@ -59,7 +56,7 @@ func TestCgroupV1MountPoint(t *testing.T) {
 func TestV1CgroupDir_MountPointMissing(t *testing.T) {
 	root := t.TempDir()
 
-	dir, err := v1CgroupDir(filepath.Join(root, "cpu"), "ocm-agent")
+	dir, err := v1CgroupDir(filepath.Join(root, "cpu"), "manage-agent")
 	if err == nil {
 		t.Fatalf("v1CgroupDir() = %q, nil; want error for unmounted controller", dir)
 	}
@@ -79,11 +76,11 @@ func TestV1CgroupDir_CreatesChildUnderMountPoint(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	dir, err := v1CgroupDir(mountPoint, "ocm-agent")
+	dir, err := v1CgroupDir(mountPoint, "manage-agent")
 	if err != nil {
 		t.Fatalf("v1CgroupDir() error = %v", err)
 	}
-	if want := filepath.Join(mountPoint, "ocm-agent"); dir != want {
+	if want := filepath.Join(mountPoint, "manage-agent"); dir != want {
 		t.Fatalf("v1CgroupDir() = %q, want %q", dir, want)
 	}
 	info, err := os.Stat(dir)

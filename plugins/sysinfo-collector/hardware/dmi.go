@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // dmiIDPath 是内核导出的 DMI（SMBIOS）字符串的 sysfs 目录。

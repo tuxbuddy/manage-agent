@@ -3,6 +3,8 @@ module github.com/tuxbuddy/manage-agent/plugins/sdk
 go 1.27.0
 
 require (
-	gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol v0.0.0-20260612085435-10fa3415a2cc
+	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
 	google.golang.org/protobuf v1.36.11
 )
+
+replace github.com/tuxbuddy/manage-agent/plugins/protocol => ../protocol

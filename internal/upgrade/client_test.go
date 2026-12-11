@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package upgrade
 
 import (
@@ -14,9 +11,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	filepb "gitee.com/OpenCloudOS/ocmanager/tms/proto/file"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	filepb "github.com/tuxbuddy/manage-agent/plugins/protocol/file"
 )
 
 // ------------------------------------------------------------------

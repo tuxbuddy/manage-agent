@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // captureStdout 运行 fn 并返回其写到标准输出的内容。

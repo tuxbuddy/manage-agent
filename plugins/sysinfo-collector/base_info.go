@@ -5,9 +5,9 @@ import (
 	"strconv"
 	"strings"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
 	"github.com/go-ini/ini"
 	"github.com/shirou/gopsutil/v3/host"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
 )
@@ -57,7 +57,7 @@ func GetBaseInfo(info osinfo.Info) *pb.MetricGroup {
 	})
 
 	// 获取agent版本
-	ok, ver := utils.RunCmd("/opt/ocm-agent/ocm-agent", "-v")
+	ok, ver := utils.RunCmd("/opt/manage-agent/manage-agent", "-v")
 	if !ok {
 		ver = "Failed to get version"
 	}

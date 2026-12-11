@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package register
 
 import (
@@ -11,10 +8,10 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	assetpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/asset"
-	commonpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/common"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	assetpb "github.com/tuxbuddy/manage-agent/plugins/protocol/asset"
+	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
 )
 
 // FrameConn 是 Register 需要从连接上收发帧的最小接口。

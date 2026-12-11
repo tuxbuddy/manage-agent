@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package connector
 
 import (
@@ -14,7 +11,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
 )
 
 // Connector 管理到 Gateway 的 TCP+mTLS 连接。

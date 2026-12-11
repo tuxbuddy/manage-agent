@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	pb "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 // dpkgQueryFormat 让 dpkg-query 每行按 Tab 输出"状态 包名 版本 架构"，

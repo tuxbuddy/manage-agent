@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 // Package identity 负责从已落盘的客户端证书中恢复本机 agent_id。
 //
 // 背景：agent 在首次注册时把 asset-manager 颁发的 client.crt / client.key

@@ -1,6 +1,3 @@
-// Copyright (C) 2024 OpenCloudOS
-// License: GPL-3.0-or-later
-
 package command
 
 import (
@@ -12,8 +9,8 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"gitee.com/OpenCloudOS/ocmanager/tms/pkg/protocol"
-	commandpb "gitee.com/OpenCloudOS/ocmanager/tms/proto/command"
+	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
 
 func TestConfigPushHandler_InlineHappyPath(t *testing.T) {

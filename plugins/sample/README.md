@@ -1,24 +1,24 @@
 # 插件开发指引
 
-本文档基于 `plugins/sample` 示例插件，介绍如何在 `ocm-agent` 体系下从 0 编写并运行一个最小可用的采集插件。示例代码 40+ 行，只包含"构造指标 → 推送给 agent"这一条主链路，非常适合作为新插件的起步模板。
+本文档基于 `plugins/sample` 示例插件，介绍如何在 `manage-agent` 体系下从 0 编写并运行一个最小可用的采集插件。示例代码 40+ 行，只包含"构造指标 → 推送给 agent"这一条主链路，非常适合作为新插件的起步模板。
 
 ---
 
-## 1. 插件在 ocm-agent 中的位置
+## 1. 插件在 manage-agent 中的位置
 
-`ocm-agent` 运行在受管机器上，向管控端上报采集数据。第三方"插件"是独立进程，通过一个本机 Unix Domain Socket 把采集到的数据推送给 agent，再由 agent 转发到后端。
+`manage-agent` 运行在受管机器上，向管控端上报采集数据。第三方"插件"是独立进程，通过一个本机 Unix Domain Socket 把采集到的数据推送给 agent，再由 agent 转发到后端。
 
 数据流示意：
 
 ```mermaid
 flowchart LR
-    A[插件进程<br/>sample] -- Unix Socket --> B[ocm-agent]
+    A[插件进程<br/>sample] -- Unix Socket --> B[manage-agent]
     B -- 上行链路 --> C[旧系统 后端]
 ```
 
 关键约定：
 
-- 通信通道：`/opt/ocm-agent/var/chan.sock`，这个文件依赖于ocm-agent创建。
+- 通信通道：`/opt/manage-agent/var/chan.sock`，这个文件依赖于manage-agent创建。
 - 消息帧格式：`[64 字节插件名(不足补 0)] + [4 字节大端数据长度] + [数据]`。
 - 单帧数据上限：200 KB（`sdk.MaxDataLen`）。
 - 数据序列化：使用 `旧系统` 定义的 protobuf 结构；指标类数据封装在 `agent.PluginData` 中，`DataType = TMMetricsType`，再经 zlib 压缩后发送。
@@ -34,17 +34,17 @@ plugins/sample/
 ├── go.mod       # 插件独立的 Go module
 ├── go.sum       # 依赖校验和
 ├── main.go      # 入口，构造数据并调用 SDK 推送
-├── sample.yml   # 插件在 ocm-agent 中的注册配置（cron、超时、开关等）
+├── sample.yml   # 插件在 manage-agent 中的注册配置（cron、超时、开关等）
 └── README.md    # 说明文档
 ```
 
-单个插件就是一个独立的 Go module + 一个可执行程序。构建产物是一个普通的 Linux 二进制，由 ocm-agent 按 `sample.yml` 中的配置拉起，或以 systemd/cron 等方式独立运行。
+单个插件就是一个独立的 Go module + 一个可执行程序。构建产物是一个普通的 Linux 二进制，由 manage-agent 按 `sample.yml` 中的配置拉起，或以 systemd/cron 等方式独立运行。
 
 ---
 
 ## 3. `go.mod` 说明
 
-[go.mod](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sample/go.mod) 的核心内容：
+[go.mod](./go.mod) 的核心内容：
 
 ```go
 module sample
@@ -52,8 +52,8 @@ module sample
 go 1.25.12
 
 require (
-   gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol v0.0.0-20260612085435-10fa3415a2cc
-   gitee.com/OpenCloudOS/ocm-agent/plugins/sdk v0.0.0-20260710104200-00975056281f // indirect
+   github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
+   github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0 // indirect
    google.golang.org/protobuf v1.36.11 // indirect
 )
 ```
@@ -62,14 +62,14 @@ require (
 
 | 依赖 | 用途 |
 | --- | --- |
-| `gitee.com/OpenCloudOS/ocm-agent/plugins/sdk` | 插件 → agent 的推送 SDK，封装了协议帧、压缩、socket 发送 |
-| `gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol` | 提供 `agent.MetricsData` / `agent.MetricGroup` / `agent.Metric` 等 protobuf 类型 |
+| `github.com/tuxbuddy/manage-agent/plugins/sdk` | 插件 → agent 的推送 SDK，封装了协议帧、压缩、socket 发送 |
+| `github.com/tuxbuddy/manage-agent/plugins/protocol` | 提供 `agent.MetricsData` / `agent.MetricGroup` / `agent.Metric` 等 protobuf 类型 |
 
 ---
 
 ## 4. 示例代码解读
 
-完整代码见 [main.go](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sample/main.go)。核心逻辑：
+完整代码见 [main.go](./main.go)。核心逻辑：
 
 ```go
 strData := "hello world"
@@ -152,7 +152,7 @@ flowchart TD
 
 ## 6. SDK API 一览
 
-来自 [sdk/push.go](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sdk/push.go)：
+来自 [sdk/push.go](../sdk/push.go)：
 
 ```go
 // 推荐入口：构造好 MetricsData 后调用即可
@@ -173,7 +173,7 @@ func Push(pluginName string, data []byte) error
 | --- | --- |
 | `sdk.PluginNameLen = 64` | 插件名字段固定长度；`pluginName` 字节数不能超过 64 |
 | `sdk.MaxDataLen = 200 * 1024` | 单次发送数据的最大字节数 |
-| `sdk.DefaultSocketPath = "/opt/ocm-agent/var/chan.sock"` | 默认 socket 路径 |
+| `sdk.DefaultSocketPath = "/opt/manage-agent/var/chan.sock"` | 默认 socket 路径 |
 | `sdk.SocketPath` | 全局可写变量，测试或本地联调时可临时改成自定义路径 |
 
 ### 入参校验规则
@@ -189,15 +189,15 @@ func Push(pluginName string, data []byte) error
 1. 在 `plugins/` 下新建目录，如 `plugins/my-plugin/`。
 2. 在该目录执行 `go mod init <module-name>`（可自定义 module 名，无需和目录名一致）。
 3. 在 `require` 中加入以下两个依赖：
-   - `gitee.com/OpenCloudOS/ocm-agent/plugins/sdk`
-   - `gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol`
+   - `github.com/tuxbuddy/manage-agent/plugins/sdk`
+   - `github.com/tuxbuddy/manage-agent/plugins/protocol`
 4. 编写 `main.go`：
    - 定期（例如 `time.Ticker`）或按事件触发采集逻辑；
    - 把采集结果按 `MetricsData → MetricGroup → Metric` 组织；
    - 调用 `sdk.PushMetricsData(name, version, attr, metricsData)`；
    - 处理错误并写入日志。
 5. `go build -o my-plugin` 生成二进制。
-6. 部署到目标机器，与 `ocm-agent` 一起运行。
+6. 部署到目标机器，与 `manage-agent` 一起运行。
 
 ### 建议的最小骨架
 
@@ -208,8 +208,8 @@ import (
     "fmt"
     "time"
 
-    "gitee.com/OpenCloudOS/ocm-agent/plugins/sdk"
-    "gitee.com/OpenCloudOS/ocmanager/manager/backend/protocol/agent"
+    "github.com/tuxbuddy/manage-agent/plugins/sdk"
+    "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
 
 const (
@@ -257,8 +257,8 @@ func main() {
 
 ## 8. 常见问题
 
-**Q1：为什么运行报 `failed to connect to /opt/ocm-agent/var/chan.sock`？**
-A：说明本机没有正在运行的 `ocm-agent`，或 socket 路径不同。可通过修改 `sdk.SocketPath` 指向实际路径。
+**Q1：为什么运行报 `failed to connect to /opt/manage-agent/var/chan.sock`？**
+A：说明本机没有正在运行的 `manage-agent`，或 socket 路径不同。可通过修改 `sdk.SocketPath` 指向实际路径。
 
 **Q2：一次能发多大数据？**
 A：受 `sdk.MaxDataLen = 200KB` 限制，`PushMetricsData`会进行压缩，如果直接使用`Push`需要调用侧考虑是否压缩。指标很多时应分批调用 `PushMetricsData`。
@@ -273,14 +273,14 @@ A：SDK 会在里面追加 `uuid`（机器唯一标识），然后随 `PluginDat
 
 ## 9. 插件配置 `sample.yml`
 
-一个插件除了可执行文件之外，还需要一份 YAML 配置来告诉 ocm-agent："这个插件叫什么名字、可执行文件在哪里、按什么周期拉起、超时多久、是否随 agent 启动"。
+一个插件除了可执行文件之外，还需要一份 YAML 配置来告诉 manage-agent："这个插件叫什么名字、可执行文件在哪里、按什么周期拉起、超时多久、是否随 agent 启动"。
 
-示例插件的完整配置（[sample.yml](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sample/sample.yml)）：
+示例插件的完整配置（[sample.yml](../sample/sample.yml)）：
 
 ```yaml
 name: sample
 cron: "R(0-59) R(0-59) R(0-23) * * ?"
-exec_path: /opt/ocm-agent/plugins/sample/sample
+exec_path: /opt/manage-agent/plugins/sample/sample
 args:
 timeout: 10
 enable: true
@@ -290,7 +290,7 @@ version: v1.0.0
 
 ### 9.1 放置位置
 
-- ocm-agent 启动时会扫描 `config.yaml` 中 `plugins_conf_dir` 指定的目录（`config.yaml.example` 中的示例路径为 `/opt/ocm-agent/plugin-conf`），把该目录下每个 yaml 文件都当作一个插件配置文件读入。
+- manage-agent 启动时会扫描 `config.yaml` 中 `plugins_conf_dir` 指定的目录（`config.yaml.example` 中的示例路径为 `/opt/manage-agent/plugin-conf`），把该目录下每个 yaml 文件都当作一个插件配置文件读入。
 - 每个插件对应一个 yaml 文件，文件名不影响加载（真正生效的是 `name` 字段），但**同一 `name` 不能重复注册**，否则 agent 启动会报错。
 - 校验失败（如 `exec_path` 不存在、`cron` 非法等）的插件会被跳过，不影响其他插件加载。
 
@@ -332,17 +332,17 @@ version: v1.0.0
 
 ### 9.6 部署建议
 
-1. 把编译产物放到 `exec_path` 指向的位置，例如 `/opt/ocm-agent/plugins/sample/sample`；
-2. 把 `sample.yml` 放到 `plugins_conf_dir` 目录（如 `/opt/ocm-agent/plugin-conf/`）；
-3. 重启 ocm-agent，或等待其自动加载；
+1. 把编译产物放到 `exec_path` 指向的位置，例如 `/opt/manage-agent/plugins/sample/sample`；
+2. 把 `sample.yml` 放到 `plugins_conf_dir` 目录（如 `/opt/manage-agent/plugin-conf/`）；
+3. 重启 manage-agent，或等待其自动加载；
 4. 通过 agent 日志确认插件是否被识别（关键字：`Loaded plugin`、`Running plugin`）。
 
 ---
 
 ## 10. 参考
 
-- 示例插件源码：[plugins/sample/main.go](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sample/main.go)
-- 示例插件配置：[plugins/sample/sample.yml](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sample/sample.yml)
-- 推送 SDK：[plugins/sdk/push.go](/Users/lazier/code/open-source/gitee/ocm-agent/plugins/sdk/push.go)
-- 插件管理器：[internal/plugin/plugin.go](/Users/lazier/code/open-source/gitee/ocm-agent/internal/plugin/plugin.go)、[internal/plugin/manager.go](/Users/lazier/code/open-source/gitee/ocm-agent/internal/plugin/manager.go)
+- 示例插件源码：[plugins/sample/main.go](../sample/main.go)
+- 示例插件配置：[plugins/sample/sample.yml](../sample/sample.yml)
+- 推送 SDK：[plugins/sdk/push.go](../sdk/push.go)
+- 插件管理器：[internal/plugin/plugin.go](../../internal/plugin/plugin.go)、[internal/plugin/manager.go](../../internal/plugin/manager.go)
 - 更完整的插件范例：`plugins/os-monitor/`、`plugins/sysinfo-collector/`
