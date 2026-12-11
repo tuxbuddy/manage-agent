@@ -64,10 +64,27 @@ func collectRPMViaHost() ([]InventoryPackage, bool) {
 // 所以这里取内核相关包（kernel / kernel-core / kernel-modules …）作为内核更新记录，
 // 一行对应一个已安装的内核包：Kernel=版本号，Name=包名，Status=installed。
 // Debian 系暂不提供（dpkg 侧没有等价的离线补丁源），保持为空而不是编数据。
+//
+// 采集路径与 collectPackages 保持一致，覆盖两种部署形态：
+//   - 容器部署（k8s DaemonSet）：容器里没有 rpm，借宿主的 rpm ——
+//     chroot 进 OCM_HOST_ROOT 执行；
+//   - 裸机 / systemd 部署：没有 OCM_HOST_ROOT，直接跑本机 rpm。
+//
+// 早期实现只有前者，裸机部署的 agent 因此永远采不到补丁。
 func collectPatches() []InventoryPatch {
 	root := hostRootEnv()
 	if root == "" {
-		return nil
+		// 裸机部署：本机就有 rpm，直接查。
+		// 用 LookPath 而不是 pathExists("/usr/bin/rpm")：判定必须与执行一致，
+		// rpm 也可能装在 /usr/local/bin 等其它 PATH 目录。
+		if _, err := exec.LookPath("rpm"); err != nil {
+			return nil
+		}
+		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n").Output()
+		if err != nil {
+			return nil
+		}
+		return parsePatchLines(string(out))
 	}
 	bin := "/usr/bin/rpm"
 	if !pathExists(filepath.Join(root, "usr", "bin", "rpm")) {
@@ -82,8 +99,19 @@ func collectPatches() []InventoryPatch {
 	if err != nil {
 		return nil
 	}
+	return parsePatchLines(string(out))
+}
+
+// parsePatchLines 从 rpm -qa 的输出里挑出内核相关包作为补丁记录。
+//
+// 输入每行形如 "kernel-core|6.6.0-19.0.v2410.ky11"，筛选规则：
+//   - 只认以 "kernel" 开头的包名（kernel / kernel-core / kernel-modules …）；
+//   - 跳过 "-headers" / "-devel" 结尾的包：它们是头文件/开发包，不代表内核本体更新。
+//
+// 纯函数，不依赖 rpm，便于单测。
+func parsePatchLines(raw string) []InventoryPatch {
 	patches := make([]InventoryPatch, 0, 16)
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
