@@ -58,6 +58,13 @@ func (c *metricsCollector) Collect() []MetricSample {
 			MetricSample{Metric: "net_tx_bytes", Value: float64(net.tx), TS: ts})
 	}
 	samples = append(samples, MetricSample{Metric: "cpu_count", Value: float64(runtime.NumCPU()), TS: ts})
+	// 给每个采样点带上来源标识：一条 agent 记录可能承载多台克隆机的上报，
+	// 没有来源标识时下游无法把交织的累计计数器拆回各自的机器。
+	if tags := sourceTags(); len(tags) > 0 {
+		for i := range samples {
+			samples[i].Tags = tags
+		}
+	}
 	return samples
 }
 
