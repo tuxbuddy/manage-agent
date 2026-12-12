@@ -233,6 +233,11 @@ func (m *Manager) runScheduled(plugin *Plugin) {
 	if ok {
 		if err := rp.Stop(); err != nil {
 			m.log.Error("Failed to stop plugin", "plugin", plugin.Name, logx.ErrKey, err)
+			// 停止失败：保留跟踪（旧实例可能还在跑），并且不拉起新实例，
+			// 避免同一插件多实例并发。
+			m.Lock.Lock()
+			m.RunningPlugins[plugin.Name] = rp
+			m.Lock.Unlock()
 			return
 		}
 	}
@@ -303,7 +308,15 @@ func (m *Manager) StopNow(name string) error {
 	if !ok {
 		return nil
 	}
-	return rp.Stop()
+	if err := rp.Stop(); err != nil {
+		// 停止失败：把实例放回运行表，后续仍可重试、退出时也能回收；
+		// 但错误必须如实返回，不能向控制面上报「已停止」。
+		m.Lock.Lock()
+		m.RunningPlugins[name] = rp
+		m.Lock.Unlock()
+		return err
+	}
+	return nil
 }
 
 // SetEnabled 修改插件启用状态并回写配置文件；禁用时会移除 cron 任务并停止运行实例。
@@ -356,7 +369,14 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 	}
 	m.Lock.Unlock()
 	if stopped != nil {
-		return stopped.Stop()
+		if err := stopped.Stop(); err != nil {
+			// 停止失败：保留在运行表里以便重试；错误如实返回给控制面，
+			// 不谎报「已停止」。
+			m.Lock.Lock()
+			m.RunningPlugins[name] = stopped
+			m.Lock.Unlock()
+			return err
+		}
 	}
 	return nil
 }
@@ -482,7 +502,9 @@ func (m *Manager) Stop() {
 
 	// 退出所有正在执行的插件
 	for _, rp := range m.RunningPlugins {
-		rp.Stop()
+		if err := rp.Stop(); err != nil {
+			m.log.Error("Failed to stop plugin on shutdown", "plugin", rp.Plugin.Name, logx.ErrKey, err)
+		}
 	}
 
 	if m.innerCancel != nil {
@@ -576,16 +598,18 @@ func (m *Manager) CleanupRunningPlugins() {
 	defer m.Lock.Unlock()
 	for _, rp := range m.RunningPlugins {
 		// 进程已退出，清理掉
-		if rp.IsExited() {
+		if rp.exited() {
 			delete(m.RunningPlugins, rp.Plugin.Name)
 			continue
 		}
-		if rp.IsTimeout() || (rp.Cmd.ProcessState != nil && rp.Cmd.ProcessState.Exited()) {
+		if rp.IsTimeout() {
 			m.log.Info("plugin timeout, stopping",
 				"plugin", rp.Plugin.Name,
 				"pid", rp.Pid,
 				"start_time", rp.StartTime)
 			if err := rp.Stop(); err != nil {
+				// 停止失败：保留在表里，等下一轮监控重试。
+				m.log.Error("Failed to stop plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 				continue
 			}
 			delete(m.RunningPlugins, rp.Plugin.Name)
@@ -609,78 +633,147 @@ var scriptInterpreters = map[string]bool{
 // scriptFDs 是解释器保存脚本文件的描述符：bash 用 255，dash / busybox ash 用 10。
 var scriptFDs = []string{"255", "10"}
 
+// procRoot 是 procfs 的挂载点。抽成变量是为了让「/proc 读不到」这条路径
+// 可以在测试里被确定性地复现，不依赖运行环境的实际挂载情况。
+var procRoot = "/proc"
+
 // Stop 尝试安全地停止插件进程组。
+//
+// 语义（manage-agent#24）：**只有确认插件确实停了才返回 nil**。
+//   - 插件进程已经退出（ProcessState 已回收 / doneCh 已关闭 / kill(pid,0) 返回 ESRCH）
+//     → 确实已停止，返回 nil；
+//   - 进程仍在运行，但无法确认它就是本插件（/proc 读不到、脚本路径不匹配、
+//     exe 与目标不一致）→ 返回带原因的 error，**绝不静默返回成功**：调用方
+//     （SetEnabled / StopNow / runScheduled）必须知道「没停掉」，否则会向控制面
+//     上报「已停止」，还可能继续拉起新实例。
+//
 // 为防误杀，会先通过 /proc/<pid>/exe 符号链双重检查目标进程：
 //   - 路径与插件 ExecPath 一致时，向负 PID 发送 SIGKILL；
 //   - 如果是脚本解释器进程，则进一步检查解释器持有的脚本描述符是否指向目标脚本。
 //
 // 杀死后最多等待 3 秒 cmd.Wait 返回，超时会主动调用 Process.Kill 避免 goroutine 泄露。
-// 所有错误路径会返回包含上下文的 error，进程已不存在时返回 nil。
 func (rp *RunningPlugin) Stop() error {
 	rp.log.Info("Stopping plugin", "plugin", rp.Plugin.Name)
 
-	linkPath := fmt.Sprintf("/proc/%d/exe", rp.Pid)
+	// 插件进程已经退出：确实已停止。
+	if rp.exited() {
+		return nil
+	}
+
+	linkPath := fmt.Sprintf("%s/%d/exe", procRoot, rp.Pid)
 	// kill前double check一下进程是否存在，以及进程是否是目标进程
-	if isFileExist(linkPath) {
-		realPath, err := os.Readlink(linkPath)
-		if err != nil { // 读取失败，无法判断是否是目标进程，放行，等待下次检查
-			rp.log.Error("Failed to readlink", "path", linkPath, logx.ErrKey, err)
-			return fmt.Errorf("failed to readlink %s, error: %v", linkPath, err)
+	if !isFileExist(linkPath) {
+		// 进程还在，却读不到 exe 链接：无法确认身份，不能宣称已停止。
+		// 但进程可能刚好在这段窗口里退出（僵尸态），那确实已停止 —— 短暂等一下退出信号。
+		if rp.exited() || rp.waitExitSignal(300*time.Millisecond) {
+			return nil
 		}
-		if realPath == rp.GetAbsPath() {
-			err := syscall.Kill(-rp.Pid, syscall.SIGKILL)
-			// kill失败，打印日志记录, 然后返回，通常kill会成功
-			// 为了避免D进程无法kill最终引发反复堆积，这里不再进行kill
-			if err != nil {
-				rp.log.Error("Failed to kill plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
-				return fmt.Errorf("failed to kill plugin %s, error: %v", rp.Plugin.Name, err)
-			}
-
-			// 最多等待3秒，超过3秒的话认为回收异常, 拉起插件时已经有goroutine在等待了，这里不调用cmd.Wait回收
-			select {
-			case <-time.After(3 * time.Second):
-				err = fmt.Errorf("failed to wait for plugin %s", rp.Plugin.Name)
-				// 超过3秒后一直没有wait到，可能是进程D住了，为了避免goroutine泄漏，主动调用一次kill,确保wait返回
-				rp.Cmd.Process.Kill()
-			case tmpErr := <-rp.doneCh:
-				err = tmpErr
-			}
-			if err != nil { // 被kill的话这里也会收到error, debug的时候记录即可
-				rp.log.Debug("Failed to wait for plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
-			}
-		} else if scriptInterpreters[filepath.Base(realPath)] { // 当目标插件是脚本时，进程的可执行文件是解释器，需要进一步判断是否是目标进程
-			scriptPath, err := rp.readScriptPath()
-			if err != nil {
-				return fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
-			}
-			rp.log.Debug("Plugin real path and script path", "plugin", rp.Plugin.Name, "abs_path", rp.GetAbsPath(), "script_path", scriptPath)
-			if scriptPath == rp.GetAbsPath() { // 255指向的路径和脚本路径一致，则认为是目标进程，进行kill
-				err := syscall.Kill(-rp.Pid, syscall.SIGKILL)
-				// kill失败，打印日志记录, 然后返回，通常kill会成功
-				// 为了避免D进程无法kill最终引发反复堆积，这里不再进行kill
-				if err != nil {
-					rp.log.Error("Failed to kill plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
-					return fmt.Errorf("failed to kill plugin %s, error: %v", rp.Plugin.Name, err)
-				}
-
-				// 通过 RunPlugin 启动的 goroutine 已在等待 cmd.Wait()（结果写入
-				// rp.doneCh）。此处复用该 doneCh，不再重复启动 goroutine 调用
-				// Wait()——cmd.Wait 只能调用一次，重复调用是未定义行为。
-				select {
-				case <-time.After(3 * time.Second):
-					err = fmt.Errorf("failed to wait for plugin %s", rp.Plugin.Name)
-					// 超过3秒后一直没有wait到，可能是进程D住了，为了避免goroutine泄漏，主动调用一次kill,确保wait返回
-					rp.Cmd.Process.Kill()
-				case tmpErr := <-rp.doneCh:
-					err = tmpErr
-				}
-				if err != nil { // 被kill的话这里也会收到error, debug的时候记录即可
-					rp.log.Debug("Failed to wait for plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
-				}
-			}
-		} else { // 进程路径不匹配，认定为其他进程，不进行kill, 直接清理掉
-			rp.log.Debug("Plugin is not the target process", "plugin", rp.Plugin.Name, "real_path", realPath)
+		return fmt.Errorf("cannot verify process identity for pid %d (%s is missing), refusing to report it as stopped", rp.Pid, linkPath)
+	}
+	realPath, err := os.Readlink(linkPath)
+	if err != nil { // 读取失败，无法判断是否是目标进程
+		rp.log.Error("Failed to readlink", "path", linkPath, logx.ErrKey, err)
+		return fmt.Errorf("failed to readlink %s, error: %v", linkPath, err)
+	}
+	want := rp.targetRealPath()
+	switch {
+	case realPath == want:
+		return rp.killProcessGroup()
+	case scriptInterpreters[filepath.Base(realPath)]: // 当目标插件是脚本时，进程的可执行文件是解释器，需要进一步判断是否是目标进程
+		scriptPath, err := rp.readScriptPath()
+		if err != nil {
+			return fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
 		}
+		rp.log.Debug("Plugin real path and script path", "plugin", rp.Plugin.Name, "abs_path", rp.GetAbsPath(), "script_path", scriptPath)
+		if scriptPath != rp.GetAbsPath() { // 脚本路径对不上：既不能误杀，也不能宣称已停止
+			return fmt.Errorf("cannot verify process identity for pid %d (script path %s does not match %s), refusing to report it as stopped", rp.Pid, scriptPath, rp.GetAbsPath())
+		}
+		return rp.killProcessGroup()
+	default: // 进程路径不匹配：认定为其他进程，不进行kill；但也不能宣称已停止
+		rp.log.Debug("Plugin is not the target process", "plugin", rp.Plugin.Name, "real_path", realPath)
+		return fmt.Errorf("cannot verify process identity for pid %d (exe %s does not match %s), refusing to report it as stopped", rp.Pid, realPath, want)
+	}
+}
+
+// targetRealPath 返回插件可执行文件解析符号链接后的真实路径。
+// /proc/<pid>/exe 指向的是解析过符号链接的目标，若插件路径本身是软链
+// （例如 /usr/local/bin/foo -> /opt/foo/bin/foo），直接比较会误判成「不是目标进程」。
+// 解析失败时退回未解析的绝对路径。
+func (rp *RunningPlugin) targetRealPath() string {
+	abs := rp.GetAbsPath()
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return abs
+	}
+	return real
+}
+
+// exited 报告插件进程是否已经退出。
+//
+// 判据刻意不读 cmd.ProcessState：cmd.Wait() 正在后台回收协程里跑，读它会与
+// 那个协程构成数据竞争（go test -race 会抓到）。这里只用两条无竞争的判据：
+//   - doneCh 已有结果：后台回收协程已经拿到退出结果；
+//   - kill(pid, 0) 返回 ESRCH：进程已经不在了。
+func (rp *RunningPlugin) exited() bool {
+	if rp.IsExited() {
+		return true
+	}
+	return !rp.alive()
+}
+
+// waitExitSignal 短暂等待退出信号（doneCh）。
+// 用于「进程刚好在这段窗口里退出（僵尸态）」的兜底：拿到信号说明确实已停止，
+// 不该报「身份无法确认」。
+func (rp *RunningPlugin) waitExitSignal(d time.Duration) bool {
+	select {
+	case <-rp.doneCh:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// alive 报告进程是否仍在运行：kill(pid, 0) 返回 nil 或 EPERM 都表示进程还在，
+// ESRCH 表示已退出。
+func (rp *RunningPlugin) alive() bool {
+	if rp.Pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(rp.Pid, 0)
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, syscall.EPERM)
+}
+
+// killProcessGroup 向插件进程组发送 SIGKILL 并等待退出结果。
+// 等待超时只记录日志（进程已被 SIGKILL，语义上确实停掉了），
+// 但仍会主动调用一次 Process.Kill 以保证 cmd.Wait 能返回、goroutine 不泄漏。
+func (rp *RunningPlugin) killProcessGroup() error {
+	err := syscall.Kill(-rp.Pid, syscall.SIGKILL)
+	// kill失败，打印日志记录, 然后返回，通常kill会成功
+	// 为了避免D进程无法kill最终引发反复堆积，这里不再进行kill
+	if err != nil {
+		rp.log.Error("Failed to kill plugin", "plugin", rp.Plugin.Name, logx.ErrKey, err)
+		return fmt.Errorf("failed to kill plugin %s, error: %v", rp.Plugin.Name, err)
+	}
+
+	// 通过 RunPlugin 启动的 goroutine 已在等待 cmd.Wait()（结果写入
+	// rp.doneCh）。此处复用该 doneCh，不再重复启动 goroutine 调用
+	// Wait()——cmd.Wait 只能调用一次，重复调用是未定义行为。
+	var waitErr error
+	select {
+	case <-time.After(3 * time.Second):
+		waitErr = fmt.Errorf("failed to wait for plugin %s", rp.Plugin.Name)
+		// 超过3秒后一直没有wait到，可能是进程D住了，为了避免goroutine泄漏，主动调用一次kill,确保wait返回
+		if rp.Cmd != nil && rp.Cmd.Process != nil {
+			rp.Cmd.Process.Kill()
+		}
+	case tmpErr := <-rp.doneCh:
+		waitErr = tmpErr
+	}
+	if waitErr != nil { // 被kill的话这里也会收到error, debug的时候记录即可
+		rp.log.Debug("Failed to wait for plugin", "plugin", rp.Plugin.Name, logx.ErrKey, waitErr)
 	}
 	return nil
 }
@@ -702,7 +795,7 @@ func (rp *RunningPlugin) IsTimeout() bool {
 func (rp *RunningPlugin) readScriptPath() (string, error) {
 	var lastErr error
 	for _, fd := range scriptFDs {
-		path, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", rp.Pid, fd))
+		path, err := os.Readlink(fmt.Sprintf("%s/%d/fd/%s", procRoot, rp.Pid, fd))
 		if err == nil {
 			return path, nil
 		}
