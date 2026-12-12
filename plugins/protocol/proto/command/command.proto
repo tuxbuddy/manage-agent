@@ -65,10 +65,26 @@ message CmdRestartPayload {
 // Sent by agent to acknowledge any CMD_* command (0x20-0x23). Result bytes
 // carry command-specific data (for example, CMD_CONFIG_FETCH places the
 // current configuration bytes in result).
+// ConfigApplyStatus 描述配置下发的生效状态（manage-agent#27）。
+//
+// 与 AckStatus 正交：ack 的 status 只说明「这个命令有没有被成功执行」，
+// apply_status 说明「下发的新配置是否已经真的在节点上生效」。
+enum ConfigApplyStatus {
+  CONFIG_APPLY_STATUS_UNSPECIFIED = 0;
+  // 全部变更已热生效，无需重启。
+  CONFIG_APPLY_STATUS_APPLIED = 1;
+  // 部分变更只能重启后生效；具体字段见 result 里的 JSON。
+  CONFIG_APPLY_STATUS_PENDING_RESTART = 2;
+  // 新配置被拒绝：运行态与磁盘都保持原样。
+  CONFIG_APPLY_STATUS_REJECTED = 3;
+}
+
 message CmdAckPayload {
   string task_id = 1;
   AckStatus status = 2;
   int32 error_code = 3;
   string error_message = 4;
   bytes result = 5;
+  // 仅 CMD_CONFIG_PUSH 使用：配置下发的生效状态。其他命令为 UNSPECIFIED。
+  ConfigApplyStatus apply_status = 6;
 }

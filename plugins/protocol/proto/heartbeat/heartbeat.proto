@@ -22,6 +22,9 @@ tuxbuddy.common.AgentIdentity identity = 1;
   int64 uptime_seconds = 3;
   int64 cert_expiry_time = 4;  // Unix timestamp, provided by Gateway
   bytes system_info = 5;       // Opaque system info payload
+  // 当前生效配置的版本号（规范化哈希，manage-agent#27）。
+  // 控制面拿它与「期望版本」对账，发现「已下发但未生效」的漂移。
+  string config_version = 6;
 }
 
 message HeartbeatResponse {

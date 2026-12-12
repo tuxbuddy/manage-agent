@@ -74,7 +74,7 @@ func TestCleaner_TasksDirMissing(t *testing.T) {
 // TestCleaner_DefaultIntervalRespectsMinimum ttl=5m 时 interval 应至少 1m。
 func TestCleaner_DefaultIntervalRespectsMinimum(t *testing.T) {
 	c := NewWorkDirCleaner(t.TempDir(), 5*time.Minute, 0, nil)
-	if c.interval < time.Minute {
-		t.Fatalf("interval = %v, want >= 1m", c.interval)
+	if c.Interval() < time.Minute {
+		t.Fatalf("interval = %v, want >= 1m", c.Interval())
 	}
 }
