@@ -24,6 +24,27 @@ jobs:
       - name: Tests
         run: go test ./... -count=1
 
+  # 契约漂移门禁：vendored 黄金向量必须与 system-monitor main 一致。
+  # 契约变更后若不同步，两侧就会各写各的 —— 这道门禁把漂移变成红灯而不是隐患。
+  contract-vectors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync golden vectors from system-monitor main
+        run: ./scripts/sync-bpf-event-vectors.sh main
+      - name: Vendored vectors must match upstream main
+        run: git diff --exit-code -- internal/bpfevent/testdata/bpf-event-vectors.json
+      - name: SOURCE.md must record the vendored sha256
+        run: |
+          recorded=$(awk -F'|' '/sha256/ {gsub(/[ \t]/,"",$3); print $3}' internal/bpfevent/testdata/SOURCE.md)
+          actual=$(sha256sum internal/bpfevent/testdata/bpf-event-vectors.json | awk '{print $1}')
+          if [ "$recorded" != "$actual" ]; then
+            echo "SOURCE.md 记录的 sha256 与实际文件不一致：recorded=$recorded actual=$actual"
+            exit 1
+          fi
+          echo "sha256 对账通过：$actual"
+
   race:
     runs-on: ubuntu-latest
     timeout-minutes: 20
