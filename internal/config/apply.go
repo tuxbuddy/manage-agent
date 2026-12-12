@@ -129,6 +129,8 @@ func (a *Applier) LastResult() ApplyResult {
 //   - 热生效失败 → 回滚已应用的字段，运行态与磁盘都没被动过；
 //   - 落盘失败 → 同样回滚，保证 REJECTED 不会留下「磁盘是新配置、
 //     运行态是旧配置」的漂移。
+//
+// 注意：整个过程持有互斥锁；热生效回调里不要再回调本 Applier（会死锁）。
 func (a *Applier) Apply(raw []byte) ApplyResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -221,9 +223,12 @@ func (a *Applier) rollback(applied []string, oldCfg *Config) {
 }
 
 // persist 原子落盘：先写 <path>.tmp，再 rename，避免崩溃半写。
+//
+// 没有配置路径时直接报错：无法落盘就不能宣称「已生效」——否则重启后配置
+// 会被悄悄退回旧值，而回执却说一切正常。
 func (a *Applier) persist(raw []byte) error {
 	if a.path == "" {
-		return nil
+		return fmt.Errorf("no config path configured")
 	}
 	tmp := a.path + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {

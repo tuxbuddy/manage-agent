@@ -116,17 +116,6 @@ func run() error {
 	cfgRuntime := config.NewRuntime(cfg)
 	applier := config.NewApplier(*configPath, cfg)
 
-	// 可热生效的配置项。未登记的字段一律归入「待重启」清单，由回执如实告知，
-	// 不会假装已生效。
-	applier.RegisterHot("log.level", func(newCfg, oldCfg *config.Config) error {
-		log.SetLevel(logx.ParseLogLevelOr(newCfg.Log.Level, logx.LevelInfo))
-		return nil
-	})
-	applier.RegisterHot("heartbeat_interval_sec", func(newCfg, oldCfg *config.Config) error {
-		cfgRuntime.SetHeartbeatIntervalSec(newCfg.HeartbeatInterval)
-		return nil
-	})
-
 	// cgroup 资源限制
 	if cfg.CGroup.Enabled {
 		if err := cgroup.Apply(cfg.CGroup.CGroupPath, cfg.CGroup.CPUPercent, cfg.CGroup.MemoryMB); err != nil {
@@ -238,11 +227,6 @@ func run() error {
 		defer store.Close()
 	}
 
-	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
-	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
-	// 通过 epoch-scoped context 控制生命周期。
-	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, quit, log)
-
 	// 任务工作目录清理器：跟随进程生命周期周期性 sweep
 	// <DataDir>/tasks/ 下按 task 划分的子目录，按 mtime 删除超过 TTL
 	// 的，避免大量历史任务堆积占用磁盘。TTL/interval 由
@@ -261,20 +245,20 @@ func run() error {
 		log,
 	)
 	cleaner.Start(cleanerCtx)
-
-	// 任务目录清理的保留时长与扫描周期支持热生效（manage-agent#27）。
-	applier.RegisterHot("taskrunner.workdir_ttl_sec", func(newCfg, oldCfg *config.Config) error {
-		cleaner.SetTTL(time.Duration(newCfg.Taskrunner.WorkDirTTLSec) * time.Second)
-		return nil
-	})
-	applier.RegisterHot("taskrunner.workdir_cleanup_interval_sec", func(newCfg, oldCfg *config.Config) error {
-		cleaner.SetInterval(time.Duration(newCfg.Taskrunner.WorkDirCleanupIntervalSec) * time.Second)
-		return nil
-	})
 	log.Info("taskrunner workdir cleaner started",
 		"tasks_dir", tasksDir,
 		"ttl_sec", cfg.Taskrunner.WorkDirTTLSec,
 		"interval_sec", cfg.Taskrunner.WorkDirCleanupIntervalSec)
+
+	// 可热生效的配置项。未登记的字段一律归入「待重启」清单，由回执如实告知，
+	// 不会假装已生效。登记必须在配置下发 handler 挂上之前完成，否则早到的
+	// 下发会被误判成「待重启」。
+	registerHotConfigFields(applier, log, cfgRuntime, cleaner)
+
+	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
+	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
+	// 通过 epoch-scoped context 控制生命周期。
+	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, quit, log)
 
 	// 目录保护
 	installDir := BasePath
