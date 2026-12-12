@@ -598,11 +598,11 @@ func (m *Manager) CleanupRunningPlugins() {
 	defer m.Lock.Unlock()
 	for _, rp := range m.RunningPlugins {
 		// 进程已退出，清理掉
-		if rp.IsExited() {
+		if rp.exited() {
 			delete(m.RunningPlugins, rp.Plugin.Name)
 			continue
 		}
-		if rp.IsTimeout() || (rp.Cmd.ProcessState != nil && rp.Cmd.ProcessState.Exited()) {
+		if rp.IsTimeout() {
 			m.log.Info("plugin timeout, stopping",
 				"plugin", rp.Plugin.Name,
 				"pid", rp.Pid,
@@ -664,8 +664,8 @@ func (rp *RunningPlugin) Stop() error {
 	// kill前double check一下进程是否存在，以及进程是否是目标进程
 	if !isFileExist(linkPath) {
 		// 进程还在，却读不到 exe 链接：无法确认身份，不能宣称已停止。
-		// 再确认一次：进程可能刚好在这段窗口里退出（僵尸态），那确实已停止。
-		if rp.exited() {
+		// 但进程可能刚好在这段窗口里退出（僵尸态），那确实已停止 —— 短暂等一下退出信号。
+		if rp.exited() || rp.waitExitSignal(300*time.Millisecond) {
 			return nil
 		}
 		return fmt.Errorf("cannot verify process identity for pid %d (%s is missing), refusing to report it as stopped", rp.Pid, linkPath)
@@ -708,18 +708,29 @@ func (rp *RunningPlugin) targetRealPath() string {
 	return real
 }
 
-// exited 报告插件进程是否已经退出。三条判据都没有副作用：
-//   - Cmd.ProcessState 非空：cmd.Wait 已经回收，进程确实退出了；
+// exited 报告插件进程是否已经退出。
+//
+// 判据刻意不读 cmd.ProcessState：cmd.Wait() 正在后台回收协程里跑，读它会与
+// 那个协程构成数据竞争（go test -race 会抓到）。这里只用两条无竞争的判据：
 //   - doneCh 已有结果：后台回收协程已经拿到退出结果；
 //   - kill(pid, 0) 返回 ESRCH：进程已经不在了。
 func (rp *RunningPlugin) exited() bool {
-	if rp.Cmd != nil && rp.Cmd.ProcessState != nil {
-		return true
-	}
 	if rp.IsExited() {
 		return true
 	}
 	return !rp.alive()
+}
+
+// waitExitSignal 短暂等待退出信号（doneCh）。
+// 用于「进程刚好在这段窗口里退出（僵尸态）」的兜底：拿到信号说明确实已停止，
+// 不该报「身份无法确认」。
+func (rp *RunningPlugin) waitExitSignal(d time.Duration) bool {
+	select {
+	case <-rp.doneCh:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // alive 报告进程是否仍在运行：kill(pid, 0) 返回 nil 或 EPERM 都表示进程还在，
