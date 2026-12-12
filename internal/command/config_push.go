@@ -1,11 +1,12 @@
 package command
 
 import (
-	"os"
+	"encoding/json"
 
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
 )
@@ -14,30 +15,35 @@ import (
 // （design.md §Decision 6）。与 proto 注释中"<=16KB"对齐，做硬性 reject。
 const MaxInlineConfigBytes = 16 * 1024
 
-// ConfigReloadFunc 是 main.go 注入的"加载并应用新配置"回调。当前实现仅
-// 把磁盘上的新文件用 config.Load 验证一遍，**并不替换 agent 进程内的
-// 活跃配置**——hot-reload 不在本 change 范围（详见 proposal.md §Risks）。
-// 返回 nil 即视为新配置可以被未来一次重启采纳。
-type ConfigReloadFunc func(configBytes []byte) error
+// ConfigApplyFunc 是 main.go 注入的「应用新配置」回调。
+//
+// 返回结构化结果（manage-agent#27），让回执能区分「已生效」与「待重启」：
+//   - config.ApplyStatusApplied：变更已全部热生效；
+//   - config.ApplyStatusPendingRestart：部分变更需要重启才生效；
+//   - config.ApplyStatusRejected：新配置被拒绝，运行态与磁盘都保持原样。
+type ConfigApplyFunc func(configBytes []byte) config.ApplyResult
 
 // ConfigPushHandler 处理 CMD_CONFIG_PUSH (0x21)。仅支持 INLINE 模式；
 // REFERENCE 模式按 design.md §Decision 6 作为显式 stub 拒绝。
+//
+// 文件落盘由注入的 apply 回调负责（它同时负责热生效与版本推进）：
+// 这样「被拒绝的配置」绝不会留在磁盘上，也不会被下次重启误采纳。
 type ConfigPushHandler struct {
-	fw         FrameWriter
-	configPath string
-	reload     ConfigReloadFunc
-	log        logx.Logger
+	fw    FrameWriter
+	apply ConfigApplyFunc
+	log   logx.Logger
 }
 
 // NewConfigPushHandler 构造一个 ConfigPushHandler。
-func NewConfigPushHandler(fw FrameWriter, configPath string, reload ConfigReloadFunc, log logx.Logger) *ConfigPushHandler {
-	return &ConfigPushHandler{fw: fw, configPath: configPath, reload: reload, log: log}
+func NewConfigPushHandler(fw FrameWriter, apply ConfigApplyFunc, log logx.Logger) *ConfigPushHandler {
+	return &ConfigPushHandler{fw: fw, apply: apply, log: log}
 }
 
 // Handle 实现 connector.FrameHandler。失败码语义：
 //   - BadPayload：unmarshal 失败；
-//   - InvalidArg：UNSPECIFIED 模式 / inline 超长 / reload 返回 error；
-//   - NotSupported：REFERENCE 模式（本 change 显式不实现）。
+//   - InvalidArg：UNSPECIFIED 模式 / inline 超长 / 配置被拒（校验类）；
+//   - IO：配置被拒且原因是落盘失败；
+//   - NotSupported：REFERENCE 模式（本 change 显式不实现）或 apply 未接线。
 func (h *ConfigPushHandler) Handle(frame *protocol.Frame) {
 	p := &commandpb.CmdConfigPushPayload{}
 	if err := proto.Unmarshal(frame.Payload, p); err != nil {
@@ -64,7 +70,7 @@ func (h *ConfigPushHandler) Handle(frame *protocol.Frame) {
 	}
 }
 
-// handleInline 实现 INLINE 模式的"size check → atomic write → reload 校验 → ack"流程。
+// handleInline 实现 INLINE 模式的"size check → 应用（含热生效与落盘）→ ack"流程。
 func (h *ConfigPushHandler) handleInline(p *commandpb.CmdConfigPushPayload) {
 	if len(p.ConfigBytes) == 0 {
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
@@ -76,35 +82,45 @@ func (h *ConfigPushHandler) handleInline(p *commandpb.CmdConfigPushPayload) {
 			ErrCodeInvalidArg, "inline config_bytes exceeds 16KiB", nil)
 		return
 	}
-
-	// atomic-write：先写到 <path>.tmp，再 rename，避免崩溃半写。
-	tmp := h.configPath + ".tmp"
-	if err := os.WriteFile(tmp, p.ConfigBytes, 0o600); err != nil {
-		h.log.Warn("CMD_CONFIG_PUSH: write tmp failed", "path", tmp, logx.ErrKey, err)
+	if h.apply == nil {
+		// 没有接线 apply 就不能声称配置已生效：显式拒绝，不写盘。
+		h.log.Warn("CMD_CONFIG_PUSH: config apply not wired")
 		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
-			ErrCodeIO, "write tmp: "+err.Error(), nil)
-		return
-	}
-	if err := os.Rename(tmp, h.configPath); err != nil {
-		h.log.Warn("CMD_CONFIG_PUSH: rename failed", "path", h.configPath, logx.ErrKey, err)
-		_ = os.Remove(tmp) // best-effort 清理
-		_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
-			ErrCodeIO, "rename: "+err.Error(), nil)
+			ErrCodeNotSupported, "config apply not wired", nil)
 		return
 	}
 
-	// reload 在本 change 中只做"语法/字段校验"，不替换运行时状态。
-	if h.reload != nil {
-		if err := h.reload(p.ConfigBytes); err != nil {
-			h.log.Warn("CMD_CONFIG_PUSH: reload validation failed",
-				"task_id", p.TaskId, logx.ErrKey, err)
-			_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_FAILED,
-				ErrCodeInvalidArg, "reload: "+err.Error(), nil)
-			return
+	res := h.apply(p.ConfigBytes)
+	if err := h.writeApplyAck(p.TaskId, res); err != nil {
+		h.log.Warn("CMD_CONFIG_PUSH: write ack failed", "task_id", p.TaskId, logx.ErrKey, err)
+	}
+}
+
+// writeApplyAck 把应用结果写成回执。
+//
+// 回执同时给出两处信息：
+//   - apply_status：稳定枚举（APPLIED / PENDING_RESTART / REJECTED），
+//     控制面不解析 JSON 也能区分；
+//   - result：JSON 明细（版本号、已热生效字段、待重启字段、拒绝原因）。
+func (h *ConfigPushHandler) writeApplyAck(taskID string, res config.ApplyResult) error {
+	payload, err := json.Marshal(res)
+	if err != nil {
+		// 明细序列化失败不应盖掉主结论：状态枚举仍然写出去。
+		payload = nil
+	}
+	switch res.Status {
+	case config.ApplyStatusRejected:
+		code := ErrCodeInvalidArg
+		if res.RejectKind == config.RejectKindPersist {
+			code = ErrCodeIO
 		}
+		return WriteAckWithApply(h.fw, taskID, commandpb.AckStatus_ACK_STATUS_FAILED,
+			code, res.Reason, commandpb.ConfigApplyStatus_CONFIG_APPLY_STATUS_REJECTED, payload)
+	case config.ApplyStatusPendingRestart:
+		return WriteAckWithApply(h.fw, taskID, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "",
+			commandpb.ConfigApplyStatus_CONFIG_APPLY_STATUS_PENDING_RESTART, payload)
+	default:
+		return WriteAckWithApply(h.fw, taskID, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "",
+			commandpb.ConfigApplyStatus_CONFIG_APPLY_STATUS_APPLIED, payload)
 	}
-
-	h.log.Info("CMD_CONFIG_PUSH success",
-		"task_id", p.TaskId, "bytes", len(p.ConfigBytes))
-	_ = WriteAck(h.fw, p.TaskId, commandpb.AckStatus_ACK_STATUS_SUCCESS, 0, "", nil)
 }

@@ -52,12 +52,23 @@ const (
 //   - errCode / errMsg：仅在 status == FAILED 时有意义。
 //   - result：命令特定的返回字节流。当前仅 CONFIG_FETCH 用它带回当前配置。
 func WriteAck(fw FrameWriter, taskID string, status commandpb.AckStatus, errCode int32, errMsg string, result []byte) error {
+	return WriteAckWithApply(fw, taskID, status, errCode, errMsg,
+		commandpb.ConfigApplyStatus_CONFIG_APPLY_STATUS_UNSPECIFIED, result)
+}
+
+// WriteAckWithApply 在 WriteAck 的基础上带上配置生效状态（manage-agent#27）。
+//
+// apply_status 只对 CMD_CONFIG_PUSH 有意义：控制面据此区分「已生效」、
+// 「待重启」与「被拒绝」，不必去解析 result 里的 JSON。
+func WriteAckWithApply(fw FrameWriter, taskID string, status commandpb.AckStatus, errCode int32, errMsg string,
+	applyStatus commandpb.ConfigApplyStatus, result []byte) error {
 	ack := &commandpb.CmdAckPayload{
 		TaskId:       taskID,
 		Status:       status,
 		ErrorCode:    errCode,
 		ErrorMessage: errMsg,
 		Result:       result,
+		ApplyStatus:  applyStatus,
 	}
 	body, err := proto.Marshal(ack)
 	if err != nil {

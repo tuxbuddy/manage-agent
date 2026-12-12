@@ -29,8 +29,11 @@ type HeartbeatRequest struct {
 	UptimeSeconds  int64                  `protobuf:"varint,3,opt,name=uptime_seconds,json=uptimeSeconds,proto3" json:"uptime_seconds,omitempty"`
 	CertExpiryTime int64                  `protobuf:"varint,4,opt,name=cert_expiry_time,json=certExpiryTime,proto3" json:"cert_expiry_time,omitempty"` // Unix timestamp, provided by Gateway
 	SystemInfo     []byte                 `protobuf:"bytes,5,opt,name=system_info,json=systemInfo,proto3" json:"system_info,omitempty"`                // Opaque system info payload
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// 当前生效配置的版本号（规范化哈希，manage-agent#27）。
+	// 控制面拿它与「期望版本」对账，发现「已下发但未生效」的漂移。
+	ConfigVersion string `protobuf:"bytes,6,opt,name=config_version,json=configVersion,proto3" json:"config_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HeartbeatRequest) Reset() {
@@ -96,6 +99,13 @@ func (x *HeartbeatRequest) GetSystemInfo() []byte {
 		return x.SystemInfo
 	}
 	return nil
+}
+
+func (x *HeartbeatRequest) GetConfigVersion() string {
+	if x != nil {
+		return x.ConfigVersion
+	}
+	return ""
 }
 
 type HeartbeatResponse struct {
@@ -371,14 +381,15 @@ var File_heartbeat_heartbeat_proto protoreflect.FileDescriptor
 
 const file_heartbeat_heartbeat_proto_rawDesc = "" +
 	"\n" +
-	"\x19heartbeat/heartbeat.proto\x12\x12tuxbuddy.heartbeat\x1a\x13common/common.proto\"\xe5\x01\n" +
+	"\x19heartbeat/heartbeat.proto\x12\x12tuxbuddy.heartbeat\x1a\x13common/common.proto\"\x8c\x02\n" +
 	"\x10HeartbeatRequest\x12:\n" +
 	"\bidentity\x18\x01 \x01(\v2\x1e.tuxbuddy.common.AgentIdentityR\bidentity\x12#\n" +
 	"\ragent_version\x18\x02 \x01(\tR\fagentVersion\x12%\n" +
 	"\x0euptime_seconds\x18\x03 \x01(\x03R\ruptimeSeconds\x12(\n" +
 	"\x10cert_expiry_time\x18\x04 \x01(\x03R\x0ecertExpiryTime\x12\x1f\n" +
 	"\vsystem_info\x18\x05 \x01(\fR\n" +
-	"systemInfo\"o\n" +
+	"systemInfo\x12%\n" +
+	"\x0econfig_version\x18\x06 \x01(\tR\rconfigVersion\"o\n" +
 	"\x11HeartbeatResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12 \n" +
 	"\fnew_cert_pem\x18\x02 \x01(\fR\n" +

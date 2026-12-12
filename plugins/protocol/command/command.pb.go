@@ -125,6 +125,69 @@ func (AckStatus) EnumDescriptor() ([]byte, []int) {
 	return file_command_command_proto_rawDescGZIP(), []int{1}
 }
 
+// CmdAckPayload is carried in a frame with Type=0x2F (CMD_ACK).
+// Sent by agent to acknowledge any CMD_* command (0x20-0x23). Result bytes
+// carry command-specific data (for example, CMD_CONFIG_FETCH places the
+// current configuration bytes in result).
+// ConfigApplyStatus 描述配置下发的生效状态（manage-agent#27）。
+//
+// 与 AckStatus 正交：ack 的 status 只说明「这个命令有没有被成功执行」，
+// apply_status 说明「下发的新配置是否已经真的在节点上生效」。
+type ConfigApplyStatus int32
+
+const (
+	ConfigApplyStatus_CONFIG_APPLY_STATUS_UNSPECIFIED ConfigApplyStatus = 0
+	// 全部变更已热生效，无需重启。
+	ConfigApplyStatus_CONFIG_APPLY_STATUS_APPLIED ConfigApplyStatus = 1
+	// 部分变更只能重启后生效；具体字段见 result 里的 JSON。
+	ConfigApplyStatus_CONFIG_APPLY_STATUS_PENDING_RESTART ConfigApplyStatus = 2
+	// 新配置被拒绝：运行态与磁盘都保持原样。
+	ConfigApplyStatus_CONFIG_APPLY_STATUS_REJECTED ConfigApplyStatus = 3
+)
+
+// Enum value maps for ConfigApplyStatus.
+var (
+	ConfigApplyStatus_name = map[int32]string{
+		0: "CONFIG_APPLY_STATUS_UNSPECIFIED",
+		1: "CONFIG_APPLY_STATUS_APPLIED",
+		2: "CONFIG_APPLY_STATUS_PENDING_RESTART",
+		3: "CONFIG_APPLY_STATUS_REJECTED",
+	}
+	ConfigApplyStatus_value = map[string]int32{
+		"CONFIG_APPLY_STATUS_UNSPECIFIED":     0,
+		"CONFIG_APPLY_STATUS_APPLIED":         1,
+		"CONFIG_APPLY_STATUS_PENDING_RESTART": 2,
+		"CONFIG_APPLY_STATUS_REJECTED":        3,
+	}
+)
+
+func (x ConfigApplyStatus) Enum() *ConfigApplyStatus {
+	p := new(ConfigApplyStatus)
+	*p = x
+	return p
+}
+
+func (x ConfigApplyStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ConfigApplyStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_command_command_proto_enumTypes[2].Descriptor()
+}
+
+func (ConfigApplyStatus) Type() protoreflect.EnumType {
+	return &file_command_command_proto_enumTypes[2]
+}
+
+func (x ConfigApplyStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ConfigApplyStatus.Descriptor instead.
+func (ConfigApplyStatus) EnumDescriptor() ([]byte, []int) {
+	return file_command_command_proto_rawDescGZIP(), []int{2}
+}
+
 // CmdUpgradePayload is carried in a frame with Type=0x20 (CMD_UPGRADE).
 // Sent by Gateway to instruct an agent to download and install a new binary.
 type CmdUpgradePayload struct {
@@ -387,17 +450,15 @@ func (x *CmdRestartPayload) GetReason() string {
 	return ""
 }
 
-// CmdAckPayload is carried in a frame with Type=0x2F (CMD_ACK).
-// Sent by agent to acknowledge any CMD_* command (0x20-0x23). Result bytes
-// carry command-specific data (for example, CMD_CONFIG_FETCH places the
-// current configuration bytes in result).
 type CmdAckPayload struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	Status        AckStatus              `protobuf:"varint,2,opt,name=status,proto3,enum=tuxbuddy.command.AckStatus" json:"status,omitempty"`
-	ErrorCode     int32                  `protobuf:"varint,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
-	ErrorMessage  string                 `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	Result        []byte                 `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	TaskId       string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	Status       AckStatus              `protobuf:"varint,2,opt,name=status,proto3,enum=tuxbuddy.command.AckStatus" json:"status,omitempty"`
+	ErrorCode    int32                  `protobuf:"varint,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	ErrorMessage string                 `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	Result       []byte                 `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`
+	// 仅 CMD_CONFIG_PUSH 使用：配置下发的生效状态。其他命令为 UNSPECIFIED。
+	ApplyStatus   ConfigApplyStatus `protobuf:"varint,6,opt,name=apply_status,json=applyStatus,proto3,enum=tuxbuddy.command.ConfigApplyStatus" json:"apply_status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -467,6 +528,13 @@ func (x *CmdAckPayload) GetResult() []byte {
 	return nil
 }
 
+func (x *CmdAckPayload) GetApplyStatus() ConfigApplyStatus {
+	if x != nil {
+		return x.ApplyStatus
+	}
+	return ConfigApplyStatus_CONFIG_APPLY_STATUS_UNSPECIFIED
+}
+
 var File_command_command_proto protoreflect.FileDescriptor
 
 const file_command_command_proto_rawDesc = "" +
@@ -490,14 +558,15 @@ const file_command_command_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\"D\n" +
 	"\x11CmdRestartPayload\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xb9\x01\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x81\x02\n" +
 	"\rCmdAckPayload\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x123\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x1b.tuxbuddy.command.AckStatusR\x06status\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x03 \x01(\x05R\terrorCode\x12#\n" +
 	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x12\x16\n" +
-	"\x06result\x18\x05 \x01(\fR\x06result*\\\n" +
+	"\x06result\x18\x05 \x01(\fR\x06result\x12F\n" +
+	"\fapply_status\x18\x06 \x01(\x0e2#.tuxbuddy.command.ConfigApplyStatusR\vapplyStatus*\\\n" +
 	"\n" +
 	"ConfigMode\x12\x1b\n" +
 	"\x17CONFIG_MODE_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -506,7 +575,12 @@ const file_command_command_proto_rawDesc = "" +
 	"\tAckStatus\x12\x1a\n" +
 	"\x16ACK_STATUS_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12ACK_STATUS_SUCCESS\x10\x01\x12\x15\n" +
-	"\x11ACK_STATUS_FAILED\x10\x02B;Z9github.com/tuxbuddy/manage-agent/plugins/protocol/commandb\x06proto3"
+	"\x11ACK_STATUS_FAILED\x10\x02*\xa4\x01\n" +
+	"\x11ConfigApplyStatus\x12#\n" +
+	"\x1fCONFIG_APPLY_STATUS_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bCONFIG_APPLY_STATUS_APPLIED\x10\x01\x12'\n" +
+	"#CONFIG_APPLY_STATUS_PENDING_RESTART\x10\x02\x12 \n" +
+	"\x1cCONFIG_APPLY_STATUS_REJECTED\x10\x03B;Z9github.com/tuxbuddy/manage-agent/plugins/protocol/commandb\x06proto3"
 
 var (
 	file_command_command_proto_rawDescOnce sync.Once
@@ -520,25 +594,27 @@ func file_command_command_proto_rawDescGZIP() []byte {
 	return file_command_command_proto_rawDescData
 }
 
-var file_command_command_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_command_command_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
 var file_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_command_command_proto_goTypes = []any{
 	(ConfigMode)(0),               // 0: tuxbuddy.command.ConfigMode
 	(AckStatus)(0),                // 1: tuxbuddy.command.AckStatus
-	(*CmdUpgradePayload)(nil),     // 2: tuxbuddy.command.CmdUpgradePayload
-	(*CmdConfigPushPayload)(nil),  // 3: tuxbuddy.command.CmdConfigPushPayload
-	(*CmdConfigFetchPayload)(nil), // 4: tuxbuddy.command.CmdConfigFetchPayload
-	(*CmdRestartPayload)(nil),     // 5: tuxbuddy.command.CmdRestartPayload
-	(*CmdAckPayload)(nil),         // 6: tuxbuddy.command.CmdAckPayload
+	(ConfigApplyStatus)(0),        // 2: tuxbuddy.command.ConfigApplyStatus
+	(*CmdUpgradePayload)(nil),     // 3: tuxbuddy.command.CmdUpgradePayload
+	(*CmdConfigPushPayload)(nil),  // 4: tuxbuddy.command.CmdConfigPushPayload
+	(*CmdConfigFetchPayload)(nil), // 5: tuxbuddy.command.CmdConfigFetchPayload
+	(*CmdRestartPayload)(nil),     // 6: tuxbuddy.command.CmdRestartPayload
+	(*CmdAckPayload)(nil),         // 7: tuxbuddy.command.CmdAckPayload
 }
 var file_command_command_proto_depIdxs = []int32{
 	0, // 0: tuxbuddy.command.CmdConfigPushPayload.mode:type_name -> tuxbuddy.command.ConfigMode
 	1, // 1: tuxbuddy.command.CmdAckPayload.status:type_name -> tuxbuddy.command.AckStatus
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2, // 2: tuxbuddy.command.CmdAckPayload.apply_status:type_name -> tuxbuddy.command.ConfigApplyStatus
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_command_command_proto_init() }
@@ -551,7 +627,7 @@ func file_command_command_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_command_command_proto_rawDesc), len(file_command_command_proto_rawDesc)),
-			NumEnums:      2,
+			NumEnums:      3,
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,

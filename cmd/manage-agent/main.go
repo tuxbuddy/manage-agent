@@ -108,6 +108,25 @@ func run() error {
 
 	log.Info("starting manage-agent", "version", version.String())
 
+	// 配置应用器与运行时热值（manage-agent#27）。
+	//
+	// applier 是进程级的：控制面下发配置后由它校验、热生效、原子落盘并推进版本号；
+	// cfgRuntime 承载跨连接代际存活的热值——心跳上报器每个连接代际都会重建，
+	// 而配置是进程级的，热生效的值必须放在进程级状态里才不会在重连后丢失。
+	cfgRuntime := config.NewRuntime(cfg)
+	applier := config.NewApplier(*configPath, cfg)
+
+	// 可热生效的配置项。未登记的字段一律归入「待重启」清单，由回执如实告知，
+	// 不会假装已生效。
+	applier.RegisterHot("log.level", func(newCfg, oldCfg *config.Config) error {
+		log.SetLevel(logx.ParseLogLevelOr(newCfg.Log.Level, logx.LevelInfo))
+		return nil
+	})
+	applier.RegisterHot("heartbeat_interval_sec", func(newCfg, oldCfg *config.Config) error {
+		cfgRuntime.SetHeartbeatIntervalSec(newCfg.HeartbeatInterval)
+		return nil
+	})
+
 	// cgroup 资源限制
 	if cfg.CGroup.Enabled {
 		if err := cgroup.Apply(cfg.CGroup.CGroupPath, cfg.CGroup.CPUPercent, cfg.CGroup.MemoryMB); err != nil {
@@ -222,7 +241,7 @@ func run() error {
 	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
 	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
 	// 通过 epoch-scoped context 控制生命周期。
-	go connectionSupervisor(conn, reconnector, agentID, cfg, *configPath, store, quit, log)
+	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, quit, log)
 
 	// 任务工作目录清理器：跟随进程生命周期周期性 sweep
 	// <DataDir>/tasks/ 下按 task 划分的子目录，按 mtime 删除超过 TTL
@@ -235,12 +254,23 @@ func run() error {
 		<-quit
 		cleanerCancel()
 	}()
-	taskrunner.NewWorkDirCleaner(
+	cleaner := taskrunner.NewWorkDirCleaner(
 		tasksDir,
 		time.Duration(cfg.Taskrunner.WorkDirTTLSec)*time.Second,
 		time.Duration(cfg.Taskrunner.WorkDirCleanupIntervalSec)*time.Second,
 		log,
-	).Start(cleanerCtx)
+	)
+	cleaner.Start(cleanerCtx)
+
+	// 任务目录清理的保留时长与扫描周期支持热生效（manage-agent#27）。
+	applier.RegisterHot("taskrunner.workdir_ttl_sec", func(newCfg, oldCfg *config.Config) error {
+		cleaner.SetTTL(time.Duration(newCfg.Taskrunner.WorkDirTTLSec) * time.Second)
+		return nil
+	})
+	applier.RegisterHot("taskrunner.workdir_cleanup_interval_sec", func(newCfg, oldCfg *config.Config) error {
+		cleaner.SetInterval(time.Duration(newCfg.Taskrunner.WorkDirCleanupIntervalSec) * time.Second)
+		return nil
+	})
 	log.Info("taskrunner workdir cleaner started",
 		"tasks_dir", tasksDir,
 		"ttl_sec", cfg.Taskrunner.WorkDirTTLSec,
@@ -268,6 +298,8 @@ func connectionSupervisor(
 	reconnector *connector.Reconnector,
 	agentID uint64,
 	cfg *config.Config,
+	cfgRuntime *config.Runtime,
+	applier *config.Applier,
 	configPath string,
 	store *data.OngoingStore,
 	quit <-chan struct{},
@@ -283,8 +315,11 @@ func connectionSupervisor(
 
 		// --- 启动依赖 conn 的组件 ---
 
-		// 心跳
+		// 心跳。间隔与生效配置版本都取自进程级状态：配置热生效后
+		// 无需重连，下一次心跳就按新间隔排期并带上新版本号。
 		hbReporter := heartbeat.New(conn, cfg.HeartbeatInterval, agentID, log)
+		hbReporter.SetIntervalProvider(cfgRuntime.HeartbeatInterval)
+		hbReporter.SetConfigVersionProvider(applier.Version)
 		hbReporter.Start()
 
 		// 小数据上报器
@@ -295,17 +330,14 @@ func connectionSupervisor(
 		dispatcher := connector.NewDispatcher(log)
 		dispatcher.Register(protocol.TypeDataSmallResp, reporter.HandleAck)
 
-		// 控制面 CMD_* handler
-		reloadFn := func(b []byte) error {
-			_, err := config.Load(configPath)
-			return err
-		}
+		// 控制面 CMD_* handler。配置下发交给 applier：它负责校验、热生效、
+		// 原子落盘与版本推进，回执据此区分「已生效 / 待重启 / 被拒绝」。
 		dispatcher.Register(protocol.TypeCmdRestart,
 			command.NewRestartHandler(conn, log).Handle)
 		dispatcher.Register(protocol.TypeCmdConfigFetch,
 			command.NewConfigFetchHandler(conn, configPath, log).Handle)
 		dispatcher.Register(protocol.TypeCmdConfigPush,
-			command.NewConfigPushHandler(conn, configPath, reloadFn, log).Handle)
+			command.NewConfigPushHandler(conn, applier.Apply, log).Handle)
 		dispatcher.Register(protocol.TypeCmdUpgrade,
 			command.NewUpgradeHandler(conn, log).Handle)
 

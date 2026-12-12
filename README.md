@@ -118,6 +118,7 @@ agent/
 │   └── uninstall.sh          # 一键卸载
 └── docs/
     ├── agent-v3.md           # 架构与运行时模型
+    ├── config-apply.md       # 配置下发与生效回执口径（APPLIED / PENDING_RESTART / REJECTED）
     └── deployment.md         # 部署与运维手册
 ```
 

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tuxbuddy/manage-agent/internal/command"
+	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/connector"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	commandpb "github.com/tuxbuddy/manage-agent/plugins/protocol/command"
@@ -34,7 +35,7 @@ func TestIntegration_DispatcherWithAllHandlers(t *testing.T) {
 	// 准备一份磁盘 config，给 CONFIG_FETCH 用。
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
-	cfgBytes := []byte("log:\n  level: info\nheartbeat_interval: 30s\n")
+	cfgBytes := []byte("log:\n  level: info\nheartbeat_interval_sec: 30\n")
 	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
@@ -49,7 +50,15 @@ func TestIntegration_DispatcherWithAllHandlers(t *testing.T) {
 
 	disp.Register(protocol.TypeCmdRestart, command.NewRestartHandler(fw, logx.Nop()).Handle)
 	disp.Register(protocol.TypeCmdConfigFetch, command.NewConfigFetchHandler(fw, cfgPath, logx.Nop()).Handle)
-	disp.Register(protocol.TypeCmdConfigPush, command.NewConfigPushHandler(fw, cfgPath, func(_ []byte) error { return nil }, logx.Nop()).Handle)
+	// 配置下发走真实的应用器：校验 → 热生效 → 原子落盘，
+	// 这样集成测试覆盖的是真实链路，而不是一个永远成功的桩。
+	curCfg, err := config.Parse(cfgBytes)
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	applier := config.NewApplier(cfgPath, curCfg)
+	applier.RegisterHot("log.level", func(newCfg, oldCfg *config.Config) error { return nil })
+	disp.Register(protocol.TypeCmdConfigPush, command.NewConfigPushHandler(fw, applier.Apply, logx.Nop()).Handle)
 	disp.Register(protocol.TypeCmdUpgrade, command.NewUpgradeHandler(fw, logx.Nop()).Handle)
 
 	// --- CMD_CONFIG_FETCH ---
