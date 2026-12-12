@@ -95,6 +95,7 @@ agent/
 ├── internal/
 │   ├── agentlog/             # 日志门面
 │   ├── action/               # 运维动作执行：upgrade/restart/config/artifact
+│   ├── bpfevent/            # BPF 事件契约 bpf-event/v1：校验 + 统一构造器（跑共享黄金向量）
 │   ├── cgroup/               # 自身资源限制
 │   ├── config/               # 配置解析与热更新
 │   ├── connector/            # TCP + mTLS 连接管理、断线重连
@@ -113,6 +114,7 @@ agent/
 │   ├── build-tar.sh          # 打包离线安装包
 │   ├── install.sh            # 一键安装
 │   ├── manage-agent.service     # systemd unit
+│   ├── sync-bpf-event-vectors.sh # 同步 system-monitor 的 BPF 事件黄金向量（契约漂移门禁用）
 │   └── uninstall.sh          # 一键卸载
 └── docs/
     ├── agent-v3.md           # 架构与运行时模型
