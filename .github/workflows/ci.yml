@@ -56,3 +56,25 @@ jobs:
           cache: true
       - name: Race detector
         run: go test -race ./internal/plugin ./internal/httpreport ./internal/config ./internal/command ./internal/heartbeat ./internal/taskrunner ./cmd/manage-agent -count=1
+
+  # plugins/ebpf-sensor 是独立 Go module，根目录 go build/test ./... 不会覆盖，需单独检查。
+  ebpf-sensor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: plugins/ebpf-sensor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/ebpf-sensor/go.mod
+          cache-dependency-path: plugins/ebpf-sensor/go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Tests
+        run: go test -race ./... -count=1
+      - name: Cross-compile linux/arm64 (CGO_ENABLED=0)
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
