@@ -450,8 +450,10 @@ enable: true
 	if sec < 0 || sec > 59 {
 		t.Errorf("rand-sec minute = %d, out of [0,59]", sec)
 	}
-	if p.jitter <= 0 || p.jitter >= time.Minute {
-		t.Errorf("rand-sec jitter = %v, want within (0, 1m)", p.jitter)
+	// R(0-59) 展开出的秒位**可以合法地是 0**（随机到 0 秒），此时抖动为 0：
+	// 断言写成 (0, 1m) 会让这条用例有 1/60 的概率随机失败（CI 上已实际发生）。
+	if p.jitter < 0 || p.jitter >= time.Minute {
+		t.Errorf("rand-sec jitter = %v, want within [0, 1m)", p.jitter)
 	}
 }
 
