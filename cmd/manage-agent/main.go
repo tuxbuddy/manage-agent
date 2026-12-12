@@ -30,6 +30,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/httpreport"
 	"github.com/tuxbuddy/manage-agent/internal/identity"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/register"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
@@ -116,6 +117,12 @@ func run() error {
 	cfgRuntime := config.NewRuntime(cfg)
 	applier := config.NewApplier(*configPath, cfg)
 
+	// 节点本地策略引擎（manage-agent#29）：控制面下发的命令/动作先经本地
+	// 裁决，不满足即拒绝并回执 DENIED_BY_LOCAL_POLICY。enable=false 时
+	// 保持历史行为；配置非法时 fail closed。两个通道（HTTP 直连与 TCP 帧）
+	// 共用同一个引擎，配置热下发通过 applier 热字段回调 Update。
+	polEngine := policy.New(cfg.Policy, log)
+
 	// cgroup 资源限制
 	if cfg.CGroup.Enabled {
 		if err := cgroup.Apply(cfg.CGroup.CGroupPath, cfg.CGroup.CPUPercent, cfg.CGroup.MemoryMB); err != nil {
@@ -158,7 +165,7 @@ func run() error {
 		}
 		controlPlane := cfg.ControlPlane
 		controlPlane.PluginsConfDir = cfg.PluginsConfDir
-		return httpreport.Run(quit, controlPlane, cfg.DataDir, version.Version, log, pluginManager)
+		return httpreport.Run(quit, controlPlane, cfg.DataDir, version.Version, log, pluginManager, polEngine)
 	}
 
 	// 连接到网关。
@@ -253,12 +260,12 @@ func run() error {
 	// 可热生效的配置项。未登记的字段一律归入「待重启」清单，由回执如实告知，
 	// 不会假装已生效。登记必须在配置下发 handler 挂上之前完成，否则早到的
 	// 下发会被误判成「待重启」。
-	registerHotConfigFields(applier, log, cfgRuntime, cleaner)
+	registerHotConfigFields(applier, log, cfgRuntime, cleaner, polEngine)
 
 	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
 	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
 	// 通过 epoch-scoped context 控制生命周期。
-	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, quit, log)
+	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, polEngine, quit, log)
 
 	// 目录保护
 	installDir := BasePath
@@ -286,6 +293,7 @@ func connectionSupervisor(
 	applier *config.Applier,
 	configPath string,
 	store *data.OngoingStore,
+	polEngine *policy.Engine,
 	quit <-chan struct{},
 	log logx.Logger,
 ) {
@@ -344,6 +352,7 @@ func connectionSupervisor(
 		runner, runnerErr := taskrunner.NewRunner(taskrunner.Config{
 			AgentID:  agentID,
 			TasksDir: filepath.Join(cfg.DataDir, "tasks"),
+			Policy:   polEngine,
 			Download: func(ctx context.Context, md5, artifactID string, w io.Writer) error {
 				return artifactClient.DownloadChunks(ctx, md5, artifactID, w)
 			},
@@ -359,7 +368,7 @@ func connectionSupervisor(
 			Upgrader:       upgrader,
 			Puller:         puller,
 			Runner:         runner,
-			Exec:           action.NewExecExecutor(upRep, log),
+			Exec:           action.NewExecExecutor(upRep, polEngine, log),
 			Reporter:       upRep,
 			FileReporter:   fpRep,
 			RunnerReporter: rnRep,

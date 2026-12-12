@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 const (
@@ -20,8 +22,10 @@ const (
 type commandWorker struct {
 	client *Client
 	// agentID 动态读取当前节点 ID：重注册会换发新 ID，上报必须跟随。
-	agentID   func() uint64
-	workDir   string
+	agentID func() uint64
+	workDir string
+	// policy 是节点本地策略引擎（manage-agent#29）；nil = 不裁决。
+	policy    *policy.Engine
 	maxOutput int64
 	// hostRoot 非空时命令在宿主机根文件系统内执行（k8s 里是 /host），
 	// 让 df、tail /var/log/... 这类命令看到宿主机而不是容器。
@@ -30,12 +34,13 @@ type commandWorker struct {
 }
 
 func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
-	hostRoot string, log logx.Logger,
+	hostRoot string, pol *policy.Engine, log logx.Logger,
 ) *commandWorker {
 	return &commandWorker{
 		client:    client,
 		agentID:   agentID,
 		workDir:   workDir,
+		policy:    pol,
 		maxOutput: maxOutput,
 		hostRoot:  hostRoot,
 		log:       log,
@@ -58,7 +63,43 @@ func (w *commandWorker) loop(ctx context.Context, queue <-chan CommandTask) {
 }
 
 // process 执行一条命令并回传；回传失败按指数退避重试。
+// 执行前先过节点本地策略（manage-agent#29）：命令行黑/白名单与超时上限，
+// 不满足即拒绝执行，并以 status="denied" 的 CommandReport 回执，
+// 控制面据此区分「节点拒了」与「执行失败」。
 func (w *commandWorker) process(ctx context.Context, task CommandTask) {
+	if d := w.policy.CheckAction("command"); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
+	if d := w.policy.CheckCommand(task.CommandLine); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
+	if d := w.policy.CheckTimeout(time.Duration(task.TimeoutSec) * time.Second); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
 	w.log.Info("executing command task",
 		"action_id", task.ActionID,
 		"title", task.Title,
@@ -79,14 +120,19 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 		"exit_code", execution.ExitCode,
 		"elapsed", time.Since(started))
 
-	report := CommandReport{
+	w.deliver(ctx, task, CommandReport{
 		Status:     execution.Status,
 		ExitCode:   execution.ExitCode,
 		Output:     execution.Output,
 		Error:      execution.Error,
 		StartedAt:  execution.StartedAt,
 		FinishedAt: execution.FinishedAt,
-	}
+	})
+}
+
+// deliver 把一条命令结果（执行结果或策略拒绝回执）回传控制面，
+// 失败按指数退避重试 reportAttempts 次。
+func (w *commandWorker) deliver(ctx context.Context, task CommandTask, report CommandReport) {
 	delay := time.Second
 	for attempt := 1; attempt <= reportAttempts; attempt++ {
 		reportCtx, cancel := context.WithTimeout(context.Background(), reportTimeout)

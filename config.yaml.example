@@ -41,6 +41,41 @@ taskrunner:
   workdir_ttl_sec: 86400
   workdir_cleanup_interval_sec: 0
 
+# 节点本地策略（issue #29）：控制面下发的命令/运维动作在执行前先经本地
+# 裁决，不满足即拒绝并回执 DENIED_BY_LOCAL_POLICY，控制面据此区分
+# 「节点拒了」与「执行失败」。本地策略优先于控制面意志：控制面可收紧、
+# 不可放宽。enable=false 时完全不裁决（历史行为）；enable=true 但配置
+# 非法（glob 语法错误、相对路径、负数超时）时 fail closed：一律拒绝。
+# 经 config_push 下发的 policy.* 字段支持热生效（非法下发会被整体拒绝）。
+#
+# 匹配规则：
+# - deny_commands / allow_commands：含 glob 元字符（* ? [）按整条命令行
+#   glob 匹配（如 "mkfs*"、"sudo *"）；纯文本按前缀匹配（如 "mkfs"
+#   命中 "mkfs.ext4 /dev/sda"）。黑名单优先于白名单。
+# - deny_actions：运维动作名精确匹配（upgrade/restart/config_push/
+#   config_fetch/run_artifact/package_install/file_pull/plugin_action，
+#   HTTP 命令通道按 "command" 参与裁决）。
+# - max_timeout_sec：执行超时上限；控制面请求超过即拒绝；0 = 不限制。
+# - restrict_paths：文件写入允许的绝对路径前缀（空 = 不限制）。
+# - deny_paths：禁止读写的绝对路径前缀（对写与读同时生效，优先于白名单）。
+policy:
+  enable: false
+  version: ""
+  deny_commands:
+    - "rm -rf /"
+    - "mkfs*"
+    - "dd if=*of=/dev/*"
+    - "shutdown*"
+    - "reboot*"
+    - "sudo *"
+    - ":(){ :|:& };:"
+  allow_commands: []
+  deny_actions: []
+  max_timeout_sec: 0
+  restrict_paths: []
+  deny_paths:
+    - "/etc/shadow"
+
 # HTTP 控制面模式（manage-service 直连，不建立 TCP 帧连接）
 control_plane:
   enabled: false

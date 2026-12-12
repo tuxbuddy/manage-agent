@@ -8,6 +8,7 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 // exitProcess 便于测试替换。
@@ -15,6 +16,7 @@ var exitProcess = func(code int) { os.Exit(code) }
 
 func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
+	pol *policy.Engine,
 ) {
 	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
 	if interval < 3*time.Second {
@@ -35,7 +37,7 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			return
 		}
 		for _, task := range tasks {
-			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins)
+			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins, pol)
 			if err := reportWithRetry(ctx, client, id, task.TargetID, report); err != nil {
 				log.Warn("report ops result failed", "target_id", task.TargetID, logx.ErrKey, err)
 			}

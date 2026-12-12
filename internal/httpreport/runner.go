@@ -14,6 +14,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 const (
@@ -58,8 +59,9 @@ func (g *identityGuard) id() uint64 {
 // 启动时先注册（无持久状态时，失败按指数退避重试）并立即心跳/拉取一次，
 // 之后按间隔重复；命令拉取与仓库应用在独立 goroutine 中执行，
 // 不会阻塞心跳与退出响应。
+// pol 是节点本地策略引擎（manage-agent#29），nil = 不裁决。
 func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log logx.Logger,
-	plugins PluginController,
+	plugins PluginController, pol *policy.Engine,
 ) error {
 	cfg = preparePaths(cfg, dataDir)
 	client, err := NewClient(cfg)
@@ -181,7 +183,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 				hostRoot = ""
 			}
 		}
-		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, log)
+		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, pol, log)
 		for i := 0; i < workerCount; i++ {
 			commandWorkers.Add(1)
 			go func() {
@@ -215,7 +217,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		defer pluginServer.Stop()
 	}
 	if cfg.EnableOps {
-		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
+		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol)
 		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {

@@ -25,6 +25,11 @@ type CommandReport struct {
 	FinishedAt int64  `json:"finished_at"`
 }
 
+// ReportStatusDenied 表示命令被节点本地策略拒绝（manage-agent#29）。
+// 与 success / failed / timeout 并列；Error 字段携带
+// "DENIED_BY_LOCAL_POLICY: <原因>: <详情>" 格式的结构化拒绝原因。
+const ReportStatusDenied = "denied"
+
 // CommandTasks 拉取并租用本节点的待执行命令。
 func (c *Client) CommandTasks(ctx context.Context, agentID uint64, limit int) ([]CommandTask, error) {
 	path := fmt.Sprintf("/api/v1/agents/%d/command-tasks?limit=%d", agentID, limit)
