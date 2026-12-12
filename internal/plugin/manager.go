@@ -84,7 +84,8 @@ type Manager struct {
 
 // NewPluginManager 扫描 config.PluginsConfDir 下的插件配置文件（yaml），
 // 逐个反序列化并校验，成功且启用的插件会被加入 Plugins。
-// 若插件配置中 run_on_boot 为 true，会在这里就拉起一次；
+// 若已启用插件配置中 run_on_boot 为 true，会在这里就拉起一次；
+// 禁用（enable=false）的插件仅登记到 AllPlugins 供查询与手动执行，不做任何自动启动；
 // 同名插件重复会返回错误。
 func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) {
 	pluginManager := &Manager{
@@ -128,6 +129,13 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 		}
 		pluginManager.AllPlugins[plugin.Name] = plugin
 
+		// enable 是自动启动的总开关：禁用插件既不执行 run_on_boot，也不注册 cron 调度，
+		// 避免运行时被 SetEnabled(false) 停止的插件在 agent 重启后又被拉起。
+		if !plugin.Enable {
+			log.Info("Plugin is not enabled, skipping", "plugin", plugin.Name)
+			continue
+		}
+
 		if plugin.RunOnBoot {
 			rp, err := pluginManager.RunPlugin(plugin)
 			if err != nil {
@@ -137,10 +145,6 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 			pluginManager.RunningPlugins[plugin.Name] = rp
 		}
 
-		if !plugin.Enable {
-			log.Info("Plugin is not enabled, skipping", "plugin", plugin.Name)
-			continue
-		}
 		log.Info("Loaded plugin", "plugin", plugin.Name, "cron", plugin.Cron, "enable", plugin.Enable, "run_on_boot", plugin.RunOnBoot)
 		pluginManager.Plugins[plugin.Name] = plugin
 	}

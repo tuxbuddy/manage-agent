@@ -304,8 +304,8 @@ version: v1.0.0
 | `args` | string | 可选 | 传给可执行文件的参数字符串，按空白分隔 |
 | `cron` | string | 必填 | 调度表达式，见下方 [9.3](#93-cron-表达式) |
 | `timeout` | int | 可选 | 单次执行的超时时间，单位秒；见下方 [9.4](#94-timeout-语义) |
-| `enable` | bool | 可选 | 是否启用 cron 调度；`false` 时不会周期性拉起，但 `run_on_boot` 仍会生效 |
-| `run_on_boot` | bool | 可选 | 是否在 agent 启动时立刻拉起一次；对常驻进程尤其有用 |
+| `enable` | bool | 可选 | 是否启用插件（自动启动总开关）；`false` 时既不按 cron 调度，也不执行 `run_on_boot`（仍可手动触发一次） |
+| `run_on_boot` | bool | 可选 | 是否在 agent 启动时立刻拉起一次（仅对 `enable=true` 生效）；对常驻进程尤其有用 |
 
 ### 9.3 cron 表达式
 
@@ -327,8 +327,10 @@ version: v1.0.0
 | --- | --- | --- |
 | true | true | agent 启动时立即拉起一次，之后按 cron 周期调度 |
 | true | false | 只按 cron 周期调度 |
-| false | true | 启动时拉起一次，之后不再由 cron 触发（适合一次性初始化脚本） |
-| false | false | 相当于禁用该插件，agent 不会拉起 |
+| false | true | 插件处于禁用状态，agent 启动时不拉起，也不按 cron 调度；需要时可手动触发一次 |
+| false | false | 禁用该插件，agent 不会自动拉起，也不按 cron 调度 |
+
+> 说明：`enable` 是自动启动的总开关。早期版本曾在 `enable=false` 时仍执行 `run_on_boot`（用于一次性初始化脚本）；现版本统一为「禁用即不自动启动」，避免在控制台禁用插件并重启 agent 后插件被重新拉起。一次性初始化任务可设为 `enable=true`、`run_on_boot=true` 并保留合法 cron，或通过控制面 / `RunNow` 手动触发。
 
 ### 9.6 部署建议
 

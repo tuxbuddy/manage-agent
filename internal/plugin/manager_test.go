@@ -526,6 +526,173 @@ run_on_boot: false
 	}
 }
 
+// writeMarkerPlugin 写入一个向 marker 文件追加一行 "ran" 后正常退出的脚本，
+// 用于断言插件是否被实际拉起（不依赖 /proc，macOS 与 Linux 均可运行）。
+func writeMarkerPlugin(t *testing.T, dir, name, marker string) string {
+	t.Helper()
+	script := filepath.Join(dir, name+".sh")
+	content := "#!/bin/sh\necho ran >> " + strconv.Quote(marker) + "\nexit 0\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write marker plugin: %v", err)
+	}
+	return script
+}
+
+func countMarkerLines(t *testing.T, marker string) int {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	s := strings.TrimSpace(string(data))
+	if s == "" {
+		return 0
+	}
+	return len(strings.Split(s, "\n"))
+}
+
+func waitMarkerLines(t *testing.T, marker string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := countMarkerLines(t, marker); got >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("marker %s lines = %d, want >= %d", marker, countMarkerLines(t, marker), want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestNewPluginManager_EnableRunOnBootMatrix 覆盖 enable × run_on_boot 四种组合：
+// enable=false 时既不执行 run_on_boot，也不响应高频 cron；enable=true 时行为保持不变。
+func TestNewPluginManager_EnableRunOnBootMatrix(t *testing.T) {
+	cases := []struct {
+		name      string
+		enable    bool
+		runOnBoot bool
+		wantRun   bool
+	}{
+		{"enabled with run_on_boot", true, true, true},
+		{"enabled without run_on_boot", true, false, false},
+		{"disabled with run_on_boot", false, true, false},
+		{"disabled without run_on_boot", false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			confDir := t.TempDir()
+			execDir := t.TempDir()
+			marker := filepath.Join(execDir, "marker.log")
+			execPath := writeMarkerPlugin(t, execDir, "demo", marker)
+
+			yamlContent := "name: demo\n" +
+				"cron: \"@every 100ms\"\n" +
+				"exec_path: " + execPath + "\n" +
+				"timeout: 30\n" +
+				"enable: " + strconv.FormatBool(tc.enable) + "\n" +
+				"run_on_boot: " + strconv.FormatBool(tc.runOnBoot) + "\n"
+			writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+
+			mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
+			if err != nil {
+				t.Fatalf("NewPluginManager: %v", err)
+			}
+			mgr.Start()
+			if tc.wantRun {
+				waitMarkerLines(t, marker, 1)
+			} else {
+				// 给高频 cron（100ms）留出多次触发窗口，确认禁用插件始终未被拉起。
+				time.Sleep(300 * time.Millisecond)
+			}
+			mgr.Stop()
+
+			if got := countMarkerLines(t, marker); (got > 0) != tc.wantRun {
+				t.Fatalf("executions = %d, wantRun = %v", got, tc.wantRun)
+			}
+			if mgr.AllPlugins["demo"] == nil {
+				t.Fatal("plugin should be registered in AllPlugins")
+			}
+			snap := mgr.Snapshot()
+			if len(snap) != 1 || snap[0].Enabled != tc.enable {
+				t.Fatalf("snapshot = %+v", snap)
+			}
+			if !tc.enable && snap[0].Status != "disabled" {
+				t.Fatalf("disabled plugin status = %q, want disabled", snap[0].Status)
+			}
+		})
+	}
+}
+
+// TestManagerDisablePersistsAcrossReloadWithRunOnBoot 复现控制台禁用后重启 agent 的场景：
+// SetEnabled(false) 回写配置后重新加载，run_on_boot=true 不得让插件复活。
+func TestManagerDisablePersistsAcrossReloadWithRunOnBoot(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	marker := filepath.Join(execDir, "marker.log")
+	execPath := writeMarkerPlugin(t, execDir, "demo", marker)
+
+	yamlContent := "name: demo\n" +
+		"cron: \"@every 1h\"\n" +
+		"exec_path: " + execPath + "\n" +
+		"timeout: 30\n" +
+		"enable: true\n" +
+		"run_on_boot: true\n"
+	writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+	cfg := &config.Config{PluginsConfDir: confDir}
+
+	mgr1, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("first NewPluginManager: %v", err)
+	}
+	waitMarkerLines(t, marker, 1)
+	mgr1.CleanupRunningPlugins()
+
+	if err := mgr1.SetEnabled("demo", false); err != nil {
+		t.Fatalf("SetEnabled(false): %v", err)
+	}
+
+	mgr2, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("second NewPluginManager: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := countMarkerLines(t, marker); got != 1 {
+		t.Fatalf("marker lines after reload = %d, want 1 (disabled plugin must not auto-start)", got)
+	}
+	if snap := mgr2.Snapshot(); len(snap) != 1 || snap[0].Status != "disabled" {
+		t.Fatalf("snapshot after reload = %+v", snap)
+	}
+}
+
+// TestManagerRunNowAllowedWhenDisabled 锁定边界：禁用仅关闭自动启动，
+// 运维人员显式调用 RunNow 执行一次性任务仍然允许。
+func TestManagerRunNowAllowedWhenDisabled(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	marker := filepath.Join(execDir, "marker.log")
+	execPath := writeMarkerPlugin(t, execDir, "demo", marker)
+
+	yamlContent := "name: demo\n" +
+		"cron: \"*/5 * * * *\"\n" +
+		"exec_path: " + execPath + "\n" +
+		"timeout: 30\n" +
+		"enable: false\n" +
+		"run_on_boot: false\n"
+	writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	if err := mgr.RunNow("demo"); err != nil {
+		t.Fatalf("RunNow on disabled plugin: %v", err)
+	}
+	waitMarkerLines(t, marker, 1)
+}
+
 func TestRunningPlugin_Stop_SkipsOtherScriptProcess(t *testing.T) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {
