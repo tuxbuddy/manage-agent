@@ -533,8 +533,10 @@ func TestRunningPlugin_Stop_SkipsOtherScriptProcess(t *testing.T) {
 	// 进程的实际脚本与插件声明的路径不一致：不能误杀
 	rp.Plugin.ExecPath = rp.Plugin.ExecPath + ".declared"
 
-	if err := rp.Stop(); err != nil {
-		t.Fatalf("Stop() error = %v", err)
+	// #24：脚本路径对不上时不能静默返回成功——调用方（SetEnabled / StopNow /
+	// runScheduled）会把 nil 当成「已停止」，进而继续拉起新实例。
+	if err := rp.Stop(); err == nil {
+		t.Fatal("Stop() 应返回错误：脚本路径不匹配，不能谎报已停止")
 	}
 	if !processGroupAlive(rp.Pid) {
 		t.Fatalf("plugin process group %d was killed although it is not the target", rp.Pid)
