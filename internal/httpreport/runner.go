@@ -2,6 +2,7 @@ package httpreport
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
@@ -153,6 +155,66 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 	// 命令任务与心跳分离：执行长命令时不阻塞心跳；worker 数量有界。
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
+
+	// 结果 Outbox（issue #3）：命令/运维结果先落盘再回传，回传失败不丢，
+	// 重启/断线恢复后由补发循环按 (task_id, attempt, fencing) 幂等补投。
+	// 打开失败只降级为旧的「尽力而为直传」并打错误日志，不影响上报主链路。
+	var reportOutbox *outbox.Store
+	if cfg.Outbox.Enable && (cfg.ExecuteCommands || cfg.EnableOps) {
+		obPath := strings.TrimSpace(cfg.Outbox.DBPath)
+		if obPath == "" {
+			obPath = filepath.Join(dataDir, "report_outbox.db")
+		}
+		limits := outbox.Limits{
+			MaxEntries:      cfg.Outbox.MaxEntries,
+			PendingCap:      cfg.Outbox.PendingCap,
+			RetainAckedSec:  cfg.Outbox.RetainAckedSec,
+			MaxSendAttempts: cfg.Outbox.MaxSendAttempts,
+		}
+		store, obErr := outbox.Open(obPath, limits, log)
+		if obErr != nil {
+			log.Error("report outbox unavailable; results will not survive restarts",
+				"path", obPath, logx.ErrKey, obErr)
+		} else {
+			reportOutbox = store
+			defer store.Close()
+			disp := outbox.NewDispatcher(store, map[string]outbox.SenderFunc{
+				outbox.KindCommand: func(ctx context.Context, e outbox.Entry) error {
+					var rpt CommandReport
+					if err := json.Unmarshal(e.Payload, &rpt); err != nil {
+						return fmt.Errorf("unmarshal outbox payload: %w", err)
+					}
+					rpt.Attempt = e.Attempt
+					rpt.FencingToken = e.FencingToken
+					sendCtx, cancel := context.WithTimeout(ctx, reportTimeout)
+					defer cancel()
+					return client.ReportCommandTask(sendCtx, ids.id(), e.RefID, rpt)
+				},
+				outbox.KindOps: func(ctx context.Context, e outbox.Entry) error {
+					var rpt OpsReport
+					if err := json.Unmarshal(e.Payload, &rpt); err != nil {
+						return fmt.Errorf("unmarshal outbox payload: %w", err)
+					}
+					rpt.Attempt = e.Attempt
+					rpt.FencingToken = e.FencingToken
+					sendCtx, cancel := context.WithTimeout(ctx, reportTimeout)
+					defer cancel()
+					return client.ReportOps(sendCtx, ids.id(), e.RefID, rpt)
+				},
+			}, log)
+			if cfg.Outbox.ReplayIntervalSec > 0 {
+				disp.SetInterval(time.Duration(cfg.Outbox.ReplayIntervalSec) * time.Second)
+			}
+			go disp.Run(runCtx)
+			if stats, statsErr := store.Stats(); statsErr == nil && stats.Pending > 0 {
+				log.Info("report outbox has unreported results; replay started",
+					"path", obPath, "pending", stats.Pending)
+			} else {
+				log.Info("report outbox enabled", "path", obPath)
+			}
+		}
+	}
+
 	commandQueue := make(chan CommandTask, 64)
 	var commandWorkers sync.WaitGroup
 	var loops sync.WaitGroup
@@ -183,7 +245,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 				hostRoot = ""
 			}
 		}
-		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, pol, log)
+		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, pol, reportOutbox, log)
 		for i := 0; i < workerCount; i++ {
 			commandWorkers.Add(1)
 			go func() {
@@ -217,7 +279,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		defer pluginServer.Stop()
 	}
 	if cfg.EnableOps {
-		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol)
+		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol, reportOutbox)
 		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {

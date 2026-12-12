@@ -91,6 +91,9 @@ type ControlPlaneConfig struct {
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
 	CommandHostRoot string `yaml:"command_host_root" json:"command_host_root,omitempty"`
 
+	// Outbox 是命令/运维结果的本地持久化 Outbox（issue #3）。
+	Outbox OutboxConfig `yaml:"outbox" json:"outbox"`
+
 	// EnableOps 开启运维任务轮询（升级/重启/配置下发回取/物料执行/包安装）。
 	// 远程运维属于高危能力，默认关闭，需显式启用。
 	EnableOps bool `yaml:"enable_ops" json:"enable_ops,omitempty"`
@@ -123,6 +126,29 @@ type ControlPlaneConfig struct {
 	InventoryIntervalSec int `yaml:"inventory_interval_sec" json:"inventory_interval_sec,omitempty"`
 	// ArtifactDir 物料下载临时目录；缺省 <data_dir>/artifacts。
 	ArtifactDir string `yaml:"artifact_dir" json:"artifact_dir,omitempty"`
+}
+
+// OutboxConfig 控制命令/运维结果的本地持久化 Outbox（issue #3）。
+//
+// 结果先落盘再回传：回传成功前崩溃/断线，重启后由补发循环重投，
+// 按 (task_id, attempt, fencing_token) 幂等去重。所有字段可选，
+// 零值由 outbox.DefaultLimits 兜底。
+type OutboxConfig struct {
+	// Enable 总开关。默认 true（execute_commands / enable_ops 开启时生效）。
+	// 打开后数据库落在 <data_dir>/report_outbox.db（可用 db_path 覆盖）。
+	Enable bool `yaml:"enable" json:"enable"`
+	// DBPath SQLite 文件路径；空 = <data_dir>/report_outbox.db。
+	DBPath string `yaml:"db_path" json:"db_path,omitempty"`
+	// MaxEntries 条目总数上限；超出先淘汰最旧 acked。缺省 10000。
+	MaxEntries int `yaml:"max_entries" json:"max_entries,omitempty"`
+	// PendingCap 未投递条目上限；超出淘汰最旧 pending 并告警。缺省 2000。
+	PendingCap int `yaml:"pending_cap" json:"pending_cap,omitempty"`
+	// RetainAckedSec 已投递条目保留秒数（观测窗口）。缺省 3600。
+	RetainAckedSec int `yaml:"retain_acked_sec" json:"retain_acked_sec,omitempty"`
+	// ReplayIntervalSec 补发循环周期秒数。缺省 5，最小 2。
+	ReplayIntervalSec int `yaml:"replay_interval_sec" json:"replay_interval_sec,omitempty"`
+	// MaxSendAttempts 单条补发尝试上限，超过标记 exhausted 并告警。缺省 20。
+	MaxSendAttempts int `yaml:"max_send_attempts" json:"max_send_attempts,omitempty"`
 }
 
 // TaskrunnerConfig 控制 run_artifact 任务的本地落盘与清理策略。
@@ -212,8 +238,10 @@ func DefaultConfig() *Config {
 			CommandMaxOutputBytes:  256 << 10,
 			OpsPollIntervalSec:     10,
 			OpsApplyRoot:           "/",
-			MetricsIntervalSec:     60,
-			InventoryIntervalSec:   6 * 3600,
+			// 结果 Outbox 默认开启：结果先落盘再回传，断线/重启后补发。
+			Outbox:               OutboxConfig{Enable: true},
+			MetricsIntervalSec:   60,
+			InventoryIntervalSec: 6 * 3600,
 		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们

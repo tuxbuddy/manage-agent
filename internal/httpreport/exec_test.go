@@ -126,7 +126,7 @@ func TestCommandWorkerReportsResult(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 	client.SetAgentToken("mat_test")
-	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", nil, logx.Nop())
+	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", nil, nil, logx.Nop())
 	worker.process(context.Background(), CommandTask{
 		ActionID: 42, Title: "echo", CommandLine: "echo worker-output", TimeoutSec: 5,
 	})

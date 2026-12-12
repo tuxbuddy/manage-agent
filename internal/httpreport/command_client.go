@@ -23,6 +23,11 @@ type CommandReport struct {
 	Error      string `json:"error,omitempty"`
 	StartedAt  int64  `json:"started_at"`
 	FinishedAt int64  `json:"finished_at"`
+	// Attempt / FencingToken 是幂等去重三元组的后两元（task_id 在 URL 路径里，
+	// 见 issue #3）。控制面按三者去重属于 manage-service 的配套改造；
+	// 当前值由本地 Outbox 合成（首次执行 attempt=1），控制面可暂不消费。
+	Attempt      int64  `json:"attempt,omitempty"`
+	FencingToken string `json:"fencing_token,omitempty"`
 }
 
 // ReportStatusDenied 表示命令被节点本地策略拒绝（manage-agent#29）。
