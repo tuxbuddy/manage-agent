@@ -191,6 +191,14 @@ func (p *Probe) Start(ctx context.Context) error {
 		}
 	}
 
+	// 挂载全部成功后才登记 objs：tick/Close 都按 p.objs 取用。
+	// 漏掉这一步会让 p.objs 恒为 nil —— 每个采集窗口都报 "probe not started"，
+	// 探针看着 started 却永远发不出 reclaim 统计（oom/blockio/vfs 等同类探针
+	// 都在 Start 里登记）。
+	p.mu.Lock()
+	p.objs = objs
+	p.mu.Unlock()
+
 	go p.run(ctx)
 	return nil
 }

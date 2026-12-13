@@ -170,6 +170,14 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.recordDegraded(fmt.Sprintf("attach sched:sched_migrate_task unavailable (%v): sched.migrations 维度缺失", err))
 	}
 
+	// 挂载全部成功后才登记 objs：tick/Close 都按 p.objs 取用。
+	// 漏掉这一步会让 p.objs 恒为 nil —— 每个采集窗口都报 "probe not started"，
+	// 探针看着 started 却永远发不出 irq 统计（oom/blockio/vfs 等同类探针都在
+	// Start 里登记）。
+	p.mu.Lock()
+	p.objs = objs
+	p.mu.Unlock()
+
 	go p.run(ctx)
 	return nil
 }
@@ -412,12 +420,21 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return w, fmt.Errorf("reset wake_counters: %w", err)
 	}
 
-	// 迁移进程聚合快照清零。
+	// 迁移进程聚合快照清零。mig_proc 是 PERCPU_HASH：读取必须用切片逐 CPU
+	// 累加（传单个值会被 cilium/ebpf 拒绝：per-cpu value requires a slice），
+	// comm 各 CPU 一致，取首个非空即可。
 	var mid uint32
-	var m irqMigStat
+	var perMig []irqMigStat
 	iterMig := objs.MigProc.Iterate()
-	for iterMig.Next(&mid, &m) {
-		w.Migs[mid] = migEntry{Comm: commString(m.Comm), Count: m.Count}
+	for iterMig.Next(&mid, &perMig) {
+		var e migEntry
+		for i := range perMig {
+			e.Count += perMig[i].Count
+			if e.Comm == "" {
+				e.Comm = commString(perMig[i].Comm)
+			}
+		}
+		w.Migs[mid] = e
 		w.MigKeys = append(w.MigKeys, mid)
 	}
 	if err := iterMig.Err(); err != nil {
