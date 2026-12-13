@@ -15,6 +15,34 @@ agent 自身健康（`agent_*`）来自 `internal/metrics.SelfSamples()`。控�
 设计参考华佗（huatuo）的三原则：**拉取式采集、事件驱动、有界基数**；
 命名与标签风格对齐本套件 manage-service 的 `oekit/metrics` 门面。
 
+### 控制台显示名预置（可选，已端到端验证）
+
+推送面的 `agent_*` 样本默认没有中文显示名；控制台「整机监控」页可用既有
+`PUT /api/v1/metrics/meta/{metric}`（管理端登录态）逐个预置中文名与单位，
+KPI 卡片与指标表随即按此展示。建议清单（2026-12-14 对全链路栈实测通过：
+ingest → `metrics/names` → `metrics/series` → meta 回读）：
+
+| metric | 中文名 | 单位 |
+| --- | --- | --- |
+| `agent_goroutines` | Agent Goroutine 数 | 个 |
+| `agent_uptime_seconds` | Agent 运行时长 | 秒 |
+| `agent_command_queue_depth` | 命令队列深度 | 条 |
+| `agent_outbox_pending` | 结果 Outbox 积压 | 条 |
+| `agent_telemetry_dropped_total` | 遥测丢弃总数 | 条 |
+| `agent_telemetry_spool_items` | 遥测落盘积压 | 条 |
+| `agent_telemetry_spool_bytes` | 遥测落盘字节 | 字节 |
+| `cpu_count` / `disk_total_kb` / `disk_used_kb` / `disk_usage` | CPU 核数 / 磁盘总量 / 磁盘已用 / 磁盘使用率 | 核 / KB / KB / % |
+
+```bash
+curl -X PUT "$CONSOLE/api/v1/metrics/meta/agent_goroutines" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"group_name":"agent_self","group_ch_name":"Agent 自身",
+       "metrics_ch_name":"Agent Goroutine 数","unit":"个","description":"agent 进程 goroutine 数"}'
+```
+
+> 前提：agent 需归属某个项目（`PATCH /api/v1/agents/{id}/assignment`），
+> 否则 `metrics/names`、`metrics/series` 按项目查询会返回 project not found。
+
 ## 快速开始
 
 ```bash
