@@ -52,6 +52,8 @@ func startFrameServer(t *testing.T, frames chan<- []byte) (sockPath string, acce
 			acceptCount++
 			go func() {
 				defer conn.Close()
+				// 首帧是 SDK 握手（issue #6）：应答 ack，不进入数据流。
+				handleFirstFrame(t, conn, func(_ string, _ []byte) {})
 				for {
 					nameBuf := make([]byte, PluginNameLen)
 					if _, err := io.ReadFull(conn, nameBuf); err != nil {
@@ -131,6 +133,8 @@ func TestClient_ReconnectAfterAgentRestart(t *testing.T) {
 			}
 			atomic.AddInt32(&acceptCount, 1)
 			go func() {
+				// 首帧是 SDK 握手（issue #6）：应答 ack，不进入数据流。
+				handleFirstFrame(t, conn, func(_ string, _ []byte) {})
 				nameBuf := make([]byte, PluginNameLen)
 				lenBuf := make([]byte, 4)
 				if _, err := io.ReadFull(conn, nameBuf); err != nil {

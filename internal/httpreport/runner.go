@@ -288,7 +288,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		log.Info("metrics collection enabled", "interval_sec", cfg.MetricsIntervalSec)
 	}
 	if cfg.EnableInventory {
-		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins)
+		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pluginServer)
 		log.Info("inventory collection enabled", "interval_sec", cfg.InventoryIntervalSec)
 	}
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 // OpsTask 是控制面下发的运维目标。
@@ -78,6 +79,15 @@ type InventoryPlugin struct {
 	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
 	LastExitCode *int       `json:"last_exit_code,omitempty"`
 	LastMessage  string     `json:"last_message,omitempty"`
+	// SDKVersion 是插件 manifest 声明的 SDK 协议版本（issue #6）；
+	// 0 = 旧版插件（缺省兼容）。
+	SDKVersion int `json:"sdk_version,omitempty"`
+	// NegotiatedSDKVersion 是最近一次实连握手协商出的协议版本（issue #6）；
+	// 0 = legacy（旧 SDK 无握手，或尚未建立过连接）。与 manifest 声明
+	// 不一致时控制面能据此发现声明漂移。
+	NegotiatedSDKVersion int `json:"negotiated_sdk_version,omitempty"`
+	// Capabilities 是插件能力声明（issue #6）：控制面可发现并参与权限判定。
+	Capabilities *sdk.Capabilities `json:"capabilities,omitempty"`
 }
 
 // PluginController 是 httpreport 需要的插件管理能力，由 internal/plugin.Manager 实现。

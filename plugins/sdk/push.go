@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -32,6 +34,9 @@ const (
 	// 批量推送（PushBatch / PushMetricsDataBatch）会把多帧拆成 ≤ 该上限的
 	// 多条消息，agent 侧逐帧转发，总量不受此限制。
 	MaxDataLen = 200 * 1024
+	// dataLenSize 是帧中「数据长度」字段的字节数（大端 uint32）。
+	// 与 agent 侧 datachan/server 的 DataLenSize 保持一致。
+	dataLenSize = 4
 	// writeTimeout 是单次写帧的超时；agent 侧卡死时不能阻塞插件采集循环。
 	writeTimeout = 10 * time.Second
 )
@@ -50,6 +55,13 @@ type Client struct {
 	mu   sync.Mutex
 	conn net.Conn
 	path string // conn 建立时的 socket 路径；SocketPath 变更后强制重连
+
+	// declared 是可选的插件能力声明（DeclareCapabilities）：握手帧会携带
+	// 它，让 agent 在实连登记里看到运行时声明。
+	declared *Capabilities
+	// negotiated 是当前长连接协商出的 SDK 协议版本；0 = legacy（旧 agent
+	// 不应答握手，按缺省兼容放行）。
+	negotiated int
 }
 
 // NewClient 构造一个尚未连接的客户端，首次推送时惰性拨号。
@@ -228,7 +240,7 @@ func (c *Client) sendFrame(pluginName string, data []byte) error {
 		c.closeLocked()
 	}
 	if c.conn == nil {
-		if err := c.dialLocked(); err != nil {
+		if err := c.dialLocked(pluginName); err != nil {
 			return err
 		}
 	}
@@ -240,7 +252,7 @@ func (c *Client) sendFrame(pluginName string, data []byte) error {
 	if _, err := c.conn.Write(msg); err != nil {
 		// 长连接失效（agent 重启 / socket 重建）：重连一次再试。
 		c.closeLocked()
-		if err := c.dialLocked(); err != nil {
+		if err := c.dialLocked(pluginName); err != nil {
 			return err
 		}
 		if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
@@ -255,14 +267,111 @@ func (c *Client) sendFrame(pluginName string, data []byte) error {
 	return nil
 }
 
-// dialLocked 按 SocketPath 建立连接。
-func (c *Client) dialLocked() error {
+// DeclareCapabilities 声明本插件的能力（issue #6）：设置后，每次建立的
+// 长连接在握手帧里携带该声明，agent 侧的实连登记（插件清单）会包含它。
+// 传 nil 清除声明。
+func (c *Client) DeclareCapabilities(cap *Capabilities) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.declared = cap
+}
+
+// NegotiatedVersion 返回当前长连接协商出的 SDK 协议版本。
+// 0 表示 legacy 连接（旧 agent 不支持握手，双方按缺省兼容语义工作）。
+func (c *Client) NegotiatedVersion() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.negotiated
+}
+
+// DeclarePluginCapabilities 为包级共享客户端声明插件能力（Push /
+// PushMetricsData / PushMetricsDataBatch 走该客户端）。
+func DeclarePluginCapabilities(cap *Capabilities) {
+	defaultSharedClient().DeclareCapabilities(cap)
+}
+
+// NegotiatedPluginVersion 返回包级共享客户端协商出的 SDK 协议版本。
+func NegotiatedPluginVersion() int {
+	return defaultSharedClient().NegotiatedVersion()
+}
+
+// dialLocked 按 SocketPath 建立连接，并在新连接上执行 SDK 版本握手
+// （issue #6）。plugin 是触发本次拨号的帧的插件名，随握手声明给 agent
+// 登记（共享长连接上登记的是首个触发拨号的插件）。握手被结构化拒绝时
+// 连接不可用：返回 *IncompatibleSDKError，调用方应停止推送而不是按旧
+// 格式尽力而为。
+func (c *Client) dialLocked(plugin string) error {
 	conn, err := net.Dial("unix", SocketPath)
 	if err != nil {
 		return fmt.Errorf("failed to connect to %s: %v", SocketPath, err)
 	}
 	c.conn = conn
 	c.path = SocketPath
+	c.negotiated = 0
+	if err := c.handshakeLocked(plugin); err != nil {
+		c.closeLocked()
+		return err
+	}
+	return nil
+}
+
+// handshakeLocked 在刚建立的长连接上执行 SDK 版本握手。
+//
+// 兼容矩阵（issue #6）：
+//   - 新 agent：应答 ack。OK=true 记录协商版本；OK=false 结构化拒绝
+//     （*IncompatibleSDKError，含 agent 支持范围）。
+//   - 旧 agent：把握手帧当普通数据帧转发、不应答。读取超时/EOF/应答
+//     形态不像握手应答时，一律按 legacy 模式放行（数据帧格式不变，
+//     推送行为与旧 SDK 一致）。
+//
+// 调用方持有 c.mu。
+func (c *Client) handshakeLocked(plugin string) error {
+	req := HandshakeRequest{SDKVersion: SDKVersion, Plugin: plugin, Capabilities: c.declared}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal sdk handshake: %v", err)
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return fmt.Errorf("set handshake write deadline: %v", err)
+	}
+	if _, err := c.conn.Write(buildMessage(HandshakeMarker, payload)); err != nil {
+		return fmt.Errorf("send sdk handshake: %v", err)
+	}
+	// 旧 agent 不应答：读取超时即按 legacy 放行。先清掉写超时，避免
+	// deadline 残留影响后续数据帧写入。
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	_ = c.conn.SetReadDeadline(time.Now().Add(handshakeAckTimeout))
+	head := make([]byte, PluginNameLen+dataLenSize)
+	if _, err := io.ReadFull(c.conn, head); err != nil {
+		// 超时 / EOF / 连接复位：旧 agent 的典型行为，legacy 放行。
+		_ = c.conn.SetReadDeadline(time.Time{})
+		return nil
+	}
+	_ = c.conn.SetReadDeadline(time.Time{})
+	msgLen := binary.BigEndian.Uint32(head[PluginNameLen : PluginNameLen+dataLenSize])
+	if msgLen == 0 || msgLen > maxHandshakeAckLen {
+		// 长度不像握手应答：不解析，按 legacy 放行（旧 agent 不会应答；
+		// 万一是无法理解的应答，尽力而为好过永远拒绝）。
+		return nil
+	}
+	body := make([]byte, msgLen)
+	if _, err := io.ReadFull(c.conn, body); err != nil {
+		return nil
+	}
+	var resp HandshakeResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		// 应答不是合法 JSON：按 legacy 放行。
+		return nil
+	}
+	if !resp.OK {
+		return &IncompatibleSDKError{
+			SDKVersion: SDKVersion,
+			ServerMin:  resp.MinSupported,
+			ServerMax:  resp.MaxSupported,
+			Reason:     resp.Reason,
+		}
+	}
+	c.negotiated = resp.NegotiatedVersion
 	return nil
 }
 

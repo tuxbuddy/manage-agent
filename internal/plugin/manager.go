@@ -17,6 +17,7 @@ import (
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/timex/cron"
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 	"gopkg.in/yaml.v3"
 )
 
@@ -66,6 +67,12 @@ type Status struct {
 	LastExitCode *int       `json:"last_exit_code,omitempty"`
 	LastMessage  string     `json:"last_message,omitempty"`
 	RestartCount int        `json:"restart_count,omitempty"`
+	// SDKVersion 是 manifest 声明的 SDK 协议版本（issue #6）；
+	// 0 = 旧版插件（缺省兼容）。
+	SDKVersion int `json:"sdk_version,omitempty"`
+	// Capabilities 是 manifest 声明的插件能力（issue #6），随插件状态
+	// 与清单上报给控制面，供权限判定与展示。
+	Capabilities *sdk.Capabilities `json:"capabilities,omitempty"`
 }
 
 // Manager 是插件管理器，负责加载插件配置、按 cron 调度拉起插件进程、
@@ -551,6 +558,8 @@ func (m *Manager) Snapshot() []Status {
 			Name: plugin.Name, Version: plugin.Version, Description: plugin.Description,
 			Cron: plugin.Cron, Timeout: plugin.Timeout, Enabled: plugin.Enable,
 			RunOnBoot: plugin.RunOnBoot, Mode: plugin.Mode, Status: "idle",
+			SDKVersion:   plugin.SDKVersion,
+			Capabilities: plugin.Capabilities,
 		}
 		if record, ok := m.records[name]; ok {
 			if !record.LastRunAt.IsZero() {

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 // isFileExist 判断 path 是否存在（文件或目录），os.Stat 无错即视为存在。
@@ -51,6 +53,14 @@ type Plugin struct {
 	// 类特权插件需要）；仅设置 UID 时 GID 取同值（service 用户惯例）。
 	RunAsUID *int `json:"run_as_uid,omitempty" yaml:"run_as_uid,omitempty" toml:"run_as_uid,omitempty"`
 	RunAsGid *int `json:"run_as_gid,omitempty" yaml:"run_as_gid,omitempty" toml:"run_as_gid,omitempty"`
+	// SDKVersion 是插件声明的 SDK 协议版本（issue #6）。0/缺省 = 旧版
+	// 插件，走缺省兼容路径（absent-field default）；声明了但不落在 agent
+	// 支持范围内时加载被明确拒绝（见 Validate）。
+	SDKVersion int `json:"sdk_version,omitempty" yaml:"sdk_version,omitempty" toml:"sdk_version,omitempty"`
+	// Capabilities 是插件能力声明（issue #6）：机器可读的「能做什么、
+	// 风险级别、是否需要审批、运行前置条件」。与 SDK 握手载荷、控制面
+	// 插件清单共用同一份模型（plugins/sdk.Capabilities）。
+	Capabilities *sdk.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty" toml:"capabilities,omitempty"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`
 	// jitter 是从旧 6 段（带秒）表达式的秒位折算出的固定运行时抖动，
@@ -135,6 +145,22 @@ func (p *Plugin) Validate() error {
 		p.log.Warn("timeout is too long, setting to 7200",
 			"name", p.Name, "timeout", p.Timeout)
 		p.Timeout = 7200
+	}
+
+	// SDK 版本协商（issue #6）：声明了版本就必须落在 agent 支持范围内，
+	// 不兼容时明确拒绝加载（报错可见），而不是尽力而为地跑一个行为不
+	// 可预期的插件。缺省（0）= 旧版插件，保持双向兼容。
+	if p.SDKVersion != 0 && !sdk.IsSDKVersionSupported(p.SDKVersion) {
+		return fmt.Errorf(
+			"module %q: sdk_version %d is not supported (agent supports [%d,%d])",
+			p.Name, p.SDKVersion, sdk.MinSupportedSDKVersion, sdk.MaxSupportedSDKVersion)
+	}
+	if p.Capabilities != nil {
+		if !sdk.IsValidRiskLevel(p.Capabilities.RiskLevel) {
+			return fmt.Errorf(
+				"module %q: capabilities.risk_level %q is invalid (want %q / %q / %q or empty)",
+				p.Name, p.Capabilities.RiskLevel, sdk.RiskLevelLow, sdk.RiskLevelMedium, sdk.RiskLevelHigh)
+		}
 	}
 	return nil
 }
