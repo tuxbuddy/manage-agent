@@ -68,26 +68,32 @@ type Journal struct {
 }
 
 // Append 追加一条事件。
+//
+// 审计流水可能落在被 chattr +i 锁住的安装目录里（任务通道的 StateDir
+// 默认就是二进制同目录），因此整段写入都在可写窗口内执行；普通目录上
+// 窗口是纯 no-op。
 func (j *Journal) Append(e Event) error {
 	if j == nil || j.Path == "" {
 		return errors.New("journal: path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(j.Path), 0o755); err != nil {
-		return err
-	}
-	line, err := json.Marshal(NewEvent(e))
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(j.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return err
-	}
-	return f.Sync()
+	return WithWriteWindow(filepath.Dir(j.Path), nil, func() error {
+		if err := os.MkdirAll(filepath.Dir(j.Path), 0o755); err != nil {
+			return err
+		}
+		line, err := json.Marshal(NewEvent(e))
+		if err != nil {
+			return err
+		}
+		f, err := os.OpenFile(j.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			return err
+		}
+		return f.Sync()
+	})
 }
 
 // Read 读回全部事件；坏行跳过，不让一条脏数据毁掉整个流水。

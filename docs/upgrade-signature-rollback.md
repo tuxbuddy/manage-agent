@@ -77,10 +77,16 @@ signature_invalid | sha256_mismatch` 并写结构化日志；HTTP 通道回执
  "rollback_md5":"...","replaced_at":1700000000,"state":"pending"}
 ```
 
+- **安装目录的可写窗口**：gateway 模式下 `/opt/manage-agent` 被 `chattr +i` 锁住
+  （`protect.Protect`），而回滚点、`upgrade-pending.json`、审计流水都要写进这个目录。
+  所以 `selfupdate.Swapper`、`upgrade.SavePending/RemovePending`、`selfupdate.Journal.Append`
+  的写入都走 `selfupdate.WithWriteWindow`：**门锁着才开窗**（`lsattr -d` 判定带 `i` 才
+  `chattr -i` → 写 → `chattr +i` 恢复），普通目录上是纯 no-op —— 这也避免了无条件 `+i`
+  把 HTTP 模式下本就可写的安装目录意外锁上。
 - **替换路径上的失败当场恢复**：rename 失败、替换后摘要复核不符 →
   立即用回滚点覆盖回当前版本并复核摘要，节点不停留在中间状态；
   回执 `replace_failed`（含 rolled back 说明）。
-- **下次启动对账**（任务通道在首次 Execute、HTTP 通道在 ops 轮询启动时）：
+- **下次启动对账**（`cmd/manage-agent` 启动路径 `reconcileLegacyUpgrades`，另任务通道在首次 Execute、HTTP 通道在 ops 轮询启动时也会兜一次）：
   - 当前二进制 == pending 目标 → 新版本已成功运行，确认升级，清除 pending；
   - 当前二进制 == 回滚点 → 升级没有留存，标记 `rolled_back`；
   - 当前二进制不可读 → 自动恢复回滚点；

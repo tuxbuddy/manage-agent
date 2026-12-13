@@ -12,7 +12,6 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/agentlog"
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
 	"github.com/tuxbuddy/manage-agent/internal/version"
 )
@@ -45,27 +44,13 @@ func startSelfUpdate(ctx context.Context, cfg *config.Config, configPath string,
 		return nil
 	}
 
-	// 安装目录被 chattr +i 锁住，替换二进制前必须开一个可写窗口。
-	unprotect := func(dir string) error {
-		protect.Unprotect(dir, log)
-		return nil
-	}
-	protectDir := func(dir string) error {
-		protect.Protect(dir, log)
-		return nil
-	}
-
 	// 启动期自愈：可能触发回滚并退出。
 	res, err := selfupdate.Bootstrap(selfupdate.BootstrapConfig{
 		Dir:             dir,
 		CurrentVersion:  version.Version,
 		MaxBootAttempts: su.MaxBootAttempts,
-		Swapper: &selfupdate.Swapper{
-			ExecPath:  execPath,
-			PrevPath:  prevPath,
-			Unprotect: unprotect,
-			Protect:   protectDir,
-		},
+		// 窗口用 Swapper 的默认条件式实现（门锁着才开），无需注入。
+		Swapper: &selfupdate.Swapper{ExecPath: execPath, PrevPath: prevPath, Log: log},
 		Journal: journal,
 		SelfCheck: func(p *selfupdate.Pending) error {
 			return selfUpdateSelfCheck(cfg, configPath, p)
@@ -106,8 +91,6 @@ func startSelfUpdate(ctx context.Context, cfg *config.Config, configPath string,
 		ExecPath:           execPath,
 		PrevPath:           prevPath,
 		CurrentVersion:     version.Version,
-		UnprotectDir:       unprotect,
-		ProtectDir:         protectDir,
 		Settings:           settings,
 	}, log)
 
