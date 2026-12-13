@@ -164,13 +164,21 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 }
 
 // DefaultRequirements 返回 #1 RFC 第一阶段（P0）四个探针的能力需求。
-// 这些探针以 tracepoint 为主，均可在 ringbuf 不可用时回退到 perf_buffer。
+//
+//   - sched_runqlat（#10）：经典 tracepoint + 手工 ctx 结构，无 BTF 依赖；
+//     纯 map 聚合输出，不需要 ringbuf/perfbuf 事件通道；
+//   - blockio_latency（#11）：tp_btf + struct request CO-RE，需要 BTF（内核 ≥5.5）；
+//     慢 IO 事件走 ringbuf（缺失时回退 perfbuf）；
+//   - tcp_retrans（#12）：tp_btf + struct sock CO-RE，需要 BTF（内核 ≥5.5）；
+//     纯 map 聚合输出，不需要事件通道；
+//   - oom_events（#13）：经典 tracepoint（mark_victim，pid 单字段）+ sched fork/exit；
+//     无 BTF 硬依赖；OOM 与进程异常退出事件走 ringbuf（缺失时回退 perfbuf）。
 func DefaultRequirements() []ProbeRequirement {
 	tr := []Transport{TransportRingbuf, TransportPerfbuf}
 	return []ProbeRequirement{
-		{Name: "sched_runqlat", NeedsProg: CheckTracepoint, Transports: tr},
-		{Name: "blockio_latency", NeedsProg: CheckTracepoint, Transports: tr},
-		{Name: "tcp_retrans", NeedsProg: CheckTracepoint, Transports: tr},
+		{Name: "sched_runqlat", NeedsProg: CheckTracepoint},
+		{Name: "blockio_latency", NeedsBTF: true, NeedsProg: CheckTracepoint, Transports: tr},
+		{Name: "tcp_retrans", NeedsBTF: true, NeedsProg: CheckTracepoint},
 		{Name: "oom_events", NeedsProg: CheckTracepoint, Transports: tr},
 	}
 }

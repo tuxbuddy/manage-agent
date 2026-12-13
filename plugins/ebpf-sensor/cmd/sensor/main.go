@@ -1,7 +1,19 @@
 // Command ebpf_sensor 是受管节点上的内核观测插件入口。
 //
-// 当前实现（#9）：提供内核 eBPF 能力探测（-doctor）与探针调度决策输出；
-// 具体 BPF 探针（#10–#13）与常驻 Daemon 生命周期（#7）将在此基础上接入。
+// 两种模式：
+//
+//	-doctor（默认）：内核 eBPF 能力探测，输出结构化 JSON 报告（含各探针
+//	 启用/降级决策）；内核不支持 eBPF 属于预期环境状态（supported=false），
+//	 以 0 码退出。
+//
+//	-probe <列表>：常驻运行指定探针（sched,blockio,tcp,oom；all=全部），
+//	 按 JSON Lines 向 stdout 输出：
+//	   · bpf-event/v1 契约事件（经共享校验器把关，见 internal/bpfevent）；
+//	   · 直方图产物（与事件经 artifact_ref 配对）；
+//	   · probe.status / sched.stats 等传感器本地记录（#8 分级遥测管道前的过渡通道）。
+//	 探针按能力探测结果自动降级；SIGINT/SIGTERM 触发全部 BPF 资源卸载。
+//
+//	-ttl > 0 时为诊断模式：探针到期自动卸载（#14 TTL 看门狗雏形）。
 package main
 
 import (
@@ -10,22 +22,42 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/sched"
 )
 
+// pluginVersion 是插件版本（与 ebpf_sensor.yml 保持一致）。
+const pluginVersion = "v0.2.0"
+
 func main() {
-	doctor := flag.Bool("doctor", true, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
-	timeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
+	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
+	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom；all=全部），按行输出 JSON 事件")
+	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
+	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
+	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
 	flag.Parse()
 
-	if !*doctor {
-		fmt.Fprintln(os.Stderr, "no probe mode selected; use -doctor to inspect kernel capabilities")
+	switch {
+	case *doctor:
+		runDoctor(*detectTimeout)
+	case *probeList != "":
+		runProbes(*probeList, *interval, *ttl)
+	default:
+		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
 		os.Exit(2)
 	}
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+// runDoctor 输出能力探测报告与各探针调度决策。
+func runDoctor(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	det := features.NewDetector()
@@ -40,7 +72,7 @@ func main() {
 		Probes    []features.ProbeDecision `json:"probes"`
 	}{
 		Plugin:    "ebpf_sensor",
-		Version:   "v0.1.0",
+		Version:   pluginVersion,
 		Supported: rep.Supports(features.CheckBPFSyscall),
 		Report:    rep,
 		Probes:    decisions,
@@ -54,4 +86,92 @@ func main() {
 	}
 	// 注意：内核不支持 eBPF 属于预期环境状态（supported=false），不以非零码退出，
 	// 避免宿主插件监控将「内核不兼容」误判为插件崩溃并反复重启。
+}
+
+// runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
+func runProbes(list string, interval, ttl time.Duration) {
+	names := parseProbeList(list)
+	if len(names) == 0 {
+		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom 或 all）\n", list)
+		os.Exit(2)
+	}
+
+	det := features.NewDetector()
+	ctx, cancel := signalContext()
+	defer cancel()
+	rep := det.Detect(ctx)
+
+	if interval <= 0 {
+		interval = probes.Options{}.NormalizedInterval()
+	}
+
+	em := emit.New(os.Stdout, "", probes.HostnameResourceID())
+	_ = em.EmitSensorRecord("probe.status", map[string]any{
+		"probe":    names,
+		"phase":    "runner-started",
+		"kernel":   rep.KernelRelease,
+		"arch":     rep.Arch,
+		"interval": interval.Seconds(),
+		"ttl_s":    ttl.Seconds(),
+	})
+
+	var run []probes.Probe
+	for _, n := range names {
+		switch n {
+		case "sched":
+			run = append(run, sched.New(em, interval, probes.HostnameResourceID()))
+		default:
+			// 其余探针随后续提交接入。
+		}
+	}
+	if len(run) == 0 {
+		fmt.Fprintln(os.Stderr, "没有可运行的探针（本构建可能尚未编译进该探针）")
+		os.Exit(2)
+	}
+
+	opts := probes.Options{Interval: interval, TTL: ttl}
+	if err := probes.Run(ctx, run, rep, opts, em); err != nil {
+		fmt.Fprintf(os.Stderr, "probe run: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。
+func parseProbeList(s string) []string {
+	all := []string{"sched", "blockio", "tcp", "oom"}
+	parts := strings.Split(s, ",")
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.ToLower(p))
+		if p == "" {
+			continue
+		}
+		if p == "all" {
+			out = all
+			return out
+		}
+		for _, k := range all {
+			if p == k && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// signalContext 返回在 SIGINT/SIGTERM 时取消的 context。
+func signalContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 2)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-ch
+		cancel()
+		// 二次信号直接退出，避免卡死的探针阻止回收。
+		<-ch
+		os.Exit(1)
+	}()
+	return ctx, cancel
 }

@@ -78,27 +78,40 @@ func TestDetector_BTFVariants(t *testing.T) {
 
 func TestPlan_DegradationAndFallback(t *testing.T) {
 	reqs := DefaultRequirements()
+	// 每个用例给出每个探针（按 DefaultRequirements 顺序）的期望决策。
 	cases := []struct {
-		name          string
-		mutate        func([]Check) []Check
-		btfOK         bool
-		wantEnabled   bool
-		wantTransport Transport
-		wantReasonSub string
+		name      string
+		mutate    func([]Check) []Check
+		btfOK     bool
+		wantEn    []bool
+		wantTr    []Transport
+		wantSub   string
+		wantProbe []string // 为空时只校验 wantEn/wantTr 下标语义
 	}{
 		{
-			name:   "modern kernel uses ringbuf",
+			name:   "modern kernel: ringbuf for event probes, none for aggregation-only",
 			mutate: func(c []Check) []Check { return c }, btfOK: true,
-			wantEnabled: true, wantTransport: TransportRingbuf,
+			wantEn: []bool{true, true, true, true},
+			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf},
 		},
 		{
-			name: "kernel 5.4 without ringbuf falls back to perfbuf",
+			name: "kernel 5.4 without ringbuf falls back to perfbuf for event probes",
 			mutate: func(c []Check) []Check {
 				c[1].OK = false
 				c[1].Detail = "unsupported by this kernel (invalid argument)"
 				return c
 			},
-			btfOK: true, wantEnabled: true, wantTransport: TransportPerfbuf,
+			btfOK:  true,
+			wantEn: []bool{true, true, true, true},
+			wantTr: []Transport{"", TransportPerfbuf, "", TransportPerfbuf},
+		},
+		{
+			name:   "missing BTF disables only the CO-RE probes",
+			mutate: func(c []Check) []Check { return c }, btfOK: false,
+			wantEn:    []bool{true, false, false, true},
+			wantTr:    []Transport{"", "", "", TransportRingbuf},
+			wantSub:   CheckBTF,
+			wantProbe: []string{"blockio_latency", "tcp_retrans"},
 		},
 		{
 			name: "seccomp blocks bpf syscall disables all probes with reason",
@@ -109,7 +122,9 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				c[0].Detail = "operation not permitted (missing CAP_BPF/CAP_PERFMON/CAP_SYS_ADMIN or blocked by seccomp/LSM)"
 				return c
 			},
-			btfOK: true, wantEnabled: false, wantReasonSub: "seccomp",
+			btfOK:   true,
+			wantEn:  []bool{false, false, false, false},
+			wantSub: "seccomp",
 		},
 		{
 			name: "tracepoint verifier/permission failure disables probes",
@@ -118,18 +133,25 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				c[3].Detail = "permission denied (verifier rejected program or locked down by LSM/seccomp)"
 				return c
 			},
-			btfOK: true, wantEnabled: false, wantReasonSub: CheckTracepoint,
+			btfOK:   true,
+			wantEn:  []bool{false, false, false, false},
+			wantSub: CheckTracepoint,
 		},
 		{
-			name: "both ringbuf and perfbuf unavailable disables probes",
+			name: "both ringbuf and perfbuf unavailable disables only event probes",
 			mutate: func(c []Check) []Check {
 				c[1].OK = false
 				c[2].OK = false
 				return c
 			},
-			btfOK: true, wantEnabled: false, wantReasonSub: "no usable event transport",
+			btfOK:     true,
+			wantEn:    []bool{true, false, true, false},
+			wantTr:    []Transport{"", "", "", ""},
+			wantSub:   "no usable event transport",
+			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 	}
+	probes := []string{"sched_runqlat", "blockio_latency", "tcp_retrans", "oom_events"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := Report{Checks: tc.mutate(fullBPFChecks())}
@@ -140,20 +162,34 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 			if len(decisions) != len(reqs) {
 				t.Fatalf("decisions len = %d, want %d", len(decisions), len(reqs))
 			}
-			for _, d := range decisions {
-				if d.Enabled != tc.wantEnabled {
-					t.Fatalf("probe %s Enabled = %v, want %v (reason=%s)", d.Probe, d.Enabled, tc.wantEnabled, d.Reason)
+			for i, d := range decisions {
+				if d.Probe != probes[i] {
+					t.Fatalf("decision order mismatch: %s != %s", d.Probe, probes[i])
 				}
-				if tc.wantEnabled {
-					if d.Quality != QualityValid || d.Transport != tc.wantTransport || d.Reason != "" {
+				if d.Enabled != tc.wantEn[i] {
+					t.Fatalf("probe %s Enabled = %v, want %v (reason=%s)", d.Probe, d.Enabled, tc.wantEn[i], d.Reason)
+				}
+				if tc.wantEn[i] {
+					if d.Quality != QualityValid || d.Transport != tc.wantTr[i] || d.Reason != "" {
 						t.Fatalf("unexpected enabled decision: %+v", d)
 					}
 				} else {
 					if d.Quality != QualityUnsupported || d.Transport != "" {
 						t.Fatalf("unexpected disabled decision: %+v", d)
 					}
-					if !strings.Contains(d.Reason, tc.wantReasonSub) {
-						t.Fatalf("probe %s Reason = %q, want substring %q", d.Probe, d.Reason, tc.wantReasonSub)
+					if tc.wantProbe != nil {
+						found := false
+						for _, p := range tc.wantProbe {
+							if p == d.Probe {
+								found = true
+							}
+						}
+						if !found {
+							t.Fatalf("probe %s 不应被禁用：%+v", d.Probe, d)
+						}
+					}
+					if tc.wantSub != "" && !strings.Contains(d.Reason, tc.wantSub) {
+						t.Fatalf("probe %s reason %q 缺少 %q", d.Probe, d.Reason, tc.wantSub)
 					}
 				}
 			}
@@ -162,6 +198,7 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 }
 
 func TestPlan_COReProbeRequiresBTF(t *testing.T) {
+
 	rep := Report{Checks: append([]Check{{Name: CheckBTF, OK: false, Detail: "vmlinux BTF missing"}}, fullBPFChecks()...)}
 	reqs := []ProbeRequirement{
 		{Name: "core_tcp_sock", NeedsBTF: true, NeedsProg: CheckKprobe, Transports: []Transport{TransportRingbuf}},

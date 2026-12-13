@@ -7,9 +7,24 @@
 ## 当前进度
 
 - [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策（ringbuf 不可用时自动回退 perf_buffer）。
+- [x] **#10 CPU 调度延迟探针（sched_runqlat）**：`sched_wakeup` / `sched_wakeup_new` + `sched_switch` 在内核侧聚合 run queue 延迟 log2 直方图，进程级 Top-K（LRU 上限）、上下文切换速率（自愿/被抢占）、CPU 迁移计数；`sched_wakeup_new` / `sched_migrate_task` 缺失时自动降级；无 BTF 依赖（经典 tracepoint + 手工 ctx 结构），老内核可运行。详见 `internal/probes/sched/`。
 - [ ] #7 常驻 Daemon 插件生命周期
 - [ ] #8 遥测管道分级与批量上报
-- [ ] #10–#13 首批 P0 探针
+- [ ] #11–#13 首批 P0 探针其余三项
+
+## 事件输出（bpf-event/v1 契约）
+
+`-probe` 模式按行输出 JSON：契约事件（`internal/bpfevent` 共享校验器把关）、
+直方图产物（与事件经 `artifact_ref` 配对）、`probe.status` 等本地记录。
+直方图批次事件的 `value` 为代表分位（p99，桶上界近似），完整直方图在产物行。
+
+## BPF 对象编译
+
+探针 BPF C 源码位于各探针包的 `bpf/` 子目录（自包含头文件在
+`internal/probes/bpf/`，含 vendored libbpf 头，双许可 BSD-2-Clause/LGPL-2.1）。
+`go generate ./...` 用 bpf2go 交叉编译（需要带 BPF 后端的 clang，可用
+`BPF_CLANG` 指定路径），产物 `*_bpfel.o / *_bpfeb.o` 与生成的 Go 绑定随源码
+入库，因此常规构建不依赖 clang。
 
 ## 构建与自测
 
