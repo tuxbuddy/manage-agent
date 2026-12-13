@@ -1,0 +1,146 @@
+package main
+
+import (
+	"strings"
+
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+)
+
+// DeviceResult 是单设备采集与评估结论。
+type DeviceResult struct {
+	Dev        string
+	SMART      *SMARTData // nil = SMART 不可达
+	SMARTErr   string     // SMART 不可达原因（结构化）
+	Level      string     // 风险等级（Level* 常量）
+	Reason     string     // 等级依据（阈值/趋势/kmsg 兜底）
+	KmsgErrors int64      // 归属本盘的 kmsg 窗口错误行数
+}
+
+// CollectResult 是一轮采集的完整结论。
+//
+// Status 是**采集覆盖度**（ok=主来源健康 / degraded=走了兜底 /
+// unsupported=全不可用），与单设备 Level（磁盘健康风险）是两个维度：
+// 盘在坏时 status 依然可以是 ok（采集正常地发现了坏盘）。
+type CollectResult struct {
+	Mode    string // smart | kmsg | unsupported
+	Status  string // ok | degraded | unsupported
+	Reason  string // 降级/不支持原因（Status != ok 时非空）
+	Note    string // 附注（次要来源不可用、状态文件异常等）
+	Devices []DeviceResult
+	Kmsg    KmsgScan
+	StateOK bool // 趋势状态可用（可读或首跑可建）
+}
+
+// metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。
+const metricTagTrunc = 300
+
+func truncTag(s string) string {
+	if len(s) > metricTagTrunc {
+		return s[:metricTagTrunc]
+	}
+	return s
+}
+
+func fptr(v float64) *float64 { return &v }
+
+// buildGroups 把采集结论组装成指标分组（每指标带 dev/mode/reason 标签，
+// 标签值有界）。
+func buildGroups(res *CollectResult) []*agent.MetricGroup {
+	now := uint64(nowUnixNano())
+	var metrics []*agent.Metric
+
+	// 全局：采集状态（覆盖度维度）。
+	statusTags := map[string]string{"mode": res.Mode}
+	if res.Reason != "" {
+		statusTags["reason"] = truncTag(res.Reason)
+	}
+	if res.Note != "" {
+		statusTags["note"] = truncTag(res.Note)
+	}
+	statusVal := res.Status
+	metrics = append(metrics, &agent.Metric{
+		Name: "disk_health.status", TsNs: now, StrValue: &statusVal, Tags: statusTags,
+	})
+
+	// 每设备：风险等级 + SMART 计数 + kmsg 归属计数。
+	for _, d := range res.Devices {
+		base := map[string]string{"dev": d.Dev, "mode": res.Mode, "level": d.Level}
+		if d.Reason != "" {
+			base["reason"] = truncTag(d.Reason)
+		}
+		level := d.Level
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.risk", TsNs: now, StrValue: &level, Tags: cloneTags(base),
+		})
+		if d.SMART != nil {
+			s := d.SMART
+			src := map[string]string{"dev": d.Dev, "source": s.Source}
+			metrics = append(metrics,
+				&agent.Metric{Name: "disk_health.smart.reallocated_sector_ct", TsNs: now,
+					NumValue: fptr(float64(s.Reallocated)), Tags: src},
+				&agent.Metric{Name: "disk_health.smart.current_pending_sector", TsNs: now,
+					NumValue: fptr(float64(s.Pending)), Tags: cloneTags(src)},
+				&agent.Metric{Name: "disk_health.smart.offline_uncorrectable", TsNs: now,
+					NumValue: fptr(float64(s.Uncorrectable)), Tags: cloneTags(src)},
+			)
+			// NVMe 专属项：来源不提供时不发（绝不拿 0 冒充读数）。
+			if s.Source == "smartctl-nvme" || s.Source == "nvme-cli" {
+				metrics = append(metrics,
+					&agent.Metric{Name: "disk_health.smart.media_errors", TsNs: now,
+						NumValue: fptr(float64(s.MediaErrors)), Tags: cloneTags(src)},
+				)
+				if s.PercentageUsed >= 0 {
+					metrics = append(metrics, &agent.Metric{
+						Name: "disk_health.smart.percentage_used", TsNs: now,
+						NumValue: fptr(float64(s.PercentageUsed)), Tags: cloneTags(src),
+					})
+				}
+			}
+		} else if d.SMARTErr != "" {
+			// SMART 不可达：把结构化原因显式上报（不静默降级）。
+			metrics = append(metrics, &agent.Metric{
+				Name: "disk_health.smart.unavailable", TsNs: now,
+				StrValue: strPtr(truncTag(d.SMARTErr)),
+				Tags:     map[string]string{"dev": d.Dev, "mode": res.Mode},
+			})
+		}
+		if d.KmsgErrors > 0 || res.Kmsg.Available {
+			metrics = append(metrics, &agent.Metric{
+				Name: "disk_health.kmsg_io_errors", TsNs: now,
+				NumValue: fptr(float64(d.KmsgErrors)),
+				Tags:     map[string]string{"dev": d.Dev, "window": "kmsg-lookback"},
+			})
+		}
+	}
+
+	// 全局 kmsg 扫描覆盖度（下界语义）。
+	if res.Kmsg.Available {
+		kmsgTags := map[string]string{}
+		if res.Kmsg.Truncated {
+			kmsgTags["truncated"] = "true"
+		}
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.kmsg.window_io_errors", TsNs: now,
+			NumValue: fptr(float64(res.Kmsg.Total)), Tags: kmsgTags,
+		})
+		if len(res.Kmsg.Samples) > 0 {
+			joined := strings.Join(res.Kmsg.Samples, " | ")
+			metrics = append(metrics, &agent.Metric{
+				Name: "disk_health.kmsg.samples", TsNs: now,
+				StrValue: strPtr(truncTag(joined)),
+			})
+		}
+	}
+
+	return []*agent.MetricGroup{{Name: "disk_health", Metrics: metrics}}
+}
+
+func cloneTags(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func strPtr(s string) *string { return &s }

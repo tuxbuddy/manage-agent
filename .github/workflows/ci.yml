@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [protocol, sdk, os-monitor, sysinfo-collector, sample, ebpf-sensor]
+        module: [protocol, sdk, os-monitor, sysinfo-collector, sample, ebpf-sensor, disk-health]
     defaults:
       run:
         working-directory: plugins/${{ matrix.module }}
