@@ -41,6 +41,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/cri"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/histolog"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
@@ -89,6 +90,7 @@ type Probe struct {
 	readVMStat  func() (uint64, error)
 	lastVMStat  uint64
 	pfFallback  bool
+	cri         *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
@@ -117,6 +119,9 @@ func New(em probes.Emitter, interval, slowFsync time.Duration, agentID string) *
 
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#15；Start 前调用）。
+func (p *Probe) SetContainerEnricher(r *cri.Resolver) { p.cri = r }
 
 // SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算）。
 func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadVfs() }
@@ -644,6 +649,7 @@ func (p *Probe) emit(w window) error {
 	if top := topByValue(w.PF, topK); len(top) > 0 {
 		labels["top_pid"] = top[0].PID
 		labels["top_comm"] = top[0].Comm
+		mergeContainerLabels(labels, p.cri, top[0].PID)
 	}
 	return p.em.EmitEventArtifactBatch(KindMajFlt, float64(w.PFTotal), bpfevent.EventOptions{Labels: labels},
 		"major_faults", map[string]any{"mode": "page_fault_user", "top": topJSON(topByValue(w.PF, topK))})
@@ -654,6 +660,18 @@ func pfModeLabel(fallback bool) string {
 		return "vmstat-fallback"
 	}
 	return "page_fault_user"
+}
+
+// mergeContainerLabels 把 CRI 解析出的容器标签合入 labels（#15 只读富化）。
+func mergeContainerLabels(labels map[string]any, r *cri.Resolver, pid uint32) {
+	if r == nil {
+		return
+	}
+	if cl := r.Labels(pid); cl != nil {
+		for k, v := range cl {
+			labels[k] = v
+		}
+	}
 }
 
 func topJSON(top []namedCount) []map[string]any {

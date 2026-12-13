@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/cri"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
@@ -203,6 +204,11 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 		"ttl_s":    ttl.Seconds(),
 	})
 
+	// #15：容器/K8s 元数据富化（只读）。无 CRI socket 的节点整体跳过，
+	// 不报错刷屏；解析失败的容器事件不带容器标签（绝不猜测）。
+	resolver, closeCRI := newCRIResolver(em)
+	defer closeCRI()
+
 	var run []probes.Probe
 	for _, n := range names {
 		switch n {
@@ -215,11 +221,17 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 		case "oom":
 			run = append(run, oom.New(em, interval, probes.HostnameResourceID()))
 		case "reclaim":
-			run = append(run, reclaim.New(em, interval, probes.HostnameResourceID()))
+			pb := reclaim.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "vfs":
-			run = append(run, vfs.New(em, interval, slowFsync, probes.HostnameResourceID()))
+			pb := vfs.New(em, interval, slowFsync, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "irq":
-			run = append(run, irq.New(em, interval, probes.HostnameResourceID()))
+			pb := irq.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		default:
 			// 其余探针随后续提交接入。
 		}
@@ -242,6 +254,35 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// newCRIResolver 构建容器元数据富化器（#15）：检测本地 CRI socket，
+// 有则建立 gRPC Lister + 短 TTL 缓存；无/失败输出 cri.status 并返回
+// 禁用态 Resolver（探针侧自动省略容器标签）。第二返回值释放连接（幂等）。
+func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
+	noop := func() {}
+	sock := cri.DetectSocket(nil)
+	if sock == "" {
+		_ = em.EmitSensorRecord("cri.status", map[string]any{
+			"enabled": false, "reason": "no CRI socket detected (host-only enrichment)",
+		})
+		return cri.New("", nil, 0, 0, 0), noop
+	}
+	lister, closeFn, err := cri.Dial(sock, 0)
+	if err != nil {
+		_ = em.EmitSensorRecord("cri.status", map[string]any{
+			"enabled": false, "socket": sock, "reason": err.Error(),
+		})
+		return cri.New("", nil, 0, 0, 0), noop
+	}
+	r := cri.New(sock, lister, 0, 0, 0)
+	_ = em.EmitSensorRecord("cri.status", map[string]any{
+		"enabled": true, "socket": sock,
+		"refresh_after_s": r.RefreshAfter.Seconds(),
+		"entry_ttl_s":     r.EntryTTL.Seconds(),
+		"negative_ttl_s":  r.NegativeTTL.Seconds(),
+	})
+	return r, closeFn
 }
 
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。

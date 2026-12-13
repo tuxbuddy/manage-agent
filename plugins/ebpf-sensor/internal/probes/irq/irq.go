@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/cri"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/histolog"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
@@ -83,6 +84,7 @@ type Probe struct {
 	irqNames   map[uint32]string
 	irqNamesMu sync.Mutex
 	interrupts func() (string, error) // /proc/interrupts 文本来源（可注入）
+	cri        *cri.Resolver          // 容器元数据富化（可选，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
@@ -107,6 +109,9 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#15；Start 前调用）。
+func (p *Probe) SetContainerEnricher(r *cri.Resolver) { p.cri = r }
 
 // SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算）。
 func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadIrq() }
@@ -562,6 +567,7 @@ func (p *Probe) emit(w window) error {
 		if len(top) > 0 {
 			labels["top_pid"] = top[0].PID
 			labels["top_comm"] = top[0].Comm
+			mergeContainerLabels(labels, p.cri, top[0].PID)
 		}
 		if err := p.em.EmitHistogramBatch(KindWake, histJSON, bpfevent.EventOptions{Labels: labels},
 			map[string]any{"top": wakeTopJSON(top)}); err != nil {
@@ -572,22 +578,36 @@ func (p *Probe) emit(w window) error {
 	// CPU 迁移：按进程 Top-K 计数事件（总量在 wake.stats）。
 	if w.WakeCounters.Migrations > 0 {
 		for _, m := range topMigs(w.Migs, topK) {
+			mlabels := map[string]any{
+				"quality":      features.QualityValid,
+				"agent_id":     p.agentID,
+				"pid":          m.PID,
+				"comm":         m.Comm,
+				"window_start": ws,
+				"window_end":   we,
+				"window_s":     windowS,
+			}
+			mergeContainerLabels(mlabels, p.cri, m.PID)
 			if err := p.em.EmitEvent(KindMigr, float64(m.Count), bpfevent.EventOptions{
-				Labels: map[string]any{
-					"quality":      features.QualityValid,
-					"agent_id":     p.agentID,
-					"pid":          m.PID,
-					"comm":         m.Comm,
-					"window_start": ws,
-					"window_end":   we,
-					"window_s":     windowS,
-				},
+				Labels: mlabels,
 			}); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// mergeContainerLabels 把 CRI 解析出的容器标签合入 labels（#15 只读富化）。
+func mergeContainerLabels(labels map[string]any, r *cri.Resolver, pid uint32) {
+	if r == nil {
+		return
+	}
+	if cl := r.Labels(pid); cl != nil {
+		for k, v := range cl {
+			labels[k] = v
+		}
+	}
 }
 
 // ---- /proc/interrupts：IRQ → 设备名 ----

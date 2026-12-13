@@ -40,6 +40,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/cri"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/histolog"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
@@ -79,6 +80,7 @@ type Probe struct {
 	reasons          map[uint32]string
 	ksyms            *ksym.Table
 	ifnames          *ifindexResolver
+	cri              *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
@@ -97,6 +99,10 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#15；在 Start 前调用）。
+// nil 或未解析时事件不带容器标签。
+func (p *Probe) SetContainerEnricher(r *cri.Resolver) { p.cri = r }
 
 // SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算，
 // 使用未加载的 CollectionSpec 逐 map 估算）。
@@ -508,6 +514,7 @@ func (p *Probe) emit(w *window) error {
 			labels["top_pid"] = w.ReclaimTop[0].PID
 			labels["top_comm"] = w.ReclaimTop[0].Comm
 			labels["top_reclaim_us"] = w.ReclaimTop[0].TotalUS
+			mergeContainerLabels(labels, p.cri, w.ReclaimTop[0].PID)
 		}
 		extra := map[string]any{"top": reclaimTopJSON(w.ReclaimTop)}
 		if err := p.em.EmitHistogramBatch(KindReclaim, histJSON, bpfevent.EventOptions{Labels: labels}, extra); err != nil {
@@ -796,6 +803,19 @@ func skbMode(reasonMode, legacy bool) string {
 // ---- 小工具 ----
 
 const timeRFC3339 = "2006-01-02T15:04:05Z"
+
+// mergeContainerLabels 把 CRI 解析出的容器标签合入 labels（#15 只读富化；
+// 未解析/未启用时为 no-op，绝不猜测）。
+func mergeContainerLabels(labels map[string]any, r *cri.Resolver, pid uint32) {
+	if r == nil {
+		return
+	}
+	if cl := r.Labels(pid); cl != nil {
+		for k, v := range cl {
+			labels[k] = v
+		}
+	}
+}
 
 func commString(b [16]int8) string {
 	buf := make([]byte, 0, len(b))
