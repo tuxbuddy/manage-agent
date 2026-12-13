@@ -149,6 +149,17 @@ func run() error {
 		close(quit)
 	}()
 
+	// 独立自助升级通道（self-update）：不依赖控制面任务，也不依赖 SSH。
+	// 启动期自愈必须发生在任何对外服务之前 —— 上次升级没能确认成功时，
+	// 这里会自动回滚并退出，让 supervisor 用旧二进制重新拉起。
+	selfUpdateCtx, selfUpdateCancel := context.WithCancel(context.Background())
+	defer selfUpdateCancel()
+	go func() {
+		<-quit
+		selfUpdateCancel()
+	}()
+	startSelfUpdate(selfUpdateCtx, cfg, *configPath, applier, log)
+
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {
