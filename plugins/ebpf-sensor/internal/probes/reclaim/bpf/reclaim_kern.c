@@ -37,19 +37,24 @@
 
 #define SENSOR_MAX_SLOTS 32
 
-/* kfree_skb 的 skb->dev 读取（仅 tp_kfree_skb_dev 使用；CO-RE 按名字匹配）。 */
-struct net_device_min {
+/* kfree_skb 的 skb->dev 读取（仅 tp_kfree_skb_dev 使用）。
+ *
+ * 两个结构体名必须与内核 BTF 类型名逐字一致（net_device / sk_buff）：
+ * CO-RE 目标类型按本地类型名在 vmlinux BTF 里查，起别名（如 sk_buff_min）会查不到，
+ * 整组重定位被打成 poison（invalid func unknown#0xbad2310），验证器拒载。
+ * 字段顺序无关，偏移由 CO-RE 修正；只声明被访问到的字段。 */
+struct net_device {
 	char name[16];
 	int ifindex;
 };
 
-struct sk_buff_min {
+struct sk_buff {
 	union {
 		struct {
 			void *_next;
 			void *_prev;
 			union {
-				struct net_device_min *dev;
+				struct net_device *dev;
 				unsigned long _dev_scratch;
 			};
 		};
@@ -323,10 +328,10 @@ int tp_kfree_skb_dev(struct tp_kfree_skb *ctx)
 
 	record_drop_common(ctx->reason, ctx->location);
 
-	struct sk_buff_min *skb = (struct sk_buff_min *)ctx->skbaddr;
+	struct sk_buff *skb = (struct sk_buff *)ctx->skbaddr;
 	if (!skb)
 		return 0;
-	struct net_device_min *dev = BPF_CORE_READ(skb, dev);
+	struct net_device *dev = BPF_CORE_READ(skb, dev);
 	if (!dev)
 		return 0;
 	__u32 ifindex = BPF_CORE_READ(dev, ifindex);

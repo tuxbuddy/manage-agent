@@ -39,8 +39,13 @@ struct oom_probe_event {
 	__u64 cgroup_id; /* type1 = 触发上下文 cgroup id；type2 = 0 */
 };
 
-/* task_struct 最小声明（CO-RE 按名字匹配内核 BTF，字段顺序无关）。 */
-struct task_struct_oom {
+/* task_struct 最小声明（CO-RE 按名字匹配内核 BTF，字段顺序无关）。
+ *
+ * 结构体名必须与内核 BTF 中的类型名完全一致（task_struct）：CO-RE 目标类型
+ * 是按本地类型名在 vmlinux BTF 里查的，起别名（如 task_struct_oom）会查不到
+ * 目标，cilium/ebpf 把整组重定位打成 poison（invalid func unknown#0xbad2310），
+ * 内核验证器直接拒载。只声明被读取的 4 个字段即可，偏移由 CO-RE 修正。 */
+struct task_struct {
 	__u32 exit_code;
 	__u32 pid;
 	__u32 tgid;
@@ -146,7 +151,7 @@ int tp_exit_classic(struct tp_sched_exit *ctx)
 
 /* tp_btf/sched_process_exit：TP_PROTO(struct task_struct *p)。 */
 SEC("tp_btf/sched_process_exit")
-int BPF_PROG(tp_exit_btf, struct task_struct_oom *p)
+int BPF_PROG(tp_exit_btf, struct task_struct *p)
 {
 	struct oom_counters *c = counters();
 	if (!c)

@@ -251,11 +251,14 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 	if (delta_us < 1000) /* 阈值下界保护：慢 IO 至少 1ms 才有意义 */
 		return 0;
 
-	struct slow_token *t = bpf_map_lookup_elem(&slow_token, &ctx->dev);
+	/* 设备键先落到栈上局部：ctx 派生指针（ctx+8）不能直接当 helper 的
+	 * key 参数——验证器拒绝 dereference of modified ctx ptr off=8。 */
+	__u32 dev = ctx->dev;
+	struct slow_token *t = bpf_map_lookup_elem(&slow_token, &dev);
 	if (!t) {
 		struct slow_token init = { .tokens = 5, .last_ns = now };
-		bpf_map_update_elem(&slow_token, &ctx->dev, &init, BPF_ANY);
-		t = bpf_map_lookup_elem(&slow_token, &ctx->dev);
+		bpf_map_update_elem(&slow_token, &dev, &init, BPF_ANY);
+		t = bpf_map_lookup_elem(&slow_token, &dev);
 	}
 	if (!t)
 		return 0;
