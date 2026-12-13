@@ -14,7 +14,8 @@
 # REGISTER / HEARTBEAT / PLUGIN_DATA 三类标记在超时窗口内全部出现。
 #
 # 用法: compat-smoke.sh   （挂载约定见 compat-matrix.sh）
-#   /smoke/scripts  ro —— 仓库 scripts/（install.sh、manage-agent.service、本脚本）
+#   /smoke/ci       ro —— 仓库 scripts/ci/（本脚本）
+#   /smoke/scripts  ro —— 仓库 scripts/（install.sh、manage-agent.service）
 #   /smoke/bin      ro —— 预编译二进制（manage-agent、os_monitor、stub-control-plane）
 #   /smoke/work     rw —— 冒烟载荷（config、插件配置）与产物（marks、日志）
 set -uo pipefail
