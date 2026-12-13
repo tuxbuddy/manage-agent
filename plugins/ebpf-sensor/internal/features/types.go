@@ -19,7 +19,73 @@ const (
 	CheckPerfbuf    = "map_perfbuf"
 	CheckTracepoint = "prog_tracepoint"
 	CheckKprobe     = "prog_kprobe"
+	CheckFentry     = "fentry"
+	CheckTracefs    = "tracefs"
 )
+
+// SharedFeatureName 把本仓的检查项名映射到共享特性位表
+// （tuxbuddy/system-monitor docs/probe-ownership.md，#20 对齐）。
+// 显式映射的差异点：
+//   - 共享表用 `btf_core`（BTF 可用且 CO-RE 可用），本仓历史名为 `btf`；
+//   - 共享表用 `tracepoint` / `kprobe`，本仓历史名为 `prog_tracepoint` / `prog_kprobe`。
+//
+// 两侧结论必须一致，仅名称经此映射对齐；控制面按共享名下发策略时以此为准。
+func SharedFeatureName(check string) string {
+	switch check {
+	case CheckBTF:
+		return "btf_core"
+	case CheckRingbuf:
+		return "ringbuf"
+	case CheckPerfbuf:
+		return "perfbuf"
+	case CheckTracepoint:
+		return "tracepoint"
+	case CheckKprobe:
+		return "kprobe"
+	default:
+		// bpf_syscall / fentry / tracefs 与共享表同名同义，原样返回。
+		return check
+	}
+}
+
+// SharedFeatureChecks 返回与共享特性位表对齐的 {共享名, 本仓检查项} 列表，
+// 供 -doctor 输出（保证两侧同一内核结论一致、命名可互认）。
+func SharedFeatureChecks() [][2]string {
+	return [][2]string{
+		{"bpf_syscall", CheckBPFSyscall},
+		{"btf_core", CheckBTF},
+		{"tracepoint", CheckTracepoint},
+		{"kprobe", CheckKprobe},
+		{"ringbuf", CheckRingbuf},
+		{"perfbuf", CheckPerfbuf},
+		{"fentry", CheckFentry},
+		{"tracefs", CheckTracefs},
+	}
+}
+
+// FeatureBit 是 -doctor 输出的共享特性位（与 probe-ownership.md 命名一致）。
+type FeatureBit struct {
+	Name string `json:"name"`
+	OK   bool   `json:"ok"`
+	// Check 是本仓内部检查项名（与共享名的映射见 SharedFeatureName）。
+	Check  string `json:"check"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// SharedFeatureBits 按共享特性位表顺序输出当前内核的能力位。
+func SharedFeatureBits(rep Report) []FeatureBit {
+	out := make([]FeatureBit, 0, 8)
+	for _, pair := range SharedFeatureChecks() {
+		shared, check := pair[0], pair[1]
+		out = append(out, FeatureBit{
+			Name:   shared,
+			OK:     rep.Supports(check),
+			Check:  check,
+			Detail: rep.Reason(check),
+		})
+	}
+	return out
+}
 
 // 事件传输通道。
 type Transport string

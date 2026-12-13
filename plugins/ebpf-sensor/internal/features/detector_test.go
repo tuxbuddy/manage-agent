@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -32,6 +33,97 @@ func fullBPFChecks() []Check {
 		{Name: CheckKprobe, OK: true, Detail: "ok"},
 	}
 }
+
+// assertCheckPresent 断言报告中存在指定检查项。
+func assertCheckPresent(t *testing.T, rep Report, name string) {
+	t.Helper()
+	for _, c := range rep.Checks {
+		if c.Name == name {
+			return
+		}
+	}
+	t.Fatalf("check %q missing from report: %+v", name, rep.Checks)
+}
+
+func TestSharedFeatureNameMapping(t *testing.T) {
+	// 与共享特性位表（probe-ownership.md）逐项对齐；btf → btf_core 为显式映射。
+	cases := map[string]string{
+		CheckBPFSyscall: "bpf_syscall",
+		CheckBTF:        "btf_core",
+		CheckTracepoint: "tracepoint",
+		CheckKprobe:     "kprobe",
+		CheckRingbuf:    "ringbuf",
+		CheckPerfbuf:    "perfbuf",
+		CheckFentry:     "fentry",
+		CheckTracefs:    "tracefs",
+	}
+	for check, shared := range cases {
+		if got := SharedFeatureName(check); got != shared {
+			t.Fatalf("SharedFeatureName(%q) = %q, want %q", check, got, shared)
+		}
+	}
+	if got := SharedFeatureChecks(); len(got) != 8 {
+		t.Fatalf("共享特性位表应含 8 项，got %d", len(got))
+	}
+}
+
+func TestCheckTracefs(t *testing.T) {
+	// 注入 StatFile：events 目录存在 → OK 且写明挂载点。
+	mounted := &Detector{
+		StatFile: func(name string) (fs.FileInfo, error) {
+			if name == "/sys/kernel/tracing/events" {
+				return fakeFileInfo{size: 4096}, nil
+			}
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+		},
+	}
+	// fakeFileInfo.IsDir() 恒 false，需要目录语义：这里用自定义 fileInfo。
+	dirInfo := &dirFileInfo{}
+	mounted.StatFile = func(name string) (os.FileInfo, error) {
+		if name == "/sys/kernel/tracing/events" {
+			return dirInfo, nil
+		}
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+	}
+	c := mounted.checkTracefs()
+	if !c.OK || !strings.Contains(c.Detail, "/sys/kernel/tracing") {
+		t.Fatalf("挂载时 tracefs 应 OK 并写明路径: %+v", c)
+	}
+
+	missing := &Detector{
+		StatFile: func(name string) (os.FileInfo, error) {
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+		},
+	}
+	c = missing.checkTracefs()
+	if c.OK || !strings.Contains(c.Detail, "not mounted") {
+		t.Fatalf("未挂载时应如实 false: %+v", c)
+	}
+
+	// 显式指定挂载点时只探测该路径。
+	custom := &Detector{
+		TracefsPath: "/mnt/tracing",
+		StatFile: func(name string) (os.FileInfo, error) {
+			if name == "/mnt/tracing/events" {
+				return dirInfo, nil
+			}
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+		},
+	}
+	if c := custom.checkTracefs(); !c.OK || !strings.Contains(c.Detail, "/mnt/tracing") {
+		t.Fatalf("自定义挂载点应生效: %+v", c)
+	}
+}
+
+// dirFileInfo 满足 IsDir()==true 的最小 FileInfo。
+type dirFileInfo struct{}
+
+func (dirFileInfo) Name() string       { return "events" }
+func (dirFileInfo) Size() int64        { return 4096 }
+func (dirFileInfo) Mode() fs.FileMode  { return fs.ModeDir | 0o555 }
+func (dirFileInfo) ModTime() time.Time { return time.Time{} }
+func (dirFileInfo) IsDir() bool        { return true }
+func (dirFileInfo) Sys() any           { return nil }
 
 func TestDetector_BTFVariants(t *testing.T) {
 	cases := []struct {
@@ -224,8 +316,16 @@ func TestDetector_RealProberSmoke(t *testing.T) {
 	d := NewDetector()
 	d.BTFPath = t.TempDir() + "/nonexistent-btf"
 	rep := d.Detect(context.Background())
-	if len(rep.Checks) != 6 {
-		t.Fatalf("expected 6 checks (btf + 5 bpf checks), got %d: %+v", len(rep.Checks), rep.Checks)
+	if len(rep.Checks) != 8 {
+		t.Fatalf("expected 8 checks (btf + 6 bpf + tracefs), got %d: %+v", len(rep.Checks), rep.Checks)
+	}
+	// fentry 与 tracefs 检查必须存在（#20 特性位对齐），非 Linux 上应如实 unsupported。
+	assertCheckPresent(t, rep, CheckFentry)
+	assertCheckPresent(t, rep, CheckTracefs)
+	if runtime.GOOS != "linux" {
+		if rep.Supports(CheckFentry) || rep.Supports(CheckTracefs) {
+			t.Fatalf("non-Linux must not report fentry/tracefs supported")
+		}
 	}
 	if runtime.GOOS != "linux" && rep.Supports(CheckBPFSyscall) {
 		t.Fatalf("non-Linux must not report bpf_syscall supported")

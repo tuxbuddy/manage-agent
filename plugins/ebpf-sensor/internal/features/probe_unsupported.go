@@ -19,6 +19,7 @@ func (unsupportedProber) ProbeBPF(context.Context) []Check {
 		{Name: CheckPerfbuf, OK: false, Detail: detail},
 		{Name: CheckTracepoint, OK: false, Detail: detail},
 		{Name: CheckKprobe, OK: false, Detail: detail},
+		{Name: CheckFentry, OK: false, Detail: detail},
 	}
 }
 

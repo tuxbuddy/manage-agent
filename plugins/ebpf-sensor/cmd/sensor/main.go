@@ -73,12 +73,14 @@ func runDoctor(timeout time.Duration) {
 		Version   string                   `json:"version"`
 		Supported bool                     `json:"supported"`
 		Report    features.Report          `json:"report"`
+		Features  []features.FeatureBit    `json:"features"`
 		Probes    []features.ProbeDecision `json:"probes"`
 	}{
 		Plugin:    "ebpf_sensor",
 		Version:   pluginVersion,
 		Supported: rep.Supports(features.CheckBPFSyscall),
 		Report:    rep,
+		Features:  features.SharedFeatureBits(rep),
 		Probes:    decisions,
 	}
 
