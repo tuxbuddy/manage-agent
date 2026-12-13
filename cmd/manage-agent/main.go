@@ -32,6 +32,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/identity"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
+	"github.com/tuxbuddy/manage-agent/internal/reconcile"
 	"github.com/tuxbuddy/manage-agent/internal/register"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -172,6 +173,12 @@ func run() error {
 
 	startSelfUpdate(selfUpdateCtx, cfg, *configPath, applier, log)
 
+	// 控制面任务升级通道的启动对账（manage-agent#4 收尾）：二进制被替换但
+	// 升级未被确认时（升级后的首次启动不跑升级任务就到不了 upgrader 的
+	// recoverOnce），启动期先结清 pending：确认新版本 / 恢复回滚点 / 留审计。
+	// HTTP 运维通道的对账见 internal/httpreport（runOpsLoop），两者幂等。
+	reconcileTaskUpgradePending(cfg, log)
+
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {
@@ -285,10 +292,32 @@ func run() error {
 	// 下发会被误判成「待重启」。
 	registerHotConfigFields(applier, log, cfgRuntime, cleaner, polEngine)
 
+	// 声明式配置对账（manage-agent#28）：节点周期性把自身收敛到控制面期望
+	// 状态 —— 磁盘漂移检测恢复（本地篡改 / 部分写入）+ 意图日志补齐（断线 /
+	// 崩溃期间错过的下发）+ 被拒期望按退避自动重试。期望的来源是
+	// CMD_CONFIG_PUSH 落下的意图日志（<data_dir>/reconcile/desired.json），
+	// 因此对账器只在 TCP 帧模式接线（HTTP 控制面模式的 config.yaml 不走
+	// CMD_CONFIG_PUSH，见 docs/config-apply.md §7）。
+	rcJournal := reconcile.NewJournal(filepath.Join(cfg.DataDir, "reconcile"), log)
+	reconciler := reconcile.NewReconciler(applier, *configPath, rcJournal, 0, log)
+	// 收敛补偿钩子（任务补偿的接线点）：对账路径每次成功 apply 都会回调，
+	// 后续任务域可在此把「被配置变更中断的任务」标记为 reconciled。
+	reconciler.RegisterHook(func(res config.ApplyResult, cause string) {
+		log.Info("config reconciled from desired state",
+			"cause", cause, "version", res.Version, "status", string(res.Status))
+	})
+	rcCtx, rcCancel := context.WithCancel(context.Background())
+	defer rcCancel()
+	go func() {
+		<-quit
+		rcCancel()
+	}()
+	go reconciler.Run(rcCtx)
+
 	// 启动 connection supervisor：管理连接生命周期，断连后自动重连。
 	// 每个连接代际（epoch）启动一组 (ReadLoop, hbReporter, reporter, largeReporter)，
 	// 通过 epoch-scoped context 控制生命周期。
-	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, polEngine, quit, log)
+	go connectionSupervisor(conn, reconnector, agentID, cfg, cfgRuntime, applier, *configPath, store, polEngine, rcJournal, reconciler, quit, log)
 
 	// 目录保护
 	installDir := BasePath
@@ -307,6 +336,9 @@ func run() error {
 // 及其上的所有 goroutine（ReadLoop / heartbeat / reporter / largeReporter 等）。
 // 当任何组件触发 TriggerReconnect 时，supervisor 取消当前 epoch，关闭连接，
 // 通过 ReconnectLoop 重连，然后启动新 epoch。
+// rcJournal / reconciler 是声明式配置对账（manage-agent#28）的进程级组件：
+// 下发 handler 借 journal 记录期望意图，重连成功后 nudge 立即补齐断线期间
+// 错过的变更。
 func connectionSupervisor(
 	conn *connector.Connector,
 	reconnector *connector.Reconnector,
@@ -317,6 +349,8 @@ func connectionSupervisor(
 	configPath string,
 	store *data.OngoingStore,
 	polEngine *policy.Engine,
+	rcJournal *reconcile.Journal,
+	reconciler *reconcile.Reconciler,
 	quit <-chan struct{},
 	log logx.Logger,
 ) {
@@ -351,8 +385,25 @@ func connectionSupervisor(
 			command.NewRestartHandler(conn, log).Handle)
 		dispatcher.Register(protocol.TypeCmdConfigFetch,
 			command.NewConfigFetchHandler(conn, configPath, log).Handle)
+		// 配置下发（声明式对账 #28 的期望入口）：apply 前先落意图日志 ——
+		// 进程在「收到期望」与「apply 完成」之间任何一点崩溃，重启后的
+		// 对账都能从 journal 补齐；结果推进日志状态并同步对账器退避。
+		pushApply := func(raw []byte) config.ApplyResult {
+			rcJournal.RecordDesired(raw)
+			res := applier.Apply(raw)
+			rcJournal.MarkResult(res)
+			if res.Status == config.ApplyStatusRejected {
+				// 退避以「期望版本」为键（REJECTED 的 res.Version 是旧生效版本）。
+				if rec, err := rcJournal.Pending(); err == nil && rec != nil && rec.Version != "" {
+					reconciler.NotifyConfigRejected(rec.Version)
+				}
+			} else {
+				reconciler.ResetBackoff("")
+			}
+			return res
+		}
 		dispatcher.Register(protocol.TypeCmdConfigPush,
-			command.NewConfigPushHandler(conn, applier.Apply, log).Handle)
+			command.NewConfigPushHandler(conn, pushApply, log).Handle)
 		dispatcher.Register(protocol.TypeCmdUpgrade,
 			command.NewUpgradeHandler(conn, log).Handle)
 
@@ -478,6 +529,8 @@ func connectionSupervisor(
 		}
 		conn.ResetForNewEpoch()
 		log.Info("reconnect succeeded, starting new epoch", "epoch", epoch+1)
+		// 断线恢复强制对账一次：补齐断线期间错过的配置变更（#28）。
+		reconciler.Nudge("reconnect")
 	}
 }
 

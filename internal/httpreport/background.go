@@ -12,6 +12,7 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -190,6 +191,7 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
+	pluginServer *dc.Server,
 ) {
 	interval := time.Duration(cfg.InventoryIntervalSec) * time.Second
 	if interval < 5*time.Minute {
@@ -201,6 +203,9 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 			return
 		}
 		inventory := CollectInventory(dataDir, plugins)
+		// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
+		// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
+		mergeSDKRegistrations(inventory.Plugins, pluginServer)
 		// 清单上报此前无任何重试，单次网络抖动就丢掉整轮采集（重跑 rpm -qa 成本高）。
 		var err error
 		for attempt := 0; attempt < 3; attempt++ {

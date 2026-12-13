@@ -6,3 +6,6 @@
 
 # 本地构建产物（go build ./cmd/... 产物，21MB）
 /manage-agent
+
+# 兼容矩阵冒烟的本地构建产物（scripts/ci/compat-matrix.sh，manage-agent#30）
+/compat/

@@ -3,13 +3,18 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"github.com/oekit/logx"
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 // 协议格式：
@@ -30,6 +35,8 @@ const (
 	// 当前协议未在插件名之外携带 task ID 字段，故仍统一归并到此默认 task；
 	// 若后续需要按插件区分来源 task，应扩展协议让插件显式指定 task ID。
 	DefaultPluginTaskID = 10001
+	// handshakeWriteTimeout 是握手应答的写超时；插件卡死不能拖住 handleConn。
+	handshakeWriteTimeout = 3 * time.Second
 )
 
 // Server 是接收本机插件推送数据的 Unix 域套接字服务器。
@@ -49,16 +56,21 @@ type Server struct {
 	conns    map[net.Conn]struct{}
 	log      logx.Logger
 	reporter Reporter
+
+	// sdkMu 保护 registrations：handleConn 写入，SDKRegistrations 并发读。
+	sdkMu         sync.Mutex
+	registrations map[string]sdk.Registration
 }
 
 // NewServer 构造一个尚未启动的 Server。
 // path 为套接字路径，log 为日志器，reporter 用于将接收到的原始字节上报到后端。
 func NewServer(path string, log logx.Logger, reporter Reporter) *Server {
 	return &Server{
-		Path:     path,
-		conns:    make(map[net.Conn]struct{}),
-		log:      log,
-		reporter: reporter,
+		Path:          path,
+		conns:         make(map[net.Conn]struct{}),
+		log:           log,
+		reporter:      reporter,
+		registrations: make(map[string]sdk.Registration),
 	}
 }
 
@@ -151,6 +163,8 @@ func (s *Server) acceptLoop(ctx context.Context) {
 // handleConn 负责从单个连接上按协议格式读取报文并上报。
 // 会连续处理同一连接上发送的多个报文，遇到 EOF、读取错误、
 // 报文长度非法（0 或 > MaxMessageLen）或 ctx 取消时返回。
+// 名字字段为 sdk.HandshakeMarker 的帧是 SDK 版本握手（issue #6）：
+// 应答后不转发给 Reporter；被结构化拒绝的连接就地关闭。
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer s.wg.Done()
 	defer func() {
@@ -160,6 +174,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 	}()
 
+	// firstFrame 标记本连接是否还没见过数据帧：旧 SDK（不发握手帧）的
+	// 连接按缺省 legacy 版本登记（absent-field default，双向兼容）。
+	firstFrame := true
 	for {
 		select {
 		case <-ctx.Done():
@@ -199,16 +216,132 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 
+		name := strings.Trim(string(pluginName), "\x00")
+
+		// SDK 版本握手帧（issue #6）：处理并应答，不进入数据上报链路。
+		// 握手帧同样消耗 firstFrame：握手过的连接不再按 legacy 登记。
+		if name == sdk.HandshakeMarker {
+			firstFrame = false
+			if !s.handleHandshake(conn, body) {
+				return
+			}
+			continue
+		}
+		if firstFrame {
+			// 旧 SDK：连接上没有握手帧。按 legacy（SDKVersion=0）登记，
+			// 保持「新 agent + 旧插件」兼容，并在清单里如实标注。
+			firstFrame = false
+			s.recordRegistration(sdk.Registration{Plugin: name, At: time.Now()})
+		}
+
 		// 打印插件名和数据长度
 		s.log.Info("Received message",
-			"plugin", strings.Trim(string(pluginName), "\x00"),
+			"plugin", name,
 			"data_len", msgLen)
 		// 上报数据
 		err := s.reporter.Report(body, DefaultPluginTaskID)
 		if err != nil {
 			s.log.Error("Failed to report data",
 				logx.ErrKey, err,
-				"plugin", strings.Trim(string(pluginName), "\x00"))
+				"plugin", name)
 		}
 	}
+}
+
+// handleHandshake 处理 SDK 版本握手帧（issue #6）：解析客户端声明
+// （sdk_version + capabilities），校验协议版本是否落在 agent 支持范围内，
+// 回 ack 应答；不兼容时回结构化拒绝并关闭连接——明确拒绝，而不是
+// 尽力而为。握手帧本身不会转发给 Reporter。
+//
+// 返回 false 表示连接应被关闭（拒绝或应答写失败）。
+func (s *Server) handleHandshake(conn net.Conn, body []byte) bool {
+	resp := sdk.HandshakeResponse{
+		MinSupported: sdk.MinSupportedSDKVersion,
+		MaxSupported: sdk.MaxSupportedSDKVersion,
+	}
+	var req sdk.HandshakeRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		resp.Reason = fmt.Sprintf("malformed handshake payload: %v", err)
+		s.log.Warn("plugin sdk handshake rejected", "reason", resp.Reason)
+		s.writeHandshakeAck(conn, resp)
+		return false
+	}
+	resp.NegotiatedVersion = sdk.SDKVersion
+	if !sdk.IsSDKVersionSupported(req.SDKVersion) {
+		resp.Reason = fmt.Sprintf(
+			"sdk_version %d is not in supported range [%d,%d]",
+			req.SDKVersion, sdk.MinSupportedSDKVersion, sdk.MaxSupportedSDKVersion)
+		s.log.Warn("plugin sdk handshake rejected",
+			"plugin", req.Plugin, "sdk_version", req.SDKVersion, "reason", resp.Reason)
+		s.writeHandshakeAck(conn, resp)
+		return false
+	}
+	resp.OK = true
+	if !s.writeHandshakeAck(conn, resp) {
+		return false
+	}
+	s.recordRegistration(sdk.Registration{
+		Plugin:            req.Plugin,
+		SDKVersion:        req.SDKVersion,
+		PluginVersion:     req.PluginVersion,
+		NegotiatedVersion: resp.NegotiatedVersion,
+		Capabilities:      req.Capabilities,
+		At:                time.Now(),
+	})
+	s.log.Info("plugin sdk handshake accepted",
+		"plugin", req.Plugin,
+		"sdk_version", req.SDKVersion,
+		"negotiated_version", resp.NegotiatedVersion)
+	return true
+}
+
+// writeHandshakeAck 以与数据帧相同的帧格式回握手应答；写失败只记录日志
+// （插件可能已经放弃等待），返回 false 让调用方关闭连接。
+func (s *Server) writeHandshakeAck(conn net.Conn, resp sdk.HandshakeResponse) bool {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		s.log.Error("marshal sdk handshake ack failed", logx.ErrKey, err)
+		return false
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(handshakeWriteTimeout))
+	_, err = conn.Write(buildHandshakeFrame(payload))
+	_ = conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		s.log.Warn("write sdk handshake ack failed", logx.ErrKey, err)
+		return false
+	}
+	return true
+}
+
+// buildHandshakeFrame 以协议帧格式（保留名 + 大端长度 + 载荷）编码握手应答。
+func buildHandshakeFrame(payload []byte) []byte {
+	buf := make([]byte, PluginNameLen+DataLenSize+len(payload))
+	copy(buf[:PluginNameLen], sdk.HandshakeMarker)
+	binary.BigEndian.PutUint32(buf[PluginNameLen:PluginNameLen+DataLenSize], uint32(len(payload)))
+	copy(buf[PluginNameLen+DataLenSize:], payload)
+	return buf
+}
+
+// recordRegistration 记录一个插件的最近一次握手登记（按插件名覆盖）。
+func (s *Server) recordRegistration(reg sdk.Registration) {
+	s.sdkMu.Lock()
+	defer s.sdkMu.Unlock()
+	if s.registrations == nil {
+		s.registrations = make(map[string]sdk.Registration)
+	}
+	s.registrations[reg.Plugin] = reg
+}
+
+// SDKRegistrations 返回本机插件 SDK 握手登记的快照（按插件名排序），
+// 供插件清单/状态上报合并「实连协商」结果。
+// SDKVersion==0 表示旧版 SDK（连接上无握手帧，缺省兼容路径）。
+func (s *Server) SDKRegistrations() []sdk.Registration {
+	s.sdkMu.Lock()
+	defer s.sdkMu.Unlock()
+	out := make([]sdk.Registration, 0, len(s.registrations))
+	for _, reg := range s.registrations {
+		out = append(out, reg)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Plugin < out[j].Plugin })
+	return out
 }
