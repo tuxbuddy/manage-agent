@@ -57,24 +57,34 @@ jobs:
       - name: Race detector
         run: go test -race ./internal/plugin ./internal/httpreport ./internal/config ./internal/command ./internal/heartbeat ./internal/taskrunner ./cmd/manage-agent -count=1
 
-  # plugins/ebpf-sensor 是独立 Go module，根目录 go build/test ./... 不会覆盖，需单独检查。
-  ebpf-sensor:
+  # plugins/* 是独立 Go module：根目录 go build/test ./... 的通配符会自动
+  # 跳过带独立 go.mod 的子目录（manage-agent#25）——改坏插件代码时根目录
+  # CI 照样全绿。这里用 matrix 逐个覆盖所有插件子模块：build / vet /
+  # test -race，外加 linux/arm64 交叉编译检查。
+  # 注意：新增插件子模块时必须同步加进下面的 module 列表。
+  plugins:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [protocol, sdk, os-monitor, sysinfo-collector, sample, ebpf-sensor]
     defaults:
       run:
-        working-directory: plugins/ebpf-sensor
+        working-directory: plugins/${{ matrix.module }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: plugins/ebpf-sensor/go.mod
-          cache-dependency-path: plugins/ebpf-sensor/go.sum
+          go-version-file: plugins/${{ matrix.module }}/go.mod
+          cache-dependency-path: plugins/${{ matrix.module }}/go.sum
       - name: Build
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - name: Tests
+      - name: Tests (race)
         run: go test -race ./... -count=1
+      # linux/arm64 是产品目标平台（含国产 ARM 服务器）：每个子模块都做
+      # CGO_ENABLED=0 交叉编译检查，保证 GOOS/GOARCH 边界不回退。
       - name: Cross-compile linux/arm64 (CGO_ENABLED=0)
         run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
