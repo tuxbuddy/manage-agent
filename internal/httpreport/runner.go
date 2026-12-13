@@ -275,7 +275,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered("auth failure") }, cfg, interval, log)
 	}()
 
-	pluginServer := startPluginSocket(runCtx, cfg, client, ids.id, log)
+	pluginServer := startPluginSocket(runCtx, cfg, client, ids.id, dataDir, log)
 	if pluginServer != nil {
 		defer pluginServer.Stop()
 	}
@@ -449,8 +449,9 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 // startPluginSocket 在 HTTP 模式下启动本机插件数据 Unix socket。
 // 旧 TCP 模式由 main.go 启动该 socket；HTTP 模式此前直接返回，导致
 // sysinfo_collector / os_monitor 等插件的数据被丢弃。
+// dataDir 用于插件遥测磁盘 spool（issue #8：events/artifacts 落盘补发）。
 func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, client *Client,
-	agentID func() uint64, log logx.Logger,
+	agentID func() uint64, dataDir string, log logx.Logger,
 ) *dc.Server {
 	socket := strings.TrimSpace(cfg.PluginSocket)
 	if socket == "" {
@@ -461,14 +462,21 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, clien
 			"socket", socket, logx.ErrKey, err)
 		return nil
 	}
-	reporter := NewPluginReporter(ctx, client, agentID, log)
+	spoolDir := strings.TrimSpace(cfg.TelemetrySpoolDir)
+	if spoolDir == "" {
+		spoolDir = filepath.Join(dataDir, "telemetry", "spool")
+	}
+	reporter := NewPluginReporter(ctx, client, agentID, log, TelemetryOptions{
+		SpoolDir:      spoolDir,
+		SpoolMaxBytes: cfg.TelemetrySpoolMaxMB << 20,
+	})
 	server := dc.NewServer(socket, log, reporter)
 	if err := server.Start(); err != nil {
 		log.Warn("plugin socket start failed; plugin data will not be reported",
 			"socket", socket, logx.ErrKey, err)
 		return nil
 	}
-	log.Info("plugin data socket started", "socket", socket)
+	log.Info("plugin data socket started", "socket", socket, "spool_dir", spoolDir)
 	return server
 }
 

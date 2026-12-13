@@ -135,6 +135,13 @@ type ControlPlaneConfig struct {
 	// PluginSocket 是 HTTP 模式下接收本机插件数据的 Unix socket；缺省
 	// /opt/manage-agent/var/chan.sock（与插件 SDK 的默认路径一致）。
 	PluginSocket string `yaml:"plugin_socket" json:"plugin_socket,omitempty"`
+	// TelemetrySpoolDir 是插件遥测磁盘 spool 目录（issue #8）：events/
+	// artifacts 级载荷在队列溢出或上传失败时落盘、控制面恢复后补发。
+	// 缺省 <data_dir>/telemetry/spool。
+	TelemetrySpoolDir string `yaml:"telemetry_spool_dir" json:"telemetry_spool_dir,omitempty"`
+	// TelemetrySpoolMaxMB 是 spool 容量上限（MB）；缺省 256。超限按层级
+	// 淘汰最旧（事件积压不挤掉制品，反之亦然）。
+	TelemetrySpoolMaxMB int64 `yaml:"telemetry_spool_max_mb" json:"telemetry_spool_max_mb,omitempty"`
 	// EnableMetrics 开启内置指标采集与上报。
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
 	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。
