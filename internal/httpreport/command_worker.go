@@ -36,12 +36,17 @@ type commandWorker struct {
 	maxOutput int64
 	// hostRoot 非空时命令在宿主机根文件系统内执行（k8s 里是 /host），
 	// 让 df、tail /var/log/... 这类命令看到宿主机而不是容器。
-	hostRoot string
-	log      logx.Logger
+	// hostRoot 生效即进入特权执行面（issue #5）：命令行必须命中
+	// hostAllow 白名单（内置只读诊断集合 + command_host_allow 扩展，
+	// hostDeny 优先拒绝）才执行。
+	hostRoot  string
+	hostAllow []string
+	hostDeny  []string
+	log       logx.Logger
 }
 
 func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
-	hostRoot string, pol *policy.Engine, ob *outbox.Store, log logx.Logger,
+	hostRoot string, hostAllow, hostDeny []string, pol *policy.Engine, ob *outbox.Store, log logx.Logger,
 ) *commandWorker {
 	return &commandWorker{
 		client:    client,
@@ -51,8 +56,17 @@ func newCommandWorker(client *Client, agentID func() uint64, workDir string, max
 		outbox:    ob,
 		maxOutput: maxOutput,
 		hostRoot:  hostRoot,
+		hostAllow: hostAllow,
+		hostDeny:  hostDeny,
 		log:       log,
 	}
+}
+
+// allowPatterns 返回特权面完整白名单：内置只读诊断 + 显式扩展。
+func (w *commandWorker) allowPatterns() []string {
+	patterns := make([]string, 0, len(defaultHostCommandPatterns)+len(w.hostAllow))
+	patterns = append(patterns, defaultHostCommandPatterns...)
+	return append(patterns, w.hostAllow...)
 }
 
 // loop 从队列取任务执行；ctx 取消时退出（在途命令会被 ExecuteCommand 终止）。
@@ -118,6 +132,21 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 			FinishedAt: time.Now().Unix(),
 		})
 		return
+	}
+	// 特权面白名单（issue #5）：hostRoot 生效时命令以宿主机视角执行，
+	// 只放行白名单内的结构化形态；拒绝也走结构化 denied 回执 + 审计。
+	if w.hostRoot != "" {
+		decision := checkHostCommand(task.CommandLine, w.allowPatterns(), w.hostDeny)
+		auditHostCommand(w.log, decision.Allowed, task.ActionID, task.CommandLine, decision.Reason)
+		if !decision.Allowed {
+			w.deliver(ctx, task, CommandReport{
+				Status:     ReportStatusDenied,
+				Error:      "DENIED_BY_HOST_WHITELIST: " + decision.Reason,
+				StartedAt:  time.Now().Unix(),
+				FinishedAt: time.Now().Unix(),
+			})
+			return
+		}
 	}
 	w.log.Info("executing command task",
 		"action_id", task.ActionID,

@@ -57,7 +57,7 @@ func TestCommandWorkerOutboxSurvivesReportFailure(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "",
-		nil, ob, logx.Nop())
+		nil, nil, nil, ob, logx.Nop())
 	worker.process(context.Background(), CommandTask{
 		ActionID: 99, CommandLine: "echo outbox-survivor", TimeoutSec: 5,
 	})
@@ -146,7 +146,7 @@ func TestCommandWorkerOutboxSkipsReExecution(t *testing.T) {
 
 	marker := filepath.Join(t.TempDir(), "ran")
 	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "",
-		nil, ob, logx.Nop())
+		nil, nil, nil, ob, logx.Nop())
 	worker.process(context.Background(), CommandTask{
 		ActionID: 99, CommandLine: "touch " + marker, TimeoutSec: 5,
 	})

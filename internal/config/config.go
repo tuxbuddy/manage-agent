@@ -90,7 +90,16 @@ type ControlPlaneConfig struct {
 	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
 	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
+	//
+	// hostRoot 生效即进入特权执行面（issue #5）：命令必须命中内置只读诊断
+	// 白名单（或 CommandHostAllow 扩展）才执行，否则以 denied 回执。
 	CommandHostRoot string `yaml:"command_host_root" json:"command_host_root,omitempty"`
+	// CommandHostAllow 扩展特权面命令白名单（逐 token 匹配 + 单 token glob，
+	// 如 "tail -n * /var/log/*"）。命中内置集合或本列表才放行；不命中即拒绝。
+	CommandHostAllow []string `yaml:"command_host_allow" json:"command_host_allow,omitempty"`
+	// CommandHostDeny 特权面命令黑名单，命中即拒绝，优先于白名单。
+	// 用于从内置集合里抠掉个别形态（如 "cat /var/log/*"）。
+	CommandHostDeny []string `yaml:"command_host_deny" json:"command_host_deny,omitempty"`
 
 	// Outbox 是命令/运维结果的本地持久化 Outbox（issue #3）。
 	Outbox OutboxConfig `yaml:"outbox" json:"outbox"`
@@ -126,6 +135,13 @@ type ControlPlaneConfig struct {
 	// PluginSocket 是 HTTP 模式下接收本机插件数据的 Unix socket；缺省
 	// /opt/manage-agent/var/chan.sock（与插件 SDK 的默认路径一致）。
 	PluginSocket string `yaml:"plugin_socket" json:"plugin_socket,omitempty"`
+	// TelemetrySpoolDir 是插件遥测磁盘 spool 目录（issue #8）：events/
+	// artifacts 级载荷在队列溢出或上传失败时落盘、控制面恢复后补发。
+	// 缺省 <data_dir>/telemetry/spool。
+	TelemetrySpoolDir string `yaml:"telemetry_spool_dir" json:"telemetry_spool_dir,omitempty"`
+	// TelemetrySpoolMaxMB 是 spool 容量上限（MB）；缺省 256。超限按层级
+	// 淘汰最旧（事件积压不挤掉制品，反之亦然）。
+	TelemetrySpoolMaxMB int64 `yaml:"telemetry_spool_max_mb" json:"telemetry_spool_max_mb,omitempty"`
 	// EnableMetrics 开启内置指标采集与上报。
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
 	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。

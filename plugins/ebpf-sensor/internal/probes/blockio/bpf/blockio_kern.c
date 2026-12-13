@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * blockio_kern.c — 块设备 IO 延迟与吞吐探针（manage-agent#11）的 BPF 侧实现。
+ *
+ * 挂载点：block:block_rq_issue / block:block_rq_complete 经典 tracepoint。
+ *
+ * 版本兼容：4.19 → 6.6 两侧 entry 布局经内核源码逐字段核对完全一致
+ * （dev/sector/nr_sector/bytes/rwbs/comm 与 dev/sector/nr_sector/error/rwbs），
+ * 因此走经典 tracepoint + 手工 ctx 结构，无 BTF 依赖，老内核（4.19+）可运行。
+ *
+ * 配对与泄漏：以 (dev, sector) 为键缓存 issue 时刻（与 bcc biolatency 同法；
+ * 部分完成/重试的少量误差在计数器中可观测），sched 之外新增用户态孤儿清扫
+ * （TTL 默认 5min），长时间运行 map 内存稳定。
+ *
+ * 慢 IO 事件：完成时延超过阈值（blk_config map 下发，默认 100ms）时经
+ * ringbuf/perfbuf 上报；按设备做令牌桶限速（容量 5、每秒回填 1），
+ * 磁盘卡死时事件风暴被抑制且丢弃计数可观测。
+ *
+ * 设备方向：rwbs 首字符 'W'/'D' 记为写方向，其余（R/A/S…）记为读方向；
+ * 与 bcc biostat 的判法一致。
+ */
+#include <bpf/sensor_bpf.h>
+
+#define SENSOR_MAX_SLOTS 32
+
+/* block_rq 类（issue 侧）entry：4.19–6.x 稳定
+ * ent(8) dev(8) sector(16) nr_sector(24) bytes(28) rwbs[8](32) comm[16](40) */
+struct tp_block_rq_issue {
+	__u64 _ent;
+	__u32 dev;
+	__u32 _pad0;
+	__u64 sector;
+	__u32 nr_sector;
+	__u32 bytes;
+	char rwbs[8];
+	char comm[16];
+	__u32 _data_loc_cmd;
+};
+
+/* block_rq_completion 类 entry：4.19–6.x 稳定
+ * ent(8) dev(8) sector(16) nr_sector(24) error(28) rwbs[8](32) */
+struct tp_block_rq_complete {
+	__u64 _ent;
+	__u32 dev;
+	__u32 _pad0;
+	__u64 sector;
+	__u32 nr_sector;
+	__s32 error;
+	char rwbs[8];
+	__u32 _data_loc_cmd;
+};
+
+/* 慢 IO 事件（ringbuf/perfbuf 载荷；bpf2go -type 生成 Go 镜像）。 */
+struct blk_slow_io_event {
+	__u64 ts_ns;
+	__u32 dev;
+	__u32 bytes;
+	__u32 delta_us;
+	__u32 tgid;
+	__u8 dir; /* 1=写方向（含 discard） */
+	char comm[16];
+};
+
+/* ---- map ---- */
+
+/* (dev, sector) → issue 快照。普通 HASH：失败可计数，孤儿由用户态清扫。 */
+struct rq_key {
+	__u32 dev;
+	__u32 _pad0;
+	__u64 sector;
+};
+
+struct rq_start_val {
+	__u64 ts;
+	__u32 dev;
+	__u32 bytes;
+	__u8 dir;
+	__u32 tgid;
+	char comm[16];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct rq_key);
+	__type(value, struct rq_start_val);
+} rq_start SEC(".maps");
+
+/* 每设备（major:minor）每 CPU 聚合。 */
+struct dev_agg {
+	__u64 slots[SENSOR_MAX_SLOTS];
+	__u64 rd_ios;
+	__u64 rd_bytes;
+	__u64 wr_ios;
+	__u64 wr_bytes;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct dev_agg);
+} dev_stats SEC(".maps");
+
+/* 慢 IO 令牌桶：dev → {剩余令牌, 上次回填时刻}。LRU 上限 64 设备。 */
+struct slow_token {
+	__u32 tokens;
+	__u64 last_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct slow_token);
+} slow_token SEC(".maps");
+
+/* 每 CPU 计数器。 */
+struct blk_counters {
+	__u64 issues;
+	__u64 completes;
+	__u64 completes_no_start; /* 完成时找不到 issue 快照（部分完成/分裂请求） */
+	__u64 rq_full;            /* rq_start 满导致的配对丢失 */
+	__u64 slow_emitted;
+	__u64 slow_dropped;       /* 令牌桶限速丢弃的慢 IO 事件 */
+	__u64 errors;             /* error != 0 的完成 */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct blk_counters);
+} blk_counters SEC(".maps");
+
+/* 配置：key0 = 慢 IO 阈值（微秒），用户态加载后写入。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} blk_config SEC(".maps");
+
+SENSOR_DEFINE_EVENTS(events, 65536);
+
+/* ---- 帮助 ---- */
+
+static __always_inline struct blk_counters *counters(void)
+{
+	__u32 key = 0;
+	return bpf_map_lookup_elem(&blk_counters, &key);
+}
+
+static __always_inline struct dev_agg *dev_agg_of(__u32 dev)
+{
+	struct dev_agg *d = bpf_map_lookup_elem(&dev_stats, &dev);
+	if (!d) {
+		struct dev_agg zero;
+		__builtin_memset(&zero, 0, sizeof(zero));
+		if (bpf_map_update_elem(&dev_stats, &dev, &zero, BPF_NOEXIST) == 0)
+			d = bpf_map_lookup_elem(&dev_stats, &dev);
+	}
+	return d;
+}
+
+static __always_inline __u8 dir_of(const volatile char *rwbs)
+{
+	/* rwbs 首字符：W=写 D=discard（按写方向近似），其余按读方向。 */
+	char c = 0;
+	__builtin_memcpy(&c, (const void *)rwbs, 1);
+	return (c == 'W' || c == 'D') ? 1 : 0;
+}
+
+/* ---- 程序 ---- */
+
+SEC("tracepoint/block/block_rq_issue")
+int tp_block_rq_issue(struct tp_block_rq_issue *ctx)
+{
+	struct blk_counters *c = counters();
+	if (c)
+		c->issues++;
+
+	struct rq_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+	struct rq_start_val val;
+	__builtin_memset(&val, 0, sizeof(val));
+	val.ts = bpf_ktime_get_ns();
+	val.dev = ctx->dev;
+	val.bytes = ctx->bytes;
+	val.dir = dir_of(ctx->rwbs);
+	val.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+	__builtin_memcpy(val.comm, ctx->comm, sizeof(val.comm));
+
+	if (bpf_map_update_elem(&rq_start, &key, &val, BPF_ANY) != 0 && c)
+		c->rq_full++;
+
+	struct dev_agg *d = dev_agg_of(ctx->dev);
+	(void)d; /* issue 侧只确保条目存在；吞吐在完成侧累计 */
+	return 0;
+}
+
+SEC("tracepoint/block/block_rq_complete")
+int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
+{
+	struct blk_counters *c = counters();
+	if (c)
+		c->completes++;
+
+	struct rq_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+	struct rq_start_val *v = bpf_map_lookup_elem(&rq_start, &key);
+	if (!v) {
+		if (c)
+			c->completes_no_start++;
+		return 0;
+	}
+	__u64 now = bpf_ktime_get_ns();
+	__u32 delta_us = (__u32)((now - v->ts) / 1000);
+	__u32 bytes = v->bytes;
+	__u8 dir = v->dir;
+	__u32 tgid = v->tgid;
+	char comm[16];
+	__builtin_memcpy(comm, v->comm, sizeof(comm));
+	if (ctx->error != 0 && c)
+		c->errors++;
+	bpf_map_delete_elem(&rq_start, &key);
+
+	/* 延迟直方图 + 吞吐聚合（按设备）。 */
+	__u32 slot = sensor_log2_slot(delta_us, SENSOR_MAX_SLOTS);
+	struct dev_agg *d = dev_agg_of(ctx->dev);
+	if (d) {
+		d->slots[slot]++;
+		if (dir) {
+			d->wr_ios++;
+			d->wr_bytes += bytes;
+		} else {
+			d->rd_ios++;
+			d->rd_bytes += bytes;
+		}
+	}
+
+	/* 慢 IO 事件：阈值判断 + 每设备令牌桶限速。 */
+	__u32 key0 = 0;
+	__u32 *threshold_us = bpf_map_lookup_elem(&blk_config, &key0);
+	if (!threshold_us || delta_us < *threshold_us || bytes == 0)
+		return 0;
+	if (delta_us < 1000) /* 阈值下界保护：慢 IO 至少 1ms 才有意义 */
+		return 0;
+
+	struct slow_token *t = bpf_map_lookup_elem(&slow_token, &ctx->dev);
+	if (!t) {
+		struct slow_token init = { .tokens = 5, .last_ns = now };
+		bpf_map_update_elem(&slow_token, &ctx->dev, &init, BPF_ANY);
+		t = bpf_map_lookup_elem(&slow_token, &ctx->dev);
+	}
+	if (!t)
+		return 0;
+	if (now > t->last_ns) {
+		__u64 refill = (now - t->last_ns) / 1000000000ull; /* 每秒回填 1 */
+		if (refill > 0) {
+			t->tokens = t->tokens + (__u32)(refill > 5 ? 5 : refill);
+			if (t->tokens > 5)
+				t->tokens = 5;
+			t->last_ns = now;
+		}
+	}
+	if (t->tokens == 0) {
+		if (c)
+			c->slow_dropped++;
+		return 0;
+	}
+	t->tokens--;
+
+	struct blk_slow_io_event evt = {
+		.ts_ns = now,
+		.dev = ctx->dev,
+		.bytes = bytes,
+		.delta_us = delta_us,
+		.tgid = tgid,
+		.dir = dir,
+	};
+	__builtin_memcpy(evt.comm, comm, sizeof(evt.comm));
+	if (SENSOR_EMIT_EVENT(ctx, events, &evt, sizeof(evt)) == 0) {
+		if (c)
+			c->slow_emitted++;
+	} else if (c) {
+		c->slow_dropped++;
+	}
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";

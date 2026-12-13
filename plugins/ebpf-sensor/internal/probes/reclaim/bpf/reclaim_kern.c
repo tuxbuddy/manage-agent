@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * reclaim_kern.c — 直接内存回收与内核丢包位置探针（manage-agent#22）的 BPF 侧实现。
+ *
+ * 挂载点（经典 tracepoint，无 BTF 依赖）：
+ *   - vmscan:mm_vmscan_direct_reclaim_begin / _end
+ *   - skb:kfree_skb
+ *
+ * ---- Direct Reclaim 配对 ----
+ * begin 侧只取进程上下文（pid/tgid/comm），不读 tracepoint 专有字段
+ * （order/may_writepage/gfp_flags/nid 等字段在 4.19→6.x 间多次增删，
+ * 回避布局漂移）；end 侧同样不读 latency 字段，延迟由 begin 时间戳自行
+ * 计算（微秒），因此两个 tracepoint 的 entry 布局变化都不影响本探针。
+ *
+ * 配对键为 pid（线程级）：同进程多线程并发回收时按线程正确配对；
+ * tgid 记录在 value 里供进程级 Top-K 聚合。begin 无对应 end（信号中断、
+ * 异常路径）的残留由用户态按 TTL 清扫（2×窗口），并计数可观测。
+ *
+ * ---- kfree_skb ----
+ * entry 布局（4.19 → 6.x 稳定，字段只增不改位）：
+ *   ent(8) skbaddr(8) location(16) protocol(2,pad2) reason(4) → 共 32 字节
+ *   - location：丢弃调用点地址（老内核 <5.17 的唯一归因来源，用户态经
+ *     kallsyms 符号化；<5.17 时 reason 偏移是 padding，内容由用户态按
+ *     内核版本门控忽略，绝不在老内核上把它当 reason 解释）；
+ *   - reason：skb_drop_reason 枚举（内核 ≥5.17）。数值 → 名称映射由用户态
+ *     从 tracefs format 文件的 __print_symbolic 表提取（内核自述，零伪造），
+ *     本文件只上报数值。
+ *
+ * 设备归因（skb->dev->ifindex / dev->name）依赖 BTF CO-RE：独立程序
+ * tp_kfree_skb_dev，BTF 缺失时用户态回退挂载 tp_kfree_skb（无设备维度），
+ * 聚合退化为 reason/call-site 维度。
+ *
+ * 高频丢包限速：全部聚合在内核 map 完成（per-CPU 计数），不逐包发事件；
+ * reason/call-site/device 维度 map 均有界（超限计入 *_full 计数）。
+ */
+#include <bpf/sensor_bpf.h>
+
+#define SENSOR_MAX_SLOTS 32
+
+/* kfree_skb 的 skb->dev 读取（仅 tp_kfree_skb_dev 使用；CO-RE 按名字匹配）。 */
+struct net_device_min {
+	char name[16];
+	int ifindex;
+};
+
+struct sk_buff_min {
+	union {
+		struct {
+			void *_next;
+			void *_prev;
+			union {
+				struct net_device_min *dev;
+				unsigned long _dev_scratch;
+			};
+		};
+		void *_rbnode;
+		void *_list;
+	};
+};
+
+/* ---- tracepoint ctx ---- */
+
+/* vmscan begin/end：不读专有字段（见文件头说明）。 */
+struct tp_reclaim_begin {
+	__u64 _ent;
+};
+
+struct tp_reclaim_end {
+	__u64 _ent;
+};
+
+/* skb:kfree_skb：4.19–6.x 布局稳定（见文件头说明）。 */
+struct tp_kfree_skb {
+	__u64 _ent;
+	__u64 skbaddr;
+	__u64 location;
+	__u16 protocol;
+	__u32 reason;
+};
+
+/* ---- map：direct reclaim ---- */
+
+/* pid → begin 快照。普通 HASH：写失败可计数；孤儿由用户态 TTL 清扫。 */
+struct reclaim_start {
+	__u64 ts;
+	__u32 tgid;
+	char comm[16];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct reclaim_start);
+} reclaim_start SEC(".maps");
+
+/* 进程级聚合：tgid → {slots, 累计 us, 次数, comm}。LRU 上限 4096。 */
+struct reclaim_proc {
+	__u64 slots[SENSOR_MAX_SLOTS];
+	__u64 total_us;
+	__u64 count;
+	char comm[16];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, struct reclaim_proc);
+} reclaim_proc SEC(".maps");
+
+/* 全局（每 CPU）log2 直方图：单位微秒。 */
+struct reclaim_hist {
+	__u64 slots[SENSOR_MAX_SLOTS];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct reclaim_hist);
+} reclaim_hist SEC(".maps");
+
+struct reclaim_counters {
+	__u64 begins;       /* begin 事件数 */
+	__u64 ends;         /* end 事件数（成功配对） */
+	__u64 ends_no_begin;/* end 时找不到 begin 快照 */
+	__u64 start_full;   /* reclaim_start 满导致的 begin 丢失 */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct reclaim_counters);
+} reclaim_counters SEC(".maps");
+
+/* ---- map：kfree_skb ---- */
+
+/* reason 枚举值 → 次数（有界 128；枚举上限远小于此）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 128);
+	__type(key, __u32);
+	__type(value, __u64);
+} drop_reason SEC(".maps");
+
+/* (reason, ifindex) → 次数：每 reason 的设备分布（仅 tp_kfree_skb_dev 写）。 */
+struct drop_dev_key {
+	__u32 reason;
+	__u32 ifindex;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct drop_dev_key);
+	__type(value, __u64);
+} drop_dev SEC(".maps");
+
+/* 调用点地址 → 次数（LRU 256：高频丢包时基数有界，Top-K 保留热地址）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u64);
+	__type(value, __u64);
+} drop_site SEC(".maps");
+
+/* ifindex → 次数（有界 64；独立于 reason 维度，供设备 Top）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u64);
+} drop_ifindex SEC(".maps");
+
+struct skb_counters {
+	__u64 drops;        /* kfree_skb 总数 */
+	__u64 reason_full;  /* drop_reason map 满丢弃 */
+	__u64 dev_full;     /* drop_dev/drop_ifindex 满丢弃 */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct skb_counters);
+} skb_counters SEC(".maps");
+
+/* ---- 帮助 ---- */
+
+static __always_inline struct reclaim_counters *reclaim_cnt(void)
+{
+	__u32 key = 0;
+	return bpf_map_lookup_elem(&reclaim_counters, &key);
+}
+
+static __always_inline struct skb_counters *skb_cnt(void)
+{
+	__u32 key = 0;
+	return bpf_map_lookup_elem(&skb_counters, &key);
+}
+
+static __always_inline void bump(__u64 *dst, __u64 v)
+{
+	*dst += v;
+}
+
+/* percpu-hash 计数器 +1（不存在则初始化；满则返回 -1 由调用方计数）。 */
+static __always_inline int bump_percpu_hash(void *map, const void *key)
+{
+	__u64 *v = bpf_map_lookup_elem(map, key);
+	if (v) {
+		bump(v, 1);
+		return 0;
+	}
+	__u64 zero = 1;
+	return bpf_map_update_elem(map, key, &zero, BPF_NOEXIST);
+}
+
+/* ---- 程序：direct reclaim ---- */
+
+SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_begin")
+int tp_reclaim_begin(struct tp_reclaim_begin *ctx)
+{
+	struct reclaim_counters *c = reclaim_cnt();
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 pid = (__u32)pid_tgid;         /* 线程级：正确处理并发回收 */
+	__u32 tgid = (__u32)(pid_tgid >> 32);
+
+	if (!pid)
+		return 0;
+	if (c)
+		c->begins++;
+
+	struct reclaim_start s;
+	__builtin_memset(&s, 0, sizeof(s));
+	s.ts = bpf_ktime_get_ns();
+	s.tgid = tgid;
+	bpf_get_current_comm(s.comm, sizeof(s.comm));
+	if (bpf_map_update_elem(&reclaim_start, &pid, &s, BPF_ANY) != 0 && c)
+		c->start_full++;
+	return 0;
+}
+
+SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_end")
+int tp_reclaim_end(struct tp_reclaim_end *ctx)
+{
+	struct reclaim_counters *c = reclaim_cnt();
+	__u32 pid = (__u32)bpf_get_current_pid_tgid();
+
+	struct reclaim_start *s = bpf_map_lookup_elem(&reclaim_start, &pid);
+	if (!s) {
+		if (c)
+			c->ends_no_begin++;
+		return 0;
+	}
+	__u64 now = bpf_ktime_get_ns();
+	__u32 delta_us = (__u32)((now - s->ts) / 1000);
+	__u32 tgid = s->tgid;
+	char comm[16];
+	__builtin_memcpy(comm, s->comm, sizeof(comm));
+	bpf_map_delete_elem(&reclaim_start, &pid);
+
+	if (c)
+		c->ends++;
+
+	__u32 slot = sensor_log2_slot(delta_us, SENSOR_MAX_SLOTS);
+	__u32 key0 = 0;
+	struct reclaim_hist *h = bpf_map_lookup_elem(&reclaim_hist, &key0);
+	if (h)
+		h->slots[slot]++;
+
+	struct reclaim_proc *p = bpf_map_lookup_elem(&reclaim_proc, &tgid);
+	if (!p) {
+		struct reclaim_proc zero;
+		__builtin_memset(&zero, 0, sizeof(zero));
+		__builtin_memcpy(zero.comm, comm, sizeof(zero.comm));
+		if (bpf_map_update_elem(&reclaim_proc, &tgid, &zero, BPF_NOEXIST) == 0)
+			p = bpf_map_lookup_elem(&reclaim_proc, &tgid);
+	}
+	if (p) {
+		p->slots[slot]++;
+		p->total_us += delta_us;
+		p->count++;
+	}
+	return 0;
+}
+
+/* ---- 程序：kfree_skb ---- */
+
+static __always_inline int record_drop_common(__u32 reason, __u64 location)
+{
+	struct skb_counters *c = skb_cnt();
+	if (c)
+		c->drops++;
+
+	if (bump_percpu_hash(&drop_reason, &reason) != 0 && c)
+		c->reason_full++;
+
+	__u64 *site = bpf_map_lookup_elem(&drop_site, &location);
+	if (site) {
+		bump(site, 1);
+	} else {
+		__u64 one = 1;
+		bpf_map_update_elem(&drop_site, &location, &one, BPF_ANY);
+	}
+	return 0;
+}
+
+/* 无设备维度版本：BTF 缺失时用户态挂载本程序。 */
+SEC("tracepoint/skb/kfree_skb")
+int tp_kfree_skb(struct tp_kfree_skb *ctx)
+{
+	return record_drop_common(ctx->reason, ctx->location);
+}
+
+/* 带设备维度版本：需要 BTF（CO-RE 读取 skb->dev）。 */
+SEC("tracepoint/skb/kfree_skb")
+int tp_kfree_skb_dev(struct tp_kfree_skb *ctx)
+{
+	struct skb_counters *c = skb_cnt();
+
+	record_drop_common(ctx->reason, ctx->location);
+
+	struct sk_buff_min *skb = (struct sk_buff_min *)ctx->skbaddr;
+	if (!skb)
+		return 0;
+	struct net_device_min *dev = BPF_CORE_READ(skb, dev);
+	if (!dev)
+		return 0;
+	__u32 ifindex = BPF_CORE_READ(dev, ifindex);
+
+	if (bump_percpu_hash(&drop_ifindex, &ifindex) != 0 && c)
+		c->dev_full++;
+
+	struct drop_dev_key dk = { .reason = ctx->reason, .ifindex = ifindex };
+	if (bump_percpu_hash(&drop_dev, &dk) != 0 && c)
+		c->dev_full++;
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";

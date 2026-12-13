@@ -6,10 +6,41 @@
 
 ## 当前进度
 
-- [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策（ringbuf 不可用时自动回退 perf_buffer）。
+- [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策。
+- [x] **#10 CPU 调度延迟探针（sched_runqlat）**：`sched_wakeup(+new)` + `sched_switch` 内核侧 log2 直方图聚合、进程级 Top-K（LRU）、上下文切换速率（自愿/被抢占）、CPU 迁移；无 BTF 依赖（经典 tracepoint + 手工 ctx 结构，4.x+ 可运行）；`sched_wakeup_new` / `sched_migrate_task` 缺失自动降级；runq_start 孤儿 TTL 清扫。
+- [x] **#11 块设备 IO 探针（blockio.latency）**：`block_rq_issue/complete` 经典 tracepoint（4.19–6.6 布局一致，无 BTF 依赖）；(dev,sector) 配对 + 孤儿 TTL 清扫；每设备延迟直方图与读/写吞吐；慢 IO 事件（默认 100ms 阈值可配，每设备令牌桶限速）；配对丢失/rq_full/丢弃计数可观测。
+- [x] **#12 TCP 网络探针（net.tcp_retrans）**：tp_btf + CO-RE（BTF，内核 ≥5.5）；重传计数 + 目的网段前缀桶（v4 /24、v6 /48，LRU 1024）；建连延迟/超时（SYN_SENT→ESTABLISHED）；RTT 采样内核 `srtt_us`；RST 五元组快照（LRU 64 + 去重限速）；不读取任何 payload。
+- [x] **#13 OOM 与进程生命周期探针（memory.oom）**：`oom/mark_victim`（经典，4.19+）逐条上报 OOM（value=1，pid/触发者/cgroup 标签，victim 元数据经 /proc 短 TTL 缓存补全并如实标注）；`tp_btf/sched_process_exit` 异常退出（信号/退出码）逐条上报、正常退出仅计数（BTF 缺失自动降级为仅计数）；fork 仅聚合计数降噪。
+- [x] **#22 直接内存回收 + 内核丢包位置探针（reclaim_skbdrop）**：`vmscan:mm_vmscan_direct_reclaim_begin/end` 按 pid（线程级）配对，延迟 log2 直方图（µs）+ 进程 Top-K（LRU 4096），begin/end 均不读 tracepoint 专有字段（4.19→6.x 布局漂移免疫），孤儿 begin 用户态 TTL 清扫；`skb:kfree_skb` 内核 ≥5.17 读 reason 枚举（数值→名称由用户态从 tracefs format 的 `__print_symbolic` 表按内核版本锚定提取，表不可得时如实输出十进制码；<5.17 降级为调用点地址经 `/proc/kallsyms` 符号化，失败输出十六进制原始地址 + `unresolved` 标注，绝不伪造名称）；设备维度（(reason, ifindex) 交叉聚合、接口名经 /sys/class/net 解析）依赖 BTF，缺失自动改挂无设备程序；全部聚合内核侧完成（reason 128 / site 256 / dev 256 条目有界，超限计数可观测）。
+- [x] **#21 文件系统与页缓存探针（vfs_pagefault）**：`syscalls:sys_enter/exit_{read,write,fsync}` 配对（必备，缺失 unsupported）产出 vfs.read/write/fsync µs 直方图与字节数；openat/openat2/fdatasync 可选（缺失自动降级，openat2 <5.6 仅降该子路径）；慢 fsync 阈值计数（默认 100ms，`-slow-fsync-threshold` 可配）；`memory.major_fault` 首选 `exceptions:page_fault_user`（x86，挂载前解析 tracefs format 核对 error_code 偏移=24），缺失/非 x86 回退 `/proc/vmstat pgmajfault` 窗口差值（系统级、事件带 degraded 标注）。**隐私边界**：不读 fd、不采集文件路径，仅按进程（tgid/comm，LRU 4096）与全局聚合；文件系统类型/挂载点维度需 fd→file 解析，本版本不实现。
+- [x] **#23 中断/软中断/唤醒延迟探针（irq_wakeup）**：`irq:irq_handler_entry/exit` 与 `irq:softirq_entry/exit` 按槽位（IRQ 号/vec 号）独立配对（嵌套不串扰），时延 >1s 钳制并计 truncated（无负延迟离群）；设备名经 `/proc/interrupts` 用户态映射（不可见时保留 IRQ 编号，绝不编造）；softirq vec→HI/TIMER/NET_TX/NET_RX/BLOCK/IRQ_POLL/TASKLET/SCHED/HRTIMER/RCU（内核稳定 ABI），超表输出 vec<N>；`sched.wakeup_latency` 仅统计**跨核唤醒**子集（target_cpu ≠ 唤醒 CPU 的远程入队路径，与 #10 runqlat 互补，同核唤醒计 local_wakeups）；`sched.migrations` 经 `sched_migrate_task`（可选挂载点，缺失降级）；全部内核侧聚合（IRQ 256/vec 32/进程 LRU 4096 有界），不逐条上报高频中断事件。
+- [x] **#20（部分）共享特性位对齐**：`-doctor` 输出与 `probe-ownership.md` 同名的特性位表（`bpf_syscall/btf_core/tracepoint/kprobe/ringbuf/perfbuf/fentry/tracefs`，`btf→btf_core` 显式映射）；新增 `fentry`（试加载 `BPF_PROG_TYPE_TRACING`/fentry，需 BTF + ≥5.5）与 `tracefs`（挂载与 events 目录检查）两项探测，结论与 system-monitor `ebpf_doctor` 同口径。
+- [x] **#20（补充）宿主侧本地探针租约（probe.lease）**：`internal/lease` 实现 `/run/system-monitor-probe/probe.lease` 的 `Acquire`/`Renew`/`Release`——JSON 契约字段 `owner/pid/probes/budget_bytes/acquired_at/expires_at`（RFC3339 UTC），同目录临时文件 + rename 原子写入；读取方校验 `expires_at` 与持有者 PID 存活（kill(pid,0) 语义），持有者 SIGKILL 后残留租约自动失效可回收；`ebpf_sensor -probe` 挂载常驻探针前 Acquire（被有效占用时输出结构化 `lease.status {phase: conflict}` + 占用者并拒绝运行，双实例互斥），运行期按 TTL/3 续约，退出时释放；`-doctor` 输出当前租约状态。**跨仓契约**（system-monitor 侧只读）：读到租约被占用即返回 quality=unsupported + 占用者说明；字段命名与 `probe-ownership.md` 对齐，联调记录待 system-monitor 侧接入后补充。
+- [x] **#15（部分）容器 / CRI / K8s 元数据富化（只读）**：`internal/cri` 三段通路——`/proc/<pid>/cgroup` 解析（cgroup v1/v2、systemd/docker 驱动、containerd/cri-o/docker 目录形态 → container_id + pod UID；宿主路径偶发 64-hex 不采信）→ 本地 CRI socket gRPC（`k8s.io/cri-api` ListPodSandbox/ListContainers，真实 proto 定义）→ 短 TTL 缓存（刷新 5s / 正缓存 30s / 负缓存 10s 可配），处理「事件先到、CRI 后同步」的短生命周期窗口补全与销毁容器缓存回收，基数上限 8192（超出宁缺毋滥）。标签命名 `container_id/namespace/pod_name/container_name/pod_uid`，挂在 reclaim/vfs/irq 探针的 pid 维度 Top 标签上；未解析即省略、绝不猜测；无 CRI socket 的节点整体跳过（`cri.status {enabled:false}`，不刷屏）。**未落地**：与 system-monitor #42 的字段命名最终对齐（本仓无该仓源码可对照）；live 集群联调验证。
+- [x] **#16（部分）On-CPU 火焰图 / Off-CPU（按需深度诊断）**：
+  - **profile_oncpu（On-CPU）**：perf_event cpu-clock 采样（频率白名单 19/49/99Hz，`-profile-freq`；全机或 `-profile-pid`；PERF_SAMPLE_IP|TID|CALLCHAIN|CPU，每 CPU mmap 环 + poll 排空）；调用链用户态折叠为 folded-text：内核帧经 `/proc/kallsyms` 符号化（internal/ksym），用户态帧保持原始十六进制地址（`symbolization` 字段如实标注，不做 ELF 符号化）；产物经 emit 通道 `profile.artifact` 上传（上限 1MiB/4096 行，`truncated_lines` 如实计数）；samples/lost/实际时长/cpus 一并上报；**强制时限**：默认 60s、硬上限 300s（`MaxDuration` 不可放宽），到期自动关闭全部 fd（perf_event 无内核对象残留）；采样丢失（PERF_RECORD_LOST + 用户态丢弃）计数可观测；非 Linux / 权限不足（perf_event_paranoid）时探针 failed + 结构化原因。**未落地**：用户态 ELF/pprof 符号化、按 cgroup 过滤、bpf-event/v1 profile kind（走 #19 流程）。
+  - **offcpu（Off-CPU）**：`sched:sched_switch` 配对——`prev_state != 0`（真切出：锁等待/IO 等待/内存回收等待）记切出时刻、切回算时长；被抢占不计（排队延迟归 #10 runqlat）；阈值以下样本零成本（默认 10ms，`-offcpu-threshold`）；全局 ns 直方图 + 进程 Top-K（LRU 4096）+ 孤儿切出 TTL 清扫。**输出边界（诚实）**：bpf-event/v1 尚无 offcpu kind（走 #19 流程），仅 `offcpu.stats` / `offcpu.top` 本地记录，不伪造契约事件；**未落地**：内核阻塞栈（需 BTF + stack trace，等待原因区分）。
 - [ ] #7 常驻 Daemon 插件生命周期
 - [ ] #8 遥测管道分级与批量上报
-- [ ] #10–#13 首批 P0 探针
+- [x] **#14 BPF 资源预算 / TTL / 资源隔离（部分）**：`-map-budget`（默认 32MiB）sensor 级 map 内存预算——每个探针在加载前以未加载的 CollectionSpec 逐 map 估算（per-CPU 按 CPU 数放大，公式见 `internal/budget`），超限探针拒绝加载并输出结构化 `budget.status {phase: overload}` + `probe.status {phase: skipped}`；启动时尝试提升 `RLIMIT_MEMLOCK` 至无穷（≤5.10 内核需要；≥5.11 由 CAP_BPF 管理），结果如实记录 `budget.status`；TTL 看门狗已随 `probes.Run` 落地（`-ttl` 到期自动卸载，逐探针独立计时）；进程级隔离 = 独立插件子进程（SIGKILL 时内核自动回收其全部 BPF program/map）。**未落地**：开销自观测（bpf_prog run time / RSS 周期采集）与 cgroup 自动自纳管（见下）。
+
+### cgroup 隔离说明（#14）
+
+sensor 进程**不自动把自己写进 cgroup**（自纳管需要操作 `/sys/fs/cgroup`，与宿主 cgroup 拓扑/权限强耦合，误操作风险大于收益）。推荐部署形态：由宿主（systemd slice / containerd 容器 / agent 的 internal/cgroup 管理）把 `ebpf_sensor` 放入独立 cgroup，限制 CPU/Memory；sensor 自身只读取并上报当前 cgroup 路径（`budget.status.cgroup`，不可得时如实 `unknown`）。因 sensor 是独立进程，其持有的全部 BPF 资源在进程被 SIGKILL 时由内核自动回收，不会波及 manage-agent 主进程心跳。
+
+## 事件输出（bpf-event/v1 契约）
+
+`-probe` 模式按行输出 JSON：契约事件（`internal/bpfevent` 共享校验器把关）、
+直方图产物（与事件经 `artifact_ref` 配对）、`probe.status` 等本地记录。
+直方图批次事件的 `value` 为代表分位（p99，桶上界近似），完整直方图在产物行。
+
+## BPF 对象编译
+
+探针 BPF C 源码位于各探针包的 `bpf/` 子目录（自包含头文件在
+`internal/probes/bpf/`，含 vendored libbpf 头，双许可 BSD-2-Clause/LGPL-2.1）。
+`go generate ./...` 用 bpf2go 交叉编译（需要带 BPF 后端的 clang，可用
+`BPF_CLANG` 指定路径），产物 `*_bpfel.o / *_bpfeb.o` 与生成的 Go 绑定随源码
+入库，因此常规构建不依赖 clang。
 
 ## 构建与自测
 

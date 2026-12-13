@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 const maxInventoryPackages = 20000
@@ -53,10 +56,30 @@ func collectPluginInventory(dataDir string, plugins PluginController) []Inventor
 			Enabled: item.Enabled, Cron: item.Cron, RunOnBoot: item.RunOnBoot,
 			Description: item.Description, Running: item.Running, PID: item.PID,
 			LastRunAt: item.LastRunAt, LastExitCode: item.LastExitCode,
-			LastMessage: item.LastMessage,
+			LastMessage:  item.LastMessage,
+			SDKVersion:   item.SDKVersion,
+			Capabilities: item.Capabilities,
 		})
 	}
 	return out
+}
+
+// mergeSDKRegistrations 把数据通道的实连握手登记（issue #6）按插件名合并
+// 进插件清单：negotiated_sdk_version 让控制面看到「声明版本 vs 实连协商
+// 版本」。server 为 nil（socket 未启动）时是 no-op。
+func mergeSDKRegistrations(plugins []InventoryPlugin, server *dc.Server) {
+	if server == nil {
+		return
+	}
+	byName := make(map[string]sdk.Registration)
+	for _, reg := range server.SDKRegistrations() {
+		byName[reg.Plugin] = reg
+	}
+	for i := range plugins {
+		if reg, ok := byName[plugins[i].Name]; ok {
+			plugins[i].NegotiatedSDKVersion = reg.NegotiatedVersion
+		}
+	}
 }
 
 func readKernel() string {

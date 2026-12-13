@@ -123,6 +123,24 @@ func (a *Applier) LastResult() ApplyResult {
 	return a.last
 }
 
+// Materialize 把当前内存生效态序列化为配置文件字节（canonical YAML）。
+//
+// 用途：声明式对账的磁盘漂移恢复（manage-agent#28）——磁盘被本地篡改 /
+// 部分写入时，节点从内存生效态恢复磁盘。序列化走 Parse → CanonicalVersion
+// 的同一形态，恢复后的磁盘版本号与 a.Version() 一致。
+func (a *Applier) Materialize() ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil {
+		return nil, fmt.Errorf("no applied config")
+	}
+	raw, err := yaml.Marshal(a.current)
+	if err != nil {
+		return nil, fmt.Errorf("marshal applied config: %w", err)
+	}
+	return raw, nil
+}
+
 // Apply 处理一次配置下发，返回结构化结果。
 //
 // 顺序刻意是「先热生效、后落盘」：
