@@ -245,7 +245,9 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //     openat/openat2/fdatasync/page_fault_user 可选降级），无 BTF 依赖；
 //     纯 map 聚合输出；
 //   - irq_wakeup（#23）：irq/sched 经典 tracepoint（migrate_task 可选降级），
-//     无 BTF 依赖；纯 map 聚合输出。
+//     无 BTF 依赖；纯 map 聚合输出；
+//   - offcpu（#16）：sched_switch 经典 tracepoint，无 BTF 依赖；纯 map 聚合
+//     输出（profile_oncpu 走 perf_event，不依赖 BPF 能力位，不在本表）。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -256,5 +258,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "reclaim_skbdrop", NeedsProg: CheckTracepoint},
 		{Name: "vfs_pagefault", NeedsProg: CheckTracepoint},
 		{Name: "irq_wakeup", NeedsProg: CheckTracepoint},
+		{Name: "offcpu", NeedsProg: CheckTracepoint},
 	}
 }

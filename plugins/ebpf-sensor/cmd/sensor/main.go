@@ -36,7 +36,9 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/offcpu"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/oom"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/profile"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/reclaim"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/sched"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/tcp"
@@ -48,10 +50,14 @@ const pluginVersion = "v0.2.0"
 
 func main() {
 	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
-	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq；all=全部），按行输出 JSON 事件")
+	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile；all=全部），按行输出 JSON 事件")
 	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
 	slowIO := flag.Duration("slow-io-threshold", 100*time.Millisecond, "慢 IO 事件阈值（blockio 探针）")
 	slowFsync := flag.Duration("slow-fsync-threshold", 100*time.Millisecond, "慢 fsync 阈值（vfs 探针）")
+	offcpuThreshold := flag.Duration("offcpu-threshold", 10*time.Millisecond, "Off-CPU 计入阈值（offcpu 探针）")
+	profileFreq := flag.Int("profile-freq", 99, "On-CPU 采样频率 Hz（白名单 19/49/99，profile 探针）")
+	profileDuration := flag.Duration("profile-duration", 60*time.Second, "On-CPU 采样时长（硬上限 300s，到期自动卸载）")
+	profilePID := flag.Int("profile-pid", -1, "On-CPU 采样目标 PID（-1 = 全机）")
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
 	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
 	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
@@ -61,7 +67,8 @@ func main() {
 	case *doctor:
 		runDoctor(*detectTimeout)
 	case *probeList != "":
-		runProbes(*probeList, *interval, *slowIO, *slowFsync, *ttl, *mapBudget)
+		runProbes(*probeList, *interval, *slowIO, *slowFsync, *ttl, *mapBudget,
+			*offcpuThreshold, *profileDuration, *profileFreq, *profilePID)
 	default:
 		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
 		os.Exit(2)
@@ -106,10 +113,11 @@ func runDoctor(timeout time.Duration) {
 }
 
 // runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
-func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapBudget int64) {
+func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapBudget int64,
+	offcpuThreshold, profileDuration time.Duration, profileFreq, profilePID int) {
 	names := parseProbeList(list)
 	if len(names) == 0 {
-		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq 或 all）\n", list)
+		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile 或 all）\n", list)
 		os.Exit(2)
 	}
 
@@ -232,6 +240,11 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 			pb := irq.New(em, interval, probes.HostnameResourceID())
 			pb.SetContainerEnricher(resolver)
 			run = append(run, pb)
+		case "offcpu":
+			run = append(run, offcpu.New(em, interval, offcpuThreshold, probes.HostnameResourceID()))
+		case "profile":
+			// On-CPU 火焰图：按需诊断（无 BPF 残留，时限到期自动卸载）。
+			run = append(run, profile.New(em, interval, profileFreq, profileDuration, profilePID, probes.HostnameResourceID()))
 		default:
 			// 其余探针随后续提交接入。
 		}
@@ -287,7 +300,7 @@ func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
 
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。
 func parseProbeList(s string) []string {
-	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq"}
+	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile"}
 	parts := strings.Split(s, ",")
 	var out []string
 	seen := map[string]bool{}
