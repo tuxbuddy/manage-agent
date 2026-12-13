@@ -122,11 +122,11 @@ type SelfUpdateConfig struct {
 	AllowDowngrade bool   `yaml:"allow_downgrade" json:"allow_downgrade,omitempty"`
 	// AllowInContainer 保留给将来支持容器内自更新；当前实现恒拒绝容器形态。
 	AllowInContainer bool `yaml:"allow_in_container" json:"allow_in_container,omitempty"`
-	// HealthCheckTimeoutSec 是升级后的健康确认窗口。
+	// HealthCheckTimeoutSec 预留：升级后的健康确认当前由「启动自检 + 启动次数」判定，尚未按时间窗实现；设置它不会有任何效果（规格 §15）。
 	HealthCheckTimeoutSec int `yaml:"health_check_timeout_sec" json:"health_check_timeout_sec,omitempty"`
 	// MaxBootAttempts 是判定崩溃循环的启动次数阈值；缺省 2。
 	MaxBootAttempts int `yaml:"max_boot_attempts" json:"max_boot_attempts,omitempty"`
-	// ReportToControlPlane 是否把事件补报给控制面（端点落地前只落本地）。
+	// ReportToControlPlane 预留：控制面事件上报端点尚未落地（M4），事件当前只落本地 journal；设置它不会有任何效果（规格 §15）。
 	ReportToControlPlane bool `yaml:"report_to_control_plane" json:"report_to_control_plane,omitempty"`
 }
 

@@ -312,13 +312,15 @@ self_update:
   max_version: ""               # 可选，钉住版本上限（灰度人工闸门）
   allow_downgrade: false
   allow_in_container: false     # 容器形态下自更新没有正确语义，恒拒绝（§8.6）
-  health_check_timeout_sec: 120 # 升级后健康确认窗口
+  health_check_timeout_sec: 120 # 预留：当前健康确认由「启动自检 + 启动次数」判定，此项无效
   max_boot_attempts: 2          # 超过即判定崩溃循环并回滚
-  report_to_control_plane: true
+  report_to_control_plane: true # 预留：事件上报端点属 M4，当前只落本地 journal
   manifest_auth_token: ""       # 可选，作为 X-Agent-Token 拉清单
 ```
 
 配置热加载：agent 的配置热更新走 `internal/config/apply.go` 的 `Applier`，**只有显式 `RegisterHot` 登记过的字段才会热生效**，未登记字段一律判为「需重启才生效」（`apply.go:98-107`，这是仓内既定安全默认值）。因此 `self_update` 段需要在接线时逐字段登记热生效回调（`self_update.enabled`、`self_update.channel`、`self_update.poll_interval_sec`、`self_update.max_version` 等）：
+
+> **落地时的边界（实测）**：`Applier` 只在 gateway 帧模式接线（`cmd/manage-agent/main.go` 的 `CMD_ConfigPushHandler`）；HTTP 控制面模式下的配置下发走 ops task（`config_push`），**不经过 `Applier`**，因此 `self_update.*` 的热生效目前只在 gateway 帧模式成立，HTTP 模式改这段需要重启 agent。这不是本方案引入的缺口，而是 HTTP 模式尚未接入 `config.Applier` 的既有事实。
 
 - 登记为热生效的字段：控制面下发后立即改变运行态，无需重启；
 - 未登记的字段（如 `manifest_url`、`keys_file`）：控制面回执为 `PENDING_RESTART`，重启后生效 —— 这一点不得谎称已生效。
@@ -392,6 +394,7 @@ self_update:
 2. **控制面灰度批次**：清单分批发布 + 准入闸门 + 自动回滚策略。
 3. **插件独立升级**：插件版本化与能力协商（issue #6）。
 4. **A/B 双槽**：常驻双版本槽位，升级失败无需替换文件即可切回。
+5. **两个预留配置项**：`health_check_timeout_sec`（健康确认时间窗）与 `report_to_control_plane`（事件上报）本期**未接线**，设置它们不会有任何效果；接线时分别对应「按时间窗确认健康」与「控制面事件上报端点（M4）」。
 
 ## 16. 现状证据索引
 

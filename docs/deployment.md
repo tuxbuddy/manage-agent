@@ -426,6 +426,11 @@ cat /opt/manage-agent/data/selfupdate/blocked.json      # 熔断列表
 - 旧通道的校验口径（MD5 / 空值放行）未在本期收口，见 issue #4；
 - 本通道与 SSH 脚本的关系：先用本通道铺开，最后几台因权限拿不到的再用脚本兜。
 
+### 8.7 本期已知边界
+
+- `self_update.health_check_timeout_sec` 与 `self_update.report_to_control_plane` 是**预留项**：健康确认当前由「启动自检 + 启动次数（`max_boot_attempts`）」判定，事件也只落本地 journal；设置这两个字段当前不会有任何效果（事件上报端点属 M4，尚未落地）。
+- `self_update.*` 的**热生效目前只在 gateway 帧模式生效**：HTTP 控制面模式下的配置下发走 ops task（`config_push`），不经过 `config.Applier`，因此改 `self_update` 段需要重启 agent。
+
 ## 9. 卸载
 
 使用仓库提供的 `uninstall.sh`（`scripts/uninstall.sh`）：
