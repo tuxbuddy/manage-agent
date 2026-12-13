@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/histolog"
@@ -520,6 +522,53 @@ func TestDropReasonModeDegrades(t *testing.T) {
 // reportWithKernel 构造带内核版本号的能力报告。
 func reportWithKernel(release string) features.Report {
 	return features.Report{KernelRelease: release}
+}
+
+// TestSkbAttachChain 锁定 kfree_skb 挂载链的形态选择（Debian 5.10 矩阵
+// "setting perf event bpf program: permission denied" 回归）：
+//   - 同一 tracepoint 只挂一个程序（挂两个会重复计数）；
+//   - <5.17 必须走 legacy 形态（不读 ctx->reason——老内核 kfree_skb 事件
+//     trace_event_get_offsets==26，读 reason 使 max_ctx_offset=32 被内核
+//     以 EACCES 拒绝挂载）；
+//   - dev 形态仅在有 BTF 时作首选，失败回退基础形态。
+func TestSkbAttachChain(t *testing.T) {
+	objs := &reclaimObjects{
+		TpKfreeSkb:          new(ebpf.Program),
+		TpKfreeSkbDev:       new(ebpf.Program),
+		TpKfreeSkbLegacy:    new(ebpf.Program),
+		TpKfreeSkbDevLegacy: new(ebpf.Program),
+	}
+	cases := []struct {
+		kernelReason, devBTF bool
+		wantForms            []string
+		wantProgs            []*ebpf.Program
+	}{
+		{true, true,
+			[]string{"tp_kfree_skb_dev", "tp_kfree_skb"},
+			[]*ebpf.Program{objs.TpKfreeSkbDev, objs.TpKfreeSkb}},
+		{true, false,
+			[]string{"tp_kfree_skb"},
+			[]*ebpf.Program{objs.TpKfreeSkb}},
+		{false, true,
+			[]string{"tp_kfree_skb_dev_legacy", "tp_kfree_skb_legacy"},
+			[]*ebpf.Program{objs.TpKfreeSkbDevLegacy, objs.TpKfreeSkbLegacy}},
+		{false, false,
+			[]string{"tp_kfree_skb_legacy"},
+			[]*ebpf.Program{objs.TpKfreeSkbLegacy}},
+	}
+	for _, tc := range cases {
+		chain := skbAttachChain(objs, tc.kernelReason, tc.devBTF)
+		if len(chain) != len(tc.wantForms) {
+			t.Fatalf("kernelReason=%v devBTF=%v: chain len = %d, want %d (%+v)",
+				tc.kernelReason, tc.devBTF, len(chain), len(tc.wantForms), chain)
+		}
+		for i, c := range chain {
+			if c.form != tc.wantForms[i] || c.prog != tc.wantProgs[i] {
+				t.Fatalf("kernelReason=%v devBTF=%v: chain[%d] = {%s %v}, want {%s %v}",
+					tc.kernelReason, tc.devBTF, i, c.form, c.prog, tc.wantForms[i], tc.wantProgs[i])
+			}
+		}
+	}
 }
 
 func TestDominantDeviceForReason(t *testing.T) {

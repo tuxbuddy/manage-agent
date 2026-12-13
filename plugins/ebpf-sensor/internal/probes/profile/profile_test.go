@@ -2,8 +2,13 @@ package profile
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +61,31 @@ func TestFoldChain(t *testing.T) {
 	if got := p.foldChain([]uint64{0, 0}); got != "(no stack)" {
 		t.Fatalf("全零帧 = %q", got)
 	}
+	// 空页小值（坏回溯把 cpu/res 等字段读成帧）与地址洞内的值丢弃，
+	// 不把垃圾当热点帧渲染；无法证伪的用户态值如实保留为十六进制。
+	if got := p.foldChain([]uint64{0x4, 0x5, 0xffff800008100040}); got != "ip_rcv+0x40" {
+		t.Fatalf("空页垃圾帧应被丢弃 = %q", got)
+	}
+	// 内核态地址与最近符号偏移荒谬（坏回溯产物）→ 丢弃。
+	if got := p.foldChain([]uint64{0xffff800028000000}); got != "(no stack)" {
+		t.Fatalf("荒谬偏移的内核帧应被丢弃 = %q", got)
+	}
+	for _, tc := range []struct {
+		ip   uint64
+		want bool
+	}{
+		{0x0000aaaaab9aa734, true},  // 用户态（PIE）
+		{0x0000ffffa33d8d7c, true},  // 用户态高位（栈附近，<2^48）
+		{0xffff8000814d0e20, true},  // 内核态
+		{0x00007fffffffffff, true},  // 用户态上界
+		{0x0000800000000000, true},  // arm64 用户态合法（2^47 处）
+		{0x0001000000000000, false}, // 地址洞下沿（≥2^48 且非内核）
+		{0xffff7fffffffffff, false}, // 地址洞上沿
+	} {
+		if got := canonicalAddr(tc.ip); got != tc.want {
+			t.Errorf("canonicalAddr(%#x) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
 }
 
 // ---- perf 记录解析（fixture 字节） ----
@@ -93,6 +123,21 @@ func buildSampleRecord(ip uint64, pid uint32, ips []uint64) []byte {
 	w32(0) // cpu
 	w32(0) // res
 	return buf.Bytes()
+}
+
+func TestSymbolOffsetSane(t *testing.T) {
+	cases := map[string]bool{
+		"ip_rcv":                true,  // offset 0
+		"ip_rcv+0x40":           true,  // KB 级
+		"ip_rcv+0x1000000":      true,  // 16MiB
+		"ip_rcv+0x7fff7cad25f8": false, // 9PB：坏回溯
+		"ip_rcv+0xzz":           true,  // 解析失败不误杀
+	}
+	for in, want := range cases {
+		if got := symbolOffsetSane(in); got != want {
+			t.Errorf("symbolOffsetSane(%q) = %v, want %v", in, got, want)
+		}
+	}
 }
 
 func TestParseSample(t *testing.T) {
@@ -174,7 +219,7 @@ func (r *recEmitter) EmitSensorRecord(name string, fields map[string]any) error 
 
 func TestEmitArtifactTruncation(t *testing.T) {
 	em := &recEmitter{}
-	p := New(em, 0, 99, time.Second, -1, "node-1")
+	p := New(em, 0, 99, time.Second, -1, "", "node-1")
 	p.ksyms = ksym.NewSource(strSource(kallsymsFixture))
 
 	// 超出 foldedMaxLines 的不同栈：截断计数如实。
@@ -183,11 +228,14 @@ func TestEmitArtifactTruncation(t *testing.T) {
 		folded[p.foldChain([]uint64{0xffff800008100000 + uint64(i)})] = 1
 	}
 	sink := &fakeSink{lost: 7, cpus: 4}
-	p.emit(sink, folded)
+	p.emit(sink, folded, time.Now(), time.Second)
 
 	recs := em.snapshot()
-	if len(recs) != 1 {
-		t.Fatalf("应发 1 条 profile.artifact: %d", len(recs))
+	if len(recs) != 2 {
+		t.Fatalf("应发 profile.artifact + profile.pprof 两条: %d", len(recs))
+	}
+	if recs[1]["record"] != "profile.pprof" {
+		t.Fatalf("第二条应为 profile.pprof: %v", recs[1]["record"])
 	}
 	rec := recs[0]
 	if rec["truncated_lines"].(int) != 1000 {
@@ -223,13 +271,13 @@ func (f *fakeSink) Close() error {
 
 func TestStartAutoUnload(t *testing.T) {
 	em := &recEmitter{}
-	p := New(em, 0, 19, 300*time.Millisecond, -1, "node-1")
+	p := New(em, 0, 19, 300*time.Millisecond, -1, "", "node-1")
 	p.ksyms = ksym.NewSource(strSource(kallsymsFixture))
 
 	origSampler := newSystemSampler
 	defer func() { newSystemSampler = origSampler }()
 	sink := &fakeSink{samples: make(chan Sample, 16), cpus: 2}
-	newSystemSampler = func(freq, pid int) (StackSink, error) { return sink, nil }
+	newSystemSampler = func(freq, pid int, cgroup string) (StackSink, error) { return sink, nil }
 
 	if err := p.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -262,10 +310,10 @@ func (samplerErr) Error() string { return "not linux" }
 
 func TestStartSamplerFailure(t *testing.T) {
 	em := &recEmitter{}
-	p := New(em, 0, 99, time.Second, -1, "node-1")
+	p := New(em, 0, 99, time.Second, -1, "", "node-1")
 	origSampler := newSystemSampler
 	defer func() { newSystemSampler = origSampler }()
-	newSystemSampler = func(freq, pid int) (StackSink, error) {
+	newSystemSampler = func(freq, pid int, cgroup string) (StackSink, error) {
 		return nil, samplerErr{}
 	}
 	err := p.Start(context.Background())
@@ -275,5 +323,150 @@ func TestStartSamplerFailure(t *testing.T) {
 	// 失败后 Close 幂等无害。
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// ---- cgroup 路径解析 ----
+
+func TestResolveCgroupDir(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "slice")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 已存在目录：原样返回。
+	got, err := resolveCgroupDir(sub)
+	if err != nil || got != sub {
+		t.Fatalf("目录 = %q, %v", got, err)
+	}
+	// 误传控制文件：取所在目录。
+	f := filepath.Join(sub, "cgroup")
+	if err := os.WriteFile(f, []byte("0::/slice\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveCgroupDir(f)
+	if err != nil || got != sub {
+		t.Fatalf("控制文件 → %q, %v", got, err)
+	}
+	// 相对路径：按 /sys/fs/cgroup 解析（不存在时报结构化 unsupported）。
+	_, err = resolveCgroupDir("no/such/cgroup")
+	if err == nil || !strings.Contains(err.Error(), "cgroup filter unsupported") {
+		t.Fatalf("相对路径缺失应报 unsupported: %v", err)
+	}
+	// 空串 / 不存在的绝对路径。
+	if _, err = resolveCgroupDir("  "); err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("空路径应报错: %v", err)
+	}
+	if _, err = resolveCgroupDir(filepath.Join(dir, "missing")); err == nil ||
+		!strings.Contains(err.Error(), "cgroup filter unsupported") {
+		t.Fatalf("缺失路径应报 unsupported: %v", err)
+	}
+	// 非目录文件（且不叫 cgroup）：拒绝。
+	pf := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(pf, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolveCgroupDir(pf); err == nil || !strings.Contains(err.Error(), "not a cgroup directory") {
+		t.Fatalf("非目录应拒绝: %v", err)
+	}
+}
+
+// ---- pid/cgroup 互斥 ----
+
+func TestStartPidCgroupExclusive(t *testing.T) {
+	em := &recEmitter{}
+	p := New(em, 0, 99, time.Second, 42, "/sys/fs/cgroup/foo", "node-1")
+	err := p.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "互斥") {
+		t.Fatalf("pid+cgroup 组合应被拒绝: %v", err)
+	}
+	// 采样器未被调用（拒绝发生在采样前）。
+	orig := newSystemSampler
+	defer func() { newSystemSampler = orig }()
+	newSystemSampler = func(freq, pid int, cgroup string) (StackSink, error) {
+		t.Fatal("互斥拒绝后不应创建采样器")
+		return nil, nil
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// ---- profile.pprof 制品发射形态 ----
+
+func TestEmitPprofRecord(t *testing.T) {
+	em := &recEmitter{}
+	p := New(em, 0, 99, time.Second, -1, "", "node-1")
+	p.ksyms = ksym.NewSource(strSource(kallsymsFixture))
+
+	folded := map[string]uint64{
+		"ip_rcv+0x40;tcp_v4_rcv+0x10": 5,
+		"do_idle":                     2,
+	}
+	sink := &fakeSink{lost: 3, cpus: 2}
+	begin := time.Unix(1765600000, 0)
+	p.emit(sink, folded, begin, 42*time.Millisecond)
+
+	recs := em.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("应发 profile.artifact + profile.pprof: %d", len(recs))
+	}
+	pprof := recs[1]
+	if pprof["record"] != "profile.pprof" {
+		t.Fatalf("第二条记录 = %v", pprof["record"])
+	}
+	// 验收 3 口径：artifact_ref / 制品字节数 / 实际时长 / 丢失。
+	for _, f := range []string{"artifact_ref", "bytes", "actual_duration_s", "samples", "lost"} {
+		if _, ok := pprof[f]; !ok {
+			t.Fatalf("profile.pprof 缺字段 %q: %v", f, pprof)
+		}
+	}
+	if pprof["bytes"].(int) == 0 {
+		t.Fatal("bytes 应为压缩后制品大小（>0）")
+	}
+	if pprof["actual_duration_s"].(float64) != 0.042 {
+		t.Fatalf("actual_duration_s = %v", pprof["actual_duration_s"])
+	}
+	if pprof["samples"].(uint64) != 7 {
+		t.Fatalf("samples = %v, want 7", pprof["samples"])
+	}
+	if pprof["artifact_ref"] == recs[0]["artifact_ref"] {
+		t.Fatal("两条制品的 artifact_ref 应互不相同")
+	}
+
+	// pprof 载荷：base64 → gzip → 结构可解（字段号 1/2/6 均出现）。
+	raw, err := base64.StdEncoding.DecodeString(pprof["pprof"].(string))
+	if err != nil {
+		t.Fatalf("base64: %v", err)
+	}
+	if raw[0] != 0x1f || raw[1] != 0x8b {
+		t.Fatalf("pprof 制品应为 gzip: %x", raw[:2])
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("gzip: %v", err)
+	}
+	plain, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	fields, err := decodePprof(plain)
+	if err != nil {
+		t.Fatalf("decode pprof: %v", err)
+	}
+	seen := map[int]bool{}
+	for _, f := range fields {
+		seen[f.field] = true
+	}
+	for _, want := range []int{pprofFieldSampleType, pprofFieldSample, pprofFieldLocation, pprofFieldFunction, pprofFieldStringTable} {
+		if !seen[want] {
+			t.Fatalf("pprof 缺字段 %d: %v", want, seen)
+		}
+	}
+
+	// folded 制品同样带实际时长/字节数。
+	art := recs[0]
+	if art["actual_duration_s"].(float64) != 0.042 || art["bytes"].(int) == 0 {
+		t.Fatalf("profile.artifact 实际时长/字节数错误: %v", art)
 	}
 }

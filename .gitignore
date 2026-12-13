@@ -9,3 +9,6 @@
 
 # 兼容矩阵冒烟的本地构建产物（scripts/ci/compat-matrix.sh，manage-agent#30）
 /compat/
+
+# disk-health 本地构建产物（go build ./... 产物）
+/plugins/disk-health/disk-health

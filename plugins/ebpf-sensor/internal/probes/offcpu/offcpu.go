@@ -5,15 +5,32 @@
 // runqlat）。仅超阈值（默认 10ms 可配）样本计入全局 ns 直方图与进程级
 // Top-K（LRU 4096）；孤儿切出快照由 2×窗口用户态清扫兜底。
 //
-// 降级：本探针无 BTF / 事件通道依赖；缺失仅影响自身。
+// 内核阻塞栈（#16 验收项）：切出时（此刻 current==prev）bpf_get_stackid 抓
+// prev 任务内核栈（非 USER_STACK），连同 prev_state 等待类写入切出快照；
+// 切入时超阈值样本按 (pid, stackid, wait_class) 聚合（HASH 1024），用户态经
+// internal/ksym 符号化为根在前 folded 文本，随 offcpu.stacks 制品发射
+// （artifact_ref / 制品字节数 / 丢失计数与 profile 制品同口径）。
+//
+// 等待类分级（诚实边界）：按 prev_state 位分为 interruptible /
+// uninterruptible / killable / frozen / stopped / other。prev_state 层级无法
+// 区分「锁等待 vs 磁盘 IO」（同为不可中断），也不识别具体锁；direct-reclaim
+// 归因依赖 reclaim 探针同窗口记录对照（reclaim_note 字段如实标注），本探针
+// 绝不臆造等待原因。
+//
+// 降级：内核栈图/bpf_get_stackid 不可用（CONFIG_STACKTRACE 缺失、
+// sysctl_perf_event_max_stack 过小、verifier 拒绝等）→ 自动改载无栈变体
+// （SENSOR_NO_STACKS 构建），直方图/Top-K 照常工作，probe.status
+// phase=degraded 记录结构化原因；本探针无 BTF / 事件通道依赖。
 //
 // 输出边界（诚实）：bpf-event/v1 尚无 offcpu kind（kind 扩展须走 #19 流程
-// 与 system-monitor 对齐），本探针仅输出 offcpu.stats / offcpu.top 本地
-// 记录，不伪造契约事件。内核阻塞栈（等待原因区分）需要 BTF + stack trace，
-// 本版本不实现。
+// 与 system-monitor 对齐），本探针仅输出 offcpu.stats / offcpu.top /
+// offcpu.stacks 本地记录，不伪造契约事件。
 package offcpu
 
 //go:generate bash ../../../bpf-generate.sh offcpu bpf/offcpu_kern.c
+// 无栈降级变体：内核栈图/bpf_get_stackid 不可用（CONFIG_STACKTRACE 缺失、
+// sysctl_perf_event_max_stack 过小等）时加载本对象，直方图/Top-K 照常工作。
+//go:generate env BPF_CFLAGS_EXTRA=-DSENSOR_NO_STACKS bash ../../../bpf-generate.sh offcpu_nostack bpf/offcpu_kern.c
 
 import (
 	"context"
@@ -29,6 +46,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/histolog"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 )
 
@@ -36,23 +54,62 @@ import (
 const Name = "offcpu"
 
 const (
-	defaultInterval     = 15 * time.Second
-	defaultThreshold    = 10 * time.Millisecond
-	topK                = 10
-	orphanFactor        = 2
+	defaultInterval  = 15 * time.Second
+	defaultThreshold = 10 * time.Millisecond
+	topK             = 10
+	// stackTopK 是 offcpu.stacks 制品内的阻塞栈条数上限（按累计阻塞时长降序）。
+	stackTopK    = 16
+	orphanFactor = 2
+	// waitClassCount 必须与 BPF 侧 WAIT_CLASSES 一致（索引 0 = 未分类）。
+	waitClassCount = 7
 )
+
+// waitClassNames 与 BPF 侧 WAIT_* 常量严格一一对应。
+var waitClassNames = [waitClassCount]string{
+	"unclassified",
+	"interruptible",
+	"uninterruptible",
+	"killable",
+	"frozen",
+	"stopped",
+	"other",
+}
+
+// waitClassName 返回等待类的稳定名称（越界归入 unclassified，不臆造）。
+func waitClassName(c uint32) string {
+	if int(c) >= len(waitClassNames) {
+		return waitClassNames[0]
+	}
+	return waitClassNames[c]
+}
+
+// coreMaps 是有栈/无栈两种对象变体共有的 map 句柄；stacks/agg 在无栈变体
+// 下为 nil。值类型复用有栈对象生成的 Go 结构（两种变体 C 侧布局一致）。
+type coreMaps struct {
+	hist     *ebpf.Map
+	counters *ebpf.Map
+	proc     *ebpf.Map
+	start    *ebpf.Map
+	config   *ebpf.Map
+	stacks   *ebpf.Map
+	agg      *ebpf.Map
+}
 
 // Probe 是 Off-CPU 探针。
 type Probe struct {
-	em         probes.Emitter
-	interval   time.Duration
-	threshold  time.Duration
-	agentID    string
-	cri        interface{ Labels(uint32) map[string]any } // 可选富化（避免包依赖环，见 SetContainerEnricher）
+	em            probes.Emitter
+	interval      time.Duration
+	threshold     time.Duration
+	agentID       string
+	cri           interface{ Labels(uint32) map[string]any } // 可选富化（避免包依赖环，见 SetContainerEnricher）
+	reclaimActive bool                                       // reclaim 探针是否同进程运行（归因提示）
+	ksyms         *ksym.Table                                // 内核栈符号化（internal/ksym，复用）
 
 	mu       sync.Mutex
 	links    []link.Link
-	objs     *offcpuObjects
+	core     coreMaps
+	stacksOn bool // 当前加载的对象是否含内核栈采集
+	cleanup  func() error
 	degraded []string
 	closed   bool
 }
@@ -65,13 +122,19 @@ func New(em probes.Emitter, interval, threshold time.Duration, agentID string) *
 	if threshold <= 0 {
 		threshold = defaultThreshold
 	}
-	return &Probe{em: em, interval: interval, threshold: threshold, agentID: agentID}
+	return &Probe{em: em, interval: interval, threshold: threshold, agentID: agentID, ksyms: ksym.New()}
 }
 
 // SetContainerEnricher 注入 CRI 富化器（#15；Start 前调用）。
 // 参数类型为最小接口（Labels），避免探针包直接依赖 cri 包的实现细节。
 func (p *Probe) SetContainerEnricher(r interface{ Labels(uint32) map[string]any }) {
 	p.cri = r
+}
+
+// SetReclaimActive 标注 reclaim 探针是否在同进程运行（#16 等待原因归因提示；
+// Start 前调用）。仅影响 offcpu.stacks 的 reclaim_note 文案，不做任何猜测归因。
+func (p *Probe) SetReclaimActive(active bool) {
+	p.reclaimActive = active
 }
 
 // Name 实现 probes.Probe。
@@ -93,32 +156,62 @@ func (p *Probe) Check(rep features.Report) probes.Decision {
 }
 
 // SpecForBudget 实现 probes.BudgetSpecProvider（#14）。
+// 返回含栈图的主对象（预算按最坏情况核算；无栈变体占用更小）。
 func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadOffcpu() }
 
-// Start 实现 probes.Probe。
+// Start 实现 probes.Probe：优先加载含内核栈的主对象；栈图/栈游走在该内核
+// 不可用（创建失败或 verifier 拒绝）时降级加载无栈变体并记录结构化 degraded
+// 原因——直方图/进程 Top-K 不受影响。
 func (p *Probe) Start(ctx context.Context) error {
+	var (
+		core     coreMaps
+		prog     *ebpf.Program
+		cleanup  func() error
+		stacksOn bool
+	)
+
 	objs := &offcpuObjects{}
-	if err := loadOffcpuObjects(objs, nil); err != nil {
-		return fmt.Errorf("load BPF objects: %w", err)
+	if err := loadOffcpuObjects(objs, nil); err == nil {
+		core = coreMaps{
+			hist: objs.OffcpuHist, counters: objs.OffcpuCounters, proc: objs.OffcpuProc,
+			start: objs.OffcpuStart, config: objs.OffcpuConfig,
+			stacks: objs.OffcpuStacks, agg: objs.OffcpuAgg,
+		}
+		prog = objs.TpSwitch
+		cleanup = objs.Close
+		stacksOn = true
+	} else {
+		primaryErr := err
+		alt := &offcpu_nostackObjects{}
+		if err2 := loadOffcpu_nostackObjects(alt, nil); err2 != nil {
+			// 两个变体都失败：报主对象错误（含栈图/verifier 的具体原因）。
+			return fmt.Errorf("load BPF objects: %w", primaryErr)
+		}
+		core = coreMaps{
+			hist: alt.OffcpuHist, counters: alt.OffcpuCounters, proc: alt.OffcpuProc,
+			start: alt.OffcpuStart, config: alt.OffcpuConfig,
+		}
+		prog = alt.TpSwitch
+		cleanup = alt.Close
+		p.recordDegraded("kernel stack capture unsupported: " + primaryErr.Error() +
+			" (running histogram/top-K without kernel blocking stacks)")
 	}
-	if err := objs.OffcpuConfig.Put(uint32(0), uint64(p.threshold.Nanoseconds())); err != nil {
-		_ = objs.Close()
+
+	if err := core.config.Put(uint32(0), uint64(p.threshold.Nanoseconds())); err != nil {
+		_ = cleanup()
 		return fmt.Errorf("set offcpu_config: %w", err)
 	}
-	for _, tp := range []struct{ group, name string }{
-		{"sched", "sched_switch"},
-	} {
-		l, err := link.Tracepoint(tp.group, tp.name, objs.TpSwitch, nil)
-		if err != nil {
-			_ = objs.Close()
-			return fmt.Errorf("attach %s:%s: %w", tp.group, tp.name, err)
-		}
-		p.mu.Lock()
-		p.links = append(p.links, l)
-		p.mu.Unlock()
+	l, err := link.Tracepoint("sched", "sched_switch", prog, nil)
+	if err != nil {
+		_ = cleanup()
+		return fmt.Errorf("attach sched:sched_switch: %w", err)
 	}
+
 	p.mu.Lock()
-	p.objs = objs
+	p.links = append(p.links, l)
+	p.core = core
+	p.stacksOn = stacksOn
+	p.cleanup = cleanup
 	p.mu.Unlock()
 
 	go p.run(ctx)
@@ -140,16 +233,29 @@ func (p *Probe) Close() error {
 		}
 	}
 	p.links = nil
-	if p.objs != nil {
-		if err := p.objs.Close(); err != nil {
+	if p.cleanup != nil {
+		if err := p.cleanup(); err != nil {
 			errs = append(errs, err.Error())
 		}
-		p.objs = nil
+		p.cleanup = nil
 	}
+	p.core = coreMaps{}
 	if len(errs) > 0 {
 		return fmt.Errorf("close offcpu probe: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// recordDegraded 记录降级原因（probe.status phase=degraded + 每窗口 stats 透出）。
+func (p *Probe) recordDegraded(reason string) {
+	p.mu.Lock()
+	p.degraded = append(p.degraded, reason)
+	p.mu.Unlock()
+	if p.em != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "degraded", "reason": reason,
+		})
+	}
 }
 
 func (p *Probe) run(ctx context.Context) {
@@ -189,6 +295,17 @@ type offTop struct {
 	MaxNS   uint64
 }
 
+// stackAgg 是一条已符号化的阻塞栈聚合（offcpu.stacks 制品条目）。
+type stackAgg struct {
+	PID       uint32
+	Comm      string
+	WaitClass uint32
+	Count     uint64
+	TotalNS   uint64
+	MaxNS     uint64
+	Stack     string // 根在前 folded 链（root;...;leaf）
+}
+
 type window struct {
 	WindowStart, WindowEnd time.Time
 
@@ -199,6 +316,15 @@ type window struct {
 	StartFull uint64
 	Counted   uint64
 	Preempt   uint64
+
+	// 栈采集质量与等待类分布（与 BPF counters 同步；无栈变体下栈计数为 0）。
+	StackOK   uint64
+	StackErr  uint64
+	AggFull   uint64
+	WaitNs    [waitClassCount]uint64
+	WaitCnt   [waitClassCount]uint64
+	Stacks    []stackAgg
+	StackMiss uint64 // 聚合项查不到栈（清图竞态/哈希覆盖，如实计数）
 
 	Procs    map[uint32]procOff
 	ProcKeys []uint32
@@ -235,24 +361,82 @@ func topOff(m map[uint32]procOff, k int) []offTop {
 	return all
 }
 
+// topStacks 按累计阻塞时长降序取前 k（同量按 pid 升序，稳定可测）。
+func topStacks(all []stackAgg, k int) []stackAgg {
+	if k <= 0 {
+		return all
+	}
+	sorted := append([]stackAgg(nil), all...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].TotalNS != sorted[j].TotalNS {
+			return sorted[i].TotalNS > sorted[j].TotalNS
+		}
+		if sorted[i].PID != sorted[j].PID {
+			return sorted[i].PID < sorted[j].PID
+		}
+		return sorted[i].Stack < sorted[j].Stack
+	})
+	if len(sorted) > k {
+		return sorted[:k]
+	}
+	return sorted
+}
+
+// ---- 内核栈符号化 ----
+
+// foldKernelStack 把 stackmap 地址序列折叠为 folded 文本。
+// 栈图 ips[0] 为最内层帧；flamegraph folded 约定根在前，故反转输出。
+// 符号化经 ksym（/proc/kallsyms）；不可解析的帧如实输出十六进制。
+func foldKernelStack(t *ksym.Table, ips []uint64) string {
+	frames := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip == 0 {
+			break // 栈尾（未使用槽位为 0）
+		}
+		sym, ok, err := t.Resolve(ip)
+		if err == nil && ok {
+			frames = append(frames, sym)
+		} else {
+			frames = append(frames, fmt.Sprintf("0x%x", ip))
+		}
+	}
+	// 栈游走可能把同一帧记两次（tracepoint 入口 + 被追踪函数）：相邻同址帧
+	// 合并，避免 folded/pprof 出现虚假自递归。
+	if n := len(frames); n > 1 {
+		out := frames[:1]
+		for _, f := range frames[1:] {
+			if f != out[len(out)-1] {
+				out = append(out, f)
+			}
+		}
+		frames = out
+	}
+	if len(frames) == 0 {
+		return "(no stack)"
+	}
+	for i, j := 0, len(frames)-1; i < j; i, j = i+1, j-1 {
+		frames[i], frames[j] = frames[j], frames[i]
+	}
+	return strings.Join(frames, ";")
+}
+
 // ---- 采集 ----
 
 func (p *Probe) collect(now time.Time) (window, error) {
 	p.mu.Lock()
-	objs := p.objs
+	core := p.core
 	p.mu.Unlock()
-	if objs == nil {
+	if core.hist == nil {
 		return newWindow(), fmt.Errorf("probe not started")
 	}
-	w := newWindow()
-	w.WindowStart = now.Add(-p.interval)
-	w.WindowEnd = now
+	w := window{WindowStart: now.Add(-p.interval), WindowEnd: now,
+		Hist: make([]uint64, histolog.MaxSlots), Procs: map[uint32]procOff{}}
 	p.mu.Lock()
 	w.Degraded = append([]string(nil), p.degraded...)
 	p.mu.Unlock()
 
 	var perCPUHist []offcpuOffcpuHist
-	if err := objs.OffcpuHist.Lookup(uint32(0), &perCPUHist); err != nil {
+	if err := core.hist.Lookup(uint32(0), &perCPUHist); err != nil {
 		return w, fmt.Errorf("lookup offcpu_hist: %w", err)
 	}
 	for _, h := range perCPUHist {
@@ -261,12 +445,12 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		}
 	}
 	zeroH := make([]offcpuOffcpuHist, len(perCPUHist))
-	if err := objs.OffcpuHist.Put(uint32(0), zeroH); err != nil {
+	if err := core.hist.Put(uint32(0), zeroH); err != nil {
 		return w, fmt.Errorf("reset offcpu_hist: %w", err)
 	}
 
 	var perCPUCnt []offcpuOffcpuCounters
-	if err := objs.OffcpuCounters.Lookup(uint32(0), &perCPUCnt); err != nil {
+	if err := core.counters.Lookup(uint32(0), &perCPUCnt); err != nil {
 		return w, fmt.Errorf("lookup offcpu_counters: %w", err)
 	}
 	for _, c := range perCPUCnt {
@@ -276,15 +460,22 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		w.StartFull += c.StartFull
 		w.Counted += c.Counted
 		w.Preempt += c.Preempt
+		w.StackOK += c.StackOk
+		w.StackErr += c.StackErr
+		w.AggFull += c.AggFull
+		for i := 0; i < waitClassCount && i < len(c.WaitNs); i++ {
+			w.WaitNs[i] += c.WaitNs[i]
+			w.WaitCnt[i] += c.WaitCnt[i]
+		}
 	}
 	zeroC := make([]offcpuOffcpuCounters, len(perCPUCnt))
-	if err := objs.OffcpuCounters.Put(uint32(0), zeroC); err != nil {
+	if err := core.counters.Put(uint32(0), zeroC); err != nil {
 		return w, fmt.Errorf("reset offcpu_counters: %w", err)
 	}
 
 	var pid uint32
 	var po offcpuOffcpuProc
-	iter := objs.OffcpuProc.Iterate()
+	iter := core.proc.Iterate()
 	for iter.Next(&pid, &po) {
 		w.Procs[pid] = procOff{Comm: commString(po.Comm), Count: po.Count, TotalNS: po.TotalNs, MaxNS: po.MaxNs}
 		w.ProcKeys = append(w.ProcKeys, pid)
@@ -293,13 +484,24 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return w, fmt.Errorf("iterate offcpu_proc: %w", err)
 	}
 	for _, k := range w.ProcKeys {
-		if err := objs.OffcpuProc.Delete(k); err != nil && !isNotFound(err) {
+		if err := core.proc.Delete(k); err != nil && !isNotFound(err) {
 			return w, fmt.Errorf("clear offcpu_proc[%d]: %w", k, err)
 		}
 	}
 	w.Top = topOff(w.Procs, topK)
 
-	// 孤儿切出快照清扫（TTL 2×窗口）。
+	// 阻塞栈聚合读取（有栈变体）：解析 → 符号化；读完清空栈图，
+	// 避免哈希槽位被历史栈占满后新栈 -E2BIG。
+	if core.agg != nil {
+		entries, miss, err := p.readAgg(core)
+		if err != nil {
+			return w, err
+		}
+		w.Stacks = entries
+		w.StackMiss = miss
+	}
+
+	// 孤儿切出快照清扫（TTL 2×窗口；配对时已删除，剩余为真切出未切回）。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return w, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -308,10 +510,10 @@ func (p *Probe) collect(now time.Time) (window, error) {
 	if mono > uint64(orphanFactor)*uint64(p.interval.Nanoseconds()) {
 		cutoff = mono - uint64(orphanFactor)*uint64(p.interval.Nanoseconds())
 	}
-	var ts uint64
-	sweep := objs.OffcpuStart.Iterate()
-	for sweep.Next(&pid, &ts) {
-		if cutoff > 0 && ts < cutoff {
+	var st offcpuOffcpuStart
+	sweep := core.start.Iterate()
+	for sweep.Next(&pid, &st) {
+		if cutoff > 0 && st.Ts > 0 && st.Ts < cutoff {
 			w.OrphanPIDs = append(w.OrphanPIDs, pid)
 		}
 	}
@@ -319,12 +521,76 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return w, fmt.Errorf("iterate offcpu_start: %w", err)
 	}
 	for _, k := range w.OrphanPIDs {
-		if err := objs.OffcpuStart.Delete(k); err != nil && !isNotFound(err) {
+		if err := core.start.Delete(k); err != nil && !isNotFound(err) {
 			return w, fmt.Errorf("clear orphan offcpu_start[%d]: %w", k, err)
 		}
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))
 	return w, nil
+}
+
+// readAgg 读取阻塞栈聚合并符号化；随后清空栈图（见 collect 注释）。
+func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
+	var (
+		key     offcpuOffcpuAggKey
+		val     offcpuOffcpuAgg
+		entries []stackAgg
+		miss    uint64
+	)
+	iter := core.agg.Iterate()
+	for iter.Next(&key, &val) {
+		var ips [127]uint64
+		if err := core.stacks.Lookup(uint32(key.Stackid), &ips); err != nil {
+			miss++
+			continue
+		}
+		entries = append(entries, stackAgg{
+			PID:       key.Pid,
+			Comm:      commString(val.Comm),
+			WaitClass: key.WaitClass,
+			Count:     val.Count,
+			TotalNS:   val.TotalNs,
+			MaxNS:     val.MaxNs,
+			Stack:     foldKernelStack(p.ksyms, ips[:]),
+		})
+	}
+	if err := iter.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate offcpu_agg: %w", err)
+	}
+	// 聚合表整表清零（HASH 全删；窗口内新事件下一窗口重聚）。
+	var (
+		k offcpuOffcpuAggKey
+	)
+	del := core.agg.Iterate()
+	keys := make([]offcpuOffcpuAggKey, 0, 128)
+	for del.Next(&k, &val) {
+		keys = append(keys, k)
+	}
+	if err := del.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate offcpu_agg for clear: %w", err)
+	}
+	for _, ck := range keys {
+		if err := core.agg.Delete(ck); err != nil && !isNotFound(err) {
+			return nil, 0, fmt.Errorf("clear offcpu_agg: %w", err)
+		}
+	}
+	// 栈图清空（在聚合读取之后，读取→清空间的新切出栈可能查不到，已计 miss）。
+	var sk uint32
+	var sv [127]uint64
+	stackKeys := make([]uint32, 0, 128)
+	sc := core.stacks.Iterate()
+	for sc.Next(&sk, &sv) {
+		stackKeys = append(stackKeys, sk)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate offcpu_stacks: %w", err)
+	}
+	for _, id := range stackKeys {
+		if err := core.stacks.Delete(id); err != nil && !isNotFound(err) {
+			return nil, 0, fmt.Errorf("clear offcpu_stacks[%d]: %w", id, err)
+		}
+	}
+	return entries, miss, nil
 }
 
 // ---- 发射（仅本地记录；bpf-event/v1 尚无 offcpu kind，见包注释） ----
@@ -334,47 +600,113 @@ func (p *Probe) emit(w window) {
 	if windowS <= 0 {
 		windowS = p.interval.Seconds()
 	}
-	_ = p.em.EmitSensorRecord("offcpu.stats", map[string]any{
-		"probe":           Name,
-		"window_start":    w.WindowStart.UTC().Format(timeLayout),
-		"window_end":      w.WindowEnd.UTC().Format(timeLayout),
-		"window_s":        windowS,
-		"threshold_ms":    p.threshold.Seconds() * 1000,
-		"switch_out":      w.SwitchOut,
-		"switch_in":       w.SwitchIn,
-		"in_no_start":     w.InNoStart,
-		"start_full":      w.StartFull,
-		"counted":         w.Counted,
-		"preempt":         w.Preempt,
-		"orphans_cleaned": w.OrphansCleaned,
-		"degraded":        w.Degraded,
-	})
-	if len(w.Top) == 0 {
-		return
-	}
-	top := make([]map[string]any, 0, len(w.Top))
-	for _, t := range w.Top {
-		entry := map[string]any{
-			"pid": t.PID, "comm": t.Comm,
-			"count": t.Count, "total_ns": t.TotalNS, "max_ns": t.MaxNS,
+	waitNs := make(map[string]uint64, waitClassCount)
+	waitCnt := make(map[string]uint64, waitClassCount)
+	for i, name := range waitClassNames {
+		if w.WaitNs[i] > 0 || w.WaitCnt[i] > 0 {
+			waitNs[name] = w.WaitNs[i]
+			waitCnt[name] = w.WaitCnt[i]
 		}
-		if p.cri != nil {
-			if cl := p.cri.Labels(t.PID); cl != nil {
-				for k, v := range cl {
-					entry[k] = v
+	}
+	_ = p.em.EmitSensorRecord("offcpu.stats", map[string]any{
+		"probe":                 Name,
+		"window_start":          w.WindowStart.UTC().Format(timeLayout),
+		"window_end":            w.WindowEnd.UTC().Format(timeLayout),
+		"window_s":              windowS,
+		"threshold_ms":          p.threshold.Seconds() * 1000,
+		"switch_out":            w.SwitchOut,
+		"switch_in":             w.SwitchIn,
+		"in_no_start":           w.InNoStart,
+		"start_full":            w.StartFull,
+		"counted":               w.Counted,
+		"preempt":               w.Preempt,
+		"stack_ok":              w.StackOK,
+		"stack_err":             w.StackErr,
+		"agg_full":              w.AggFull,
+		"stack_capture_enabled": p.stacksOn,
+		"wait_ns":               waitNs,
+		"wait_count":            waitCnt,
+		"orphans_cleaned":       w.OrphansCleaned,
+		"degraded":              w.Degraded,
+	})
+	if len(w.Top) > 0 {
+		top := make([]map[string]any, 0, len(w.Top))
+		for _, t := range w.Top {
+			entry := map[string]any{
+				"pid": t.PID, "comm": t.Comm,
+				"count": t.Count, "total_ns": t.TotalNS, "max_ns": t.MaxNS,
+			}
+			if p.cri != nil {
+				if cl := p.cri.Labels(t.PID); cl != nil {
+					for k, v := range cl {
+						entry[k] = v
+					}
 				}
 			}
+			top = append(top, entry)
 		}
-		top = append(top, entry)
+		_ = p.em.EmitSensorRecord("offcpu.top", map[string]any{
+			"probe":        Name,
+			"window_start": w.WindowStart.UTC().Format(timeLayout),
+			"window_end":   w.WindowEnd.UTC().Format(timeLayout),
+			"window_s":     windowS,
+			"counted":      w.Counted,
+			"top":          top,
+		})
 	}
-	_ = p.em.EmitSensorRecord("offcpu.top", map[string]any{
+	if len(w.Stacks) > 0 {
+		p.emitStacks(w, windowS)
+	}
+}
+
+// emitStacks 发射 offcpu.stacks 制品（folded 文本 + 结构化条目）。
+// 与 profile.artifact 同口径上报 artifact_ref / 制品字节数 / 窗口实际时长 /
+// 采集丢失计数；等待类与 reclaim 归因边界如实标注，绝不臆造具体原因。
+func (p *Probe) emitStacks(w window, windowS float64) {
+	top := topStacks(w.Stacks, stackTopK)
+	stacks := make([]map[string]any, 0, len(top))
+	var folded strings.Builder
+	for _, s := range top {
+		stacks = append(stacks, map[string]any{
+			"pid":           s.PID,
+			"comm":          s.Comm,
+			"wait_class":    waitClassName(s.WaitClass),
+			"wait_class_id": s.WaitClass,
+			"count":         s.Count,
+			"total_ns":      s.TotalNS,
+			"max_ns":        s.MaxNS,
+			"stack":         s.Stack,
+		})
+		fmt.Fprintf(&folded, "%s;%s %d\n", s.Comm, s.Stack, s.Count)
+	}
+	_ = p.em.EmitSensorRecord("offcpu.stacks", map[string]any{
 		"probe":        Name,
 		"window_start": w.WindowStart.UTC().Format(timeLayout),
 		"window_end":   w.WindowEnd.UTC().Format(timeLayout),
 		"window_s":     windowS,
-		"counted":      w.Counted,
-		"top":          top,
+		"artifact_ref": fmt.Sprintf("offcpu-stacks-%d", time.Now().UnixNano()),
+		// 制品大小（folded 文本字节数）与条目上限截断如实上报（验收 3 口径）。
+		"artifact_bytes":  folded.Len(),
+		"symbolization":   "kernel=kallsyms",
+		"stack_captured":  w.StackOK,
+		"stack_loss":      w.StackErr + w.StackMiss + w.AggFull,
+		"stack_err":       w.StackErr,
+		"stack_missing":   w.StackMiss,
+		"agg_full":        w.AggFull,
+		"stack_truncated": len(w.Stacks) - len(top),
+		"stacks":          stacks,
+		"folded":          folded.String(),
+		"reclaim_note":    reclaimNote(p.reclaimActive),
+		"degraded":        w.Degraded,
 	})
+}
+
+// reclaimNote 如实说明 direct-reclaim 归因边界（不猜测、不伪造）。
+func reclaimNote(active bool) string {
+	if active {
+		return "reclaim probe running in the same process: correlate uninterruptible/killable wait windows with reclaim records for direct-reclaim attribution"
+	}
+	return "reclaim probe not running: direct-reclaim attribution unavailable; uninterruptible/killable waits may include direct reclaim"
 }
 
 // ---- 小工具 ----

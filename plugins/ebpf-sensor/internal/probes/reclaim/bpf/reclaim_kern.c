@@ -4,7 +4,7 @@
  *
  * 挂载点（经典 tracepoint，无 BTF 依赖）：
  *   - vmscan:mm_vmscan_direct_reclaim_begin / _end
- *   - skb:kfree_skb
+ *   - skb:kfree_skb（<5.17 内核必须挂 legacy 形态，见 tp_kfree_skb_legacy 注释）
  *
  * ---- Direct Reclaim 配对 ----
  * begin 侧只取进程上下文（pid/tgid/comm），不读 tracepoint 专有字段
@@ -17,14 +17,19 @@
  * 异常路径）的残留由用户态按 TTL 清扫（2×窗口），并计数可观测。
  *
  * ---- kfree_skb ----
- * entry 布局（4.19 → 6.x 稳定，字段只增不改位）：
- *   ent(8) skbaddr(8) location(16) protocol(2,pad2) reason(4) → 共 32 字节
- *   - location：丢弃调用点地址（老内核 <5.17 的唯一归因来源，用户态经
- *     kallsyms 符号化；<5.17 时 reason 偏移是 padding，内容由用户态按
- *     内核版本门控忽略，绝不在老内核上把它当 reason 解释）；
- *   - reason：skb_drop_reason 枚举（内核 ≥5.17）。数值 → 名称映射由用户态
- *     从 tracefs format 文件的 __print_symbolic 表提取（内核自述，零伪造），
- *     本文件只上报数值。
+ * entry 布局（字段只增不改位）：
+ *   ent(8) skbaddr(8) location(16) protocol(2) [+ pad2 + reason(4)，≥5.17]
+ *   - location：丢弃调用点地址（<5.17 的唯一归因来源，用户态经 kallsyms
+ *     符号化）；
+ *   - reason：skb_drop_reason 枚举（内核 ≥5.17 才存在）。数值 → 名称映射由
+ *     用户态从 tracefs format 文件的 __print_symbolic 表提取（内核自述，
+ *     零伪造），本文件只上报数值。
+ *
+ * <5.17 上挂载读 reason 的程序会被内核 EACCES 拒绝（挂载期校验
+ * max_ctx_offset ≤ trace_event_get_offsets，老内核该值为 26），因此
+ * 程序分两组形态：现代（tp_kfree_skb / tp_kfree_skb_dev，读 reason）与
+ * legacy（tp_kfree_skb_legacy / tp_kfree_skb_dev_legacy，不读 reason），
+ * 由用户态按内核版本选择挂载，见 tp_kfree_skb_legacy 处详细说明。
  *
  * 设备归因（skb->dev->ifindex / dev->name）依赖 BTF CO-RE：独立程序
  * tp_kfree_skb_dev，BTF 缺失时用户态回退挂载 tp_kfree_skb（无设备维度），
@@ -313,35 +318,70 @@ static __always_inline int record_drop_common(__u32 reason, __u64 location)
 	return 0;
 }
 
-/* 无设备维度版本：BTF 缺失时用户态挂载本程序。 */
+/* 设备维度归因（dev 两形态共用）：skb 地址由调用方从 ctx 取出后传入，
+ * reason 由调用方决定（legacy 形态传 0，绝不读 ctx->reason）。 */
+static __always_inline void record_drop_dev(__u32 reason, __u64 location,
+					    struct sk_buff *skb)
+{
+	struct skb_counters *c = skb_cnt();
+
+	record_drop_common(reason, location);
+
+	if (!skb)
+		return;
+	struct net_device *dev = BPF_CORE_READ(skb, dev);
+	if (!dev)
+		return;
+	__u32 ifindex = BPF_CORE_READ(dev, ifindex);
+
+	if (bump_percpu_hash(&drop_ifindex, &ifindex) != 0 && c)
+		c->dev_full++;
+
+	struct drop_dev_key dk = { .reason = reason, .ifindex = ifindex };
+	if (bump_percpu_hash(&drop_dev, &dk) != 0 && c)
+		c->dev_full++;
+}
+
+/* 无设备维度版本（内核 ≥5.17）：读 reason 字段，用户态按 reason 归因。 */
 SEC("tracepoint/skb/kfree_skb")
 int tp_kfree_skb(struct tp_kfree_skb *ctx)
 {
 	return record_drop_common(ctx->reason, ctx->location);
 }
 
-/* 带设备维度版本：需要 BTF（CO-RE 读取 skb->dev）。 */
+/* 带设备维度版本（内核 ≥5.17）：需要 BTF（CO-RE 读取 skb->dev）。 */
 SEC("tracepoint/skb/kfree_skb")
 int tp_kfree_skb_dev(struct tp_kfree_skb *ctx)
 {
-	struct skb_counters *c = skb_cnt();
+	record_drop_dev(ctx->reason, ctx->location, (struct sk_buff *)ctx->skbaddr);
+	return 0;
+}
 
-	record_drop_common(ctx->reason, ctx->location);
+/* ---- legacy 形态（内核 <5.17，用户态按内核版本选择挂载）----
+ *
+ * <5.17 的 skb:kfree_skb 事件没有 reason 字段：最后一个 trace 字段
+ * protocol 止于 offset 26，即 trace_event_get_offsets() == 26。内核在
+ * PERF_EVENT_IOC_SET_BPF 挂载期校验
+ *   prog->aux->max_ctx_offset <= trace_event_get_offsets(event)，
+ * 读 ctx->reason(28..32) 使 max_ctx_offset=32 > 26 → 返回 -EACCES
+ * （用户态看到 "setting perf event bpf program: permission denied"，
+ * Debian 5.10 QEMU 矩阵实证）。注意加载期不查这条——tp_prog_is_valid_access
+ * 只按 PERF_MAX_TRACE_SIZE(128) 放行，所以错误出现在挂载而非加载，
+ * 也与同探针 vmscan 等不读 ctx 专有字段的程序（max_ctx_offset=0）无关。
+ *
+ * legacy 形态只读 location(16..24，4.19→6.x 稳定) 做调用点归因，
+ * reason 固定 0——用户态 legacy 模式本就标注 unsupported，绝不伪造原因名。 */
+SEC("tracepoint/skb/kfree_skb")
+int tp_kfree_skb_legacy(struct tp_kfree_skb *ctx)
+{
+	return record_drop_common(0, ctx->location);
+}
 
-	struct sk_buff *skb = (struct sk_buff *)ctx->skbaddr;
-	if (!skb)
-		return 0;
-	struct net_device *dev = BPF_CORE_READ(skb, dev);
-	if (!dev)
-		return 0;
-	__u32 ifindex = BPF_CORE_READ(dev, ifindex);
-
-	if (bump_percpu_hash(&drop_ifindex, &ifindex) != 0 && c)
-		c->dev_full++;
-
-	struct drop_dev_key dk = { .reason = ctx->reason, .ifindex = ifindex };
-	if (bump_percpu_hash(&drop_dev, &dk) != 0 && c)
-		c->dev_full++;
+/* legacy + 设备维度（<5.17 且有 BTF）：同样不读 ctx->reason。 */
+SEC("tracepoint/skb/kfree_skb")
+int tp_kfree_skb_dev_legacy(struct tp_kfree_skb *ctx)
+{
+	record_drop_dev(0, ctx->location, (struct sk_buff *)ctx->skbaddr);
 	return 0;
 }
 

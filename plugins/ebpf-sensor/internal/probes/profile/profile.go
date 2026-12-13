@@ -14,18 +14,28 @@
 // perf_event fd（无 BPF program/map 残留）；采样丢失（PERF_RECORD_LOST）
 // 与折叠截断计数一并如实上报。
 //
-// 输出：profile.artifact 本地记录（folded-text 制品经现有 emit 通道承载，
-// 上限 1MiB/4096 行，超出截断并计数）。bpf-event/v1 尚无 profile kind
-// （kind 扩展须走 #19 流程），本探针不伪造契约事件。
+// 过滤范围：-profile-pid（指定任务，与 -profile-cgroup 互斥）或
+// -profile-cgroup=<路径>（cgroup 子树，perf_event_open 以 PERF_FLAG_PID_CGROUP
+// 打开；cgroupfs 不可用时结构化 unsupported 并拒绝采样，绝不静默回退全机）。
+//
+// 输出：profile.artifact（folded-text 制品，上限 1MiB/4096 行，超出截断并
+// 计数）+ profile.pprof（同一聚合的 pprof protobuf 制品，gzip+base64 内嵌，
+// 编码见 pprof.go，零新增依赖）。两条记录均上报 artifact_ref、制品字节数、
+// 实际采样时长与丢失计数（#16 验收 3 口径）。bpf-event/v1 尚无 profile
+// kind（kind 扩展须走 #19 流程），本探针不伪造契约事件。
 //
 // 降级：perf_event 不可用（权限 perf_event_paranoid >2、缺 CAP_PERFMON、
 // 非 Linux）→ 探针 failed + 结构化原因，不影响其余探针。
 package profile
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +84,8 @@ type Probe struct {
 	interval time.Duration
 	freq     int
 	duration time.Duration
-	pid      int // -1 = 全机
+	pid      int    // -1 = 全机
+	cgroup   string // cgroup 路径过滤（非空时与 pid>0 互斥）
 	agentID  string
 
 	ksyms *ksym.Table
@@ -89,7 +100,9 @@ type Probe struct {
 }
 
 // New 构造探针；freq 归一化到 {19,49,99}；duration 超硬上限收敛到上限。
-func New(em probes.Emitter, interval time.Duration, freq int, duration time.Duration, pid int, agentID string) *Probe {
+// pid>0（指定任务）与 cgroup 非空（cgroup 子树）互斥——perf 事件无法同时
+// 按任务与 cgroup 过滤，组合非法时 Start 返回结构化错误（不静默取其一）。
+func New(em probes.Emitter, interval time.Duration, freq int, duration time.Duration, pid int, cgroup string, agentID string) *Probe {
 	if interval <= 0 {
 		interval = defaultInterval
 	}
@@ -105,6 +118,7 @@ func New(em probes.Emitter, interval time.Duration, freq int, duration time.Dura
 		freq:     normalizeFreq(freq),
 		duration: duration,
 		pid:      pid,
+		cgroup:   strings.TrimSpace(cgroup),
 		agentID:  agentID,
 		ksyms:    ksym.New(),
 	}
@@ -149,6 +163,11 @@ func (p *Probe) Start(ctx context.Context) error {
 	p.started = true
 	p.mu.Unlock()
 
+	// 过滤范围互斥校验（fail closed：非法组合拒绝采样）。
+	if p.pid > 0 && p.cgroup != "" {
+		return fmt.Errorf("profile: -profile-pid 与 -profile-cgroup 互斥（perf 事件无法同时按任务与 cgroup 过滤）")
+	}
+
 	// 采样上限 = min(配置时长, 硬上限)，并受 ctx 约束。
 	runDur := p.duration
 	if runDur > MaxDuration {
@@ -163,7 +182,7 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.usersyms, _ = loadUserSymTable(p.pid)
 	}
 
-	sink, err := newSystemSampler(p.freq, p.pid)
+	sink, err := newSystemSampler(p.freq, p.pid, p.cgroup)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("perf_event sampler unavailable: %w", err)
@@ -174,12 +193,14 @@ func (p *Probe) Start(ctx context.Context) error {
 
 	go func() {
 		defer cancel()
+		begin := time.Now()
 		folded := p.collect(runCtx, sink, runDur)
+		actual := time.Since(begin)
 		_ = sink.Close()
 		p.mu.Lock()
 		p.sink = nil
 		p.mu.Unlock()
-		p.emit(sink, folded)
+		p.emit(sink, folded, begin, actual)
 	}()
 	return nil
 }
@@ -204,16 +225,45 @@ func (p *Probe) collect(ctx context.Context, sink StackSink, d time.Duration) ma
 	}
 }
 
+// canonicalAddr 判断地址是否落在 arm64/x86_64 都合法的地址区间：
+// 用户态 [0, 2^48)（arm64 用户空间到 2^48，x86_64 的 <2^47 是其子集）或
+// 内核态 ≥ 0xffff8000_0000_0000。两者之间的地址洞（如坏回溯读出的
+// 0xffff8000_0000_0000 以下半截值）不可能是代码地址，丢弃而非进火焰图。
+func canonicalAddr(ip uint64) bool {
+	return ip < 1<<48 || ip >= 0xffff800000000000
+}
+
+// maxSymbolOffset 是内核帧与最近 kallsyms 符号的最大合理偏移（256MiB）。
+// 内核镜像 + 全部模块 + BPF JIT 都在 kallsyms 内且逐函数相邻，正常偏移是
+// KB 级；荒谬偏移（坏帧指针回溯把栈数据当返回地址）说明地址本身是垃圾。
+const maxSymbolOffset = 256 << 20
+
+// symbolOffsetSane 检查 "sym+0xOFF" 形式的偏移是否在合理范围内。
+// 无偏移（纯符号名）视为合理；解析失败按合理处理（不误杀）。
+func symbolOffsetSane(sym string) bool {
+	i := strings.LastIndex(sym, "+0x")
+	if i < 0 {
+		return true
+	}
+	off, err := strconv.ParseUint(sym[i+3:], 16, 64)
+	if err != nil {
+		return true
+	}
+	return off <= maxSymbolOffset
+}
+
 // foldChain 把调用链地址序列折叠为一行 folded-text（分号分隔）。
 // 用户态帧先查目标进程 ELF 符号表（func+off），再试内核 kallsyms（sym+off），
-// 都查不到则输出十六进制原始地址（不伪造符号）。
+// 都查不到则输出十六进制原始地址（不伪造符号）；非规范地址帧（坏回溯产物）
+// 丢弃。
 func (p *Probe) foldChain(ips []uint64) string {
 	if len(ips) == 0 {
 		return "(no stack)"
 	}
 	frames := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		if ip == 0 {
+		// 零值/空页地址（坏回溯把 cpu/res 等字段读成帧）与非规范地址一律丢弃。
+		if ip < 4096 || !canonicalAddr(ip) {
 			continue
 		}
 		if sym, ok := p.usersyms.Resolve(ip); ok {
@@ -221,8 +271,12 @@ func (p *Probe) foldChain(ips []uint64) string {
 			continue
 		}
 		sym, ok, err := p.ksyms.Resolve(ip)
-		if err == nil && ok {
+		if err == nil && ok && symbolOffsetSane(sym) {
 			frames = append(frames, sym)
+		} else if err == nil && ok {
+			// 内核态地址与最近 kallsyms 符号的偏移荒谬（如 9PB）——地址必为
+			// 坏回溯产物而非真实代码地址，丢弃而非渲染成假热点。
+			continue
 		} else {
 			frames = append(frames, fmt.Sprintf("0x%x", ip))
 		}
@@ -233,8 +287,10 @@ func (p *Probe) foldChain(ips []uint64) string {
 	return strings.Join(frames, ";")
 }
 
-// emit 发射 profile.artifact（folded-text 制品经 emit 通道；截断如实计数）。
-func (p *Probe) emit(sink StackSink, folded map[string]uint64) {
+// emit 发射 profile.artifact（folded-text 制品）与 profile.pprof（pprof
+// protobuf 制品）。两条记录都上报 artifact_ref、制品字节数、实际采样时长
+// 与丢失计数（#16 验收 3 口径）；截断如实计数，绝不静默丢数据。
+func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, actual time.Duration) {
 	lines := make([]string, 0, len(folded))
 	for line := range folded {
 		lines = append(lines, line)
@@ -255,20 +311,86 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64) {
 		}
 	}
 	_ = p.em.EmitSensorRecord("profile.artifact", map[string]any{
-		"probe":           Name,
-		"agent_id":        p.agentID,
-		"artifact_ref":    fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
-		"kind":            "on-cpu",
-		"freq_hz":         p.freq,
-		"duration_s":      p.duration.Seconds(),
-		"pid":             p.pid,
-		"cpus":            sink.CPUs(),
-		"samples":         totalSamples,
-		"lost":            sink.LostTotal(),
-		"folded_lines":    len(lines),
-		"truncated_lines": truncatedLines,
-		"symbolization":   p.usersyms.symbolizationLabel(),
-		"folded":          buf.String(),
+		"probe":        Name,
+		"agent_id":     p.agentID,
+		"artifact_ref": fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
+		"kind":         "on-cpu",
+		"freq_hz":      p.freq,
+		"duration_s":   p.duration.Seconds(),
+		// 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
+		"actual_duration_s": actual.Seconds(),
+		"pid":               p.pid,
+		"cgroup":            p.cgroup,
+		"cpus":              sink.CPUs(),
+		"samples":           totalSamples,
+		"lost":              sink.LostTotal(),
+		"folded_lines":      len(lines),
+		"truncated_lines":   truncatedLines,
+		"symbolization":     p.usersyms.symbolizationLabel(),
+		"bytes":             buf.Len(),
+		"folded":            buf.String(),
+	})
+	p.emitPprof(sink, folded, lines, totalSamples, begin, actual)
+}
+
+// emitPprof 发射 profile.pprof 制品：同一折叠聚合的手写 protobuf 编码，
+// gzip 压缩后 base64 内嵌（JSON Lines 只能承载文本）。编码/压缩失败时
+// 发结构化 probe.status 记录，不中断已发出的 folded 制品。
+func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []string, totalSamples uint64, begin time.Time, actual time.Duration) {
+	// 入样集合与 folded 制品同口径（count 降序前 foldedMaxLines 条）。
+	capped := make(map[string]uint64, foldedMaxLines)
+	for i, line := range lines {
+		if i >= foldedMaxLines {
+			break
+		}
+		capped[line] = folded[line]
+	}
+	raw, err := encodePprof(capped, pprofMeta{
+		Freq:          p.freq,
+		TimeNanos:     begin.UnixNano(),
+		DurationNanos: actual.Nanoseconds(),
+		SampleCap:     foldedMaxLines,
+		Comment:       "ebpf-sensor profile_oncpu; symbolization: " + p.usersyms.symbolizationLabel(),
+	})
+	if err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "pprof-error", "reason": err.Error(),
+		})
+		return
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(raw); err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "pprof-error", "reason": err.Error(),
+		})
+		return
+	}
+	if err := zw.Close(); err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "pprof-error", "reason": err.Error(),
+		})
+		return
+	}
+	_ = p.em.EmitSensorRecord("profile.pprof", map[string]any{
+		"probe":        Name,
+		"agent_id":     p.agentID,
+		"artifact_ref": fmt.Sprintf("profile-pprof-%d", time.Now().UnixNano()),
+		"kind":         "on-cpu",
+		"freq_hz":      p.freq,
+		"duration_s":   p.duration.Seconds(),
+		// pprof 为 gzip+base64 内嵌，bytes 为压缩后制品字节数（验收 3 口径）。
+		"actual_duration_s": actual.Seconds(),
+		"pid":               p.pid,
+		"cgroup":            p.cgroup,
+		"cpus":              sink.CPUs(),
+		"samples":           totalSamples,
+		"lost":              sink.LostTotal(),
+		"bytes":             gz.Len(),
+		"stacks":            len(capped),
+		"truncated_stacks":  len(lines) - len(capped),
+		"symbolization":     p.usersyms.symbolizationLabel(),
+		"pprof":             base64.StdEncoding.EncodeToString(gz.Bytes()),
 	})
 }
 

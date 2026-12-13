@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 type fakeEmitter struct {
 	histogram []histRow
 	records   []map[string]any
+	artifacts []artifactRow
 }
 
 type histRow struct {
@@ -24,6 +26,14 @@ type histRow struct {
 	histJSON []byte
 	labels   map[string]any
 	extra    map[string]any
+}
+
+type artifactRow struct {
+	kind         string
+	value        float64
+	opts         bpfevent.EventOptions
+	artifactName string
+	artifact     map[string]any
 }
 
 func (f *fakeEmitter) EmitEvent(kind string, value float64, opts bpfevent.EventOptions) error {
@@ -36,6 +46,9 @@ func (f *fakeEmitter) EmitHistogramBatch(kind string, histogramJSON []byte, opts
 }
 
 func (f *fakeEmitter) EmitEventArtifactBatch(kind string, value float64, opts bpfevent.EventOptions, artifactName string, artifact map[string]any) error {
+	f.artifacts = append(f.artifacts, artifactRow{
+		kind: kind, value: value, opts: opts, artifactName: artifactName, artifact: artifact,
+	})
 	return nil
 }
 
@@ -59,7 +72,8 @@ func encodeSlowIO(t *testing.T, evt SlowIOEvent) []byte {
 	bo.PutUint32(raw[16:20], evt.DeltaUS)
 	bo.PutUint32(raw[20:24], evt.Tgid)
 	raw[24] = evt.Dir
-	copy(raw[25:41], evt.Comm)
+	raw[25] = evt.Contended
+	copy(raw[26:42], evt.Comm)
 	return raw
 }
 
@@ -67,7 +81,7 @@ func encodeSlowIO(t *testing.T, evt SlowIOEvent) []byte {
 func TestDecodeSlowIOLayout(t *testing.T) {
 	evt := SlowIOEvent{
 		TsNS: 12345, Dev: (254 << 20) | 1, Bytes: 4096, DeltaUS: 250000,
-		Tgid: 4321, Dir: 1, Comm: "fio",
+		Tgid: 4321, Dir: 1, Contended: 1, Comm: "fio",
 	}
 	got, err := decodeSlowIO(encodeSlowIO(t, evt))
 	if err != nil {
@@ -81,7 +95,7 @@ func TestDecodeSlowIOLayout(t *testing.T) {
 	}
 	// comm NUL 截断。
 	raw := encodeSlowIO(t, SlowIOEvent{Comm: "fio"})
-	copy(raw[25:41], []byte("fio\x00rest"))
+	copy(raw[26:42], []byte("fio\x00rest"))
 	got, err = decodeSlowIO(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -114,8 +128,8 @@ func TestAggregateDev(t *testing.T) {
 		return a
 	}
 	perCPU := []blockioDevAgg{
-		{Slots: slots(map[int]uint64{3: 4}), RdIos: 2, RdBytes: 8192},
-		{Slots: slots(map[int]uint64{3: 1, 20: 1}), WrIos: 3, WrBytes: 12288},
+		{Slots: slots(map[int]uint64{3: 4}), RdIos: 2, RdBytes: 8192, Errors: 2, RdErrs: 2},
+		{Slots: slots(map[int]uint64{3: 1, 20: 1}), WrIos: 3, WrBytes: 12288, Errors: 1, WrErrs: 1},
 	}
 	got := aggregateDev(perCPU)
 	if got.Slots[3] != 5 || got.Slots[20] != 1 {
@@ -124,16 +138,21 @@ func TestAggregateDev(t *testing.T) {
 	if got.RdIos != 2 || got.RdBytes != 8192 || got.WrIos != 3 || got.WrBytes != 12288 {
 		t.Fatalf("吞吐聚合错误: %+v", got)
 	}
+	// #44：错误计数跨 CPU 汇总（读/写方向分列）。
+	if got.Errors != 3 || got.RdErrs != 2 || got.WrErrs != 1 {
+		t.Fatalf("错误聚合错误: errors=%d rd=%d wr=%d", got.Errors, got.RdErrs, got.WrErrs)
+	}
 }
 
 // TestAggregateCounters 校验计数器聚合。
 func TestAggregateCounters(t *testing.T) {
 	got := aggregateCounters([]blockioBlkCounters{
-		{Issues: 10, Completes: 8, CompletesNoStart: 1, RqFull: 2, SlowEmitted: 3, SlowDropped: 4, Errors: 1},
-		{Issues: 5, Completes: 6, CompletesNoStart: 0, RqFull: 0, SlowEmitted: 1, SlowDropped: 2, Errors: 0},
+		{Issues: 10, Completes: 8, CompletesNoStart: 1, RqFull: 2, SlowEmitted: 3, SlowDropped: 4, Errors: 1, KeyCollisions: 5},
+		{Issues: 5, Completes: 6, CompletesNoStart: 0, RqFull: 0, SlowEmitted: 1, SlowDropped: 2, Errors: 0, KeyCollisions: 2},
 	})
 	if got.Issues != 15 || got.Completes != 14 || got.CompletesNoStart != 1 ||
-		got.RqFull != 2 || got.SlowEmitted != 4 || got.SlowDropped != 6 || got.Errors != 1 {
+		got.RqFull != 2 || got.SlowEmitted != 4 || got.SlowDropped != 6 || got.Errors != 1 ||
+		got.KeyCollisions != 7 {
 		t.Fatalf("计数器聚合错误: %+v", got)
 	}
 }
@@ -177,6 +196,9 @@ func TestEmitWindowContract(t *testing.T) {
 	if v, ok := stats["iops"].(float64); !ok || v != 20.0/15.0 {
 		t.Fatalf("iops 应为 20/15，got %v", stats["iops"])
 	}
+	if v, ok := stats["key_collisions"].(uint64); !ok || v != 0 {
+		t.Fatalf("stats 应带 key_collisions 计数，got %v", stats["key_collisions"])
+	}
 
 	// 契约事件。
 	if len(fe.histogram) != 1 {
@@ -206,6 +228,13 @@ func TestEmitWindowContract(t *testing.T) {
 	}
 	if row.labels["dev"] != "254:1" {
 		t.Fatalf("dev 标签应为 254:1，got %v", row.labels["dev"])
+	}
+	// 无撞键窗口必须是 valid 且不带降级原因。
+	if row.labels["quality"] != features.QualityValid {
+		t.Fatalf("无撞键窗口 quality 应为 valid，got %v", row.labels["quality"])
+	}
+	if _, ok := row.labels["degraded_reason"]; ok {
+		t.Fatalf("无撞键窗口不应有 degraded_reason: %v", row.labels)
 	}
 
 	// histJSON 冗余校验：批次内容确实是微秒单位的累计桶。
@@ -258,5 +287,413 @@ func TestCheckDecision(t *testing.T) {
 func TestDeviceNameFallback(t *testing.T) {
 	if got := resolveDevName((254 << 20) | 1); got == "" {
 		t.Fatal("回退值不能为空")
+	}
+}
+
+// ---- #46 配对状态机模拟（scripted event sequences → 直方图/计数器断言） ----
+
+// pairingSim 是 blockio_kern.c 配对状态机的镜像实现：BPF C 无法在宿主单测里
+// 直接驱动，此处按同一语义（keep-earliest、撞键计数、首个 complete 消费快照）
+// 复刻事件序列 → 断言直方图桶与计数器。C 侧改动必须同步本实现。
+type simEntry struct {
+	ts        uint64 // issue 时刻（ns）
+	contended bool   // 快照被同扇区并发 issue 撞过
+}
+
+type pairingSim struct {
+	entries    map[rqKey]simEntry
+	issues     uint64
+	completes  uint64
+	paired     uint64
+	noStart    uint64
+	collisions uint64
+	lats       []uint64 // 配对成功延迟（ns）
+}
+
+func newPairingSim() *pairingSim {
+	return &pairingSim{entries: map[rqKey]simEntry{}}
+}
+
+// issue 对应 tp_block_rq_issue：同键已有在途 → keep-earliest 并计撞键。
+func (s *pairingSim) issue(ts uint64, key rqKey) {
+	s.issues++
+	if e, ok := s.entries[key]; ok {
+		s.collisions++
+		e.contended = true
+		s.entries[key] = e // 保留最早 ts
+		return
+	}
+	s.entries[key] = simEntry{ts: ts}
+}
+
+// complete 对应 tp_block_rq_complete：首个 complete 消费快照，其余计 noStart。
+func (s *pairingSim) complete(ts uint64, key rqKey) (paired bool, latNS uint64, contended bool) {
+	s.completes++
+	e, ok := s.entries[key]
+	if !ok {
+		s.noStart++
+		return false, 0, false
+	}
+	delete(s.entries, key)
+	s.paired++
+	latNS = ts - e.ts
+	s.lats = append(s.lats, latNS)
+	return true, latNS, e.contended
+}
+
+// histOf 把配对延迟（ns）换算成 µs 后落入 log2 桶（与 C 侧完成路径一致）。
+func (s *pairingSim) histOf() []uint64 {
+	slots := make([]uint64, histolog.MaxSlots)
+	for _, ns := range s.lats {
+		slots[histolog.Log2Slot(ns/1000)]++
+	}
+	return slots
+}
+
+var simKey = rqKey{Dev: (254 << 20) | 1, Sector: 42}
+
+// TestPairingSimSequentialRewrite：顺序重写同扇区（无并发）——每轮精确配对。
+func TestPairingSimSequentialRewrite(t *testing.T) {
+	s := newPairingSim()
+	for i := uint64(0); i < 3; i++ {
+		base := i * 1_000_000_000
+		s.issue(base, simKey)
+		if paired, lat, contended := s.complete(base+50_000, simKey); !paired || lat != 50_000 || contended {
+			t.Fatalf("第 %d 轮应精确配对 50µs 且未撞键: paired=%v lat=%d contended=%v", i, paired, lat, contended)
+		}
+	}
+	if s.collisions != 0 || s.noStart != 0 || s.paired != 3 {
+		t.Fatalf("顺序重写不应有撞键/丢配对: %+v", s)
+	}
+	slots := s.histOf()
+	if slots[histolog.Log2Slot(50)] != 3 {
+		t.Fatalf("直方图应 3 样本落 50µs 桶: %v", slots)
+	}
+}
+
+// TestPairingSimConcurrentSameSector：并发同扇区在途——首个 complete 拿走
+// 最先 issue 的快照（正确伙伴），第二个 complete 无快照可配（noStart），
+// 撞键计数=1（用户态据此降级）。
+func TestPairingSimConcurrentSameSector(t *testing.T) {
+	s := newPairingSim()
+	s.issue(0, simKey)               // A: t=0
+	s.issue(100_000, simKey)         // B: t=100µs（撞键，keep A 的 ts）
+	if s.collisions != 1 {
+		t.Fatalf("撞键应计 1，got %d", s.collisions)
+	}
+	if paired, lat, contended := s.complete(300_000, simKey); !paired || lat != 300_000 || !contended {
+		t.Fatalf("首个 complete 应配 A 的 300µs 且标 contended: paired=%v lat=%d contended=%v", paired, lat, contended)
+	}
+	if paired, _, _ := s.complete(500_000, simKey); paired {
+		t.Fatal("第二个 complete 应无快照（伙伴已被消费）")
+	}
+	if s.paired != 1 || s.noStart != 1 || s.collisions != 1 {
+		t.Fatalf("并发同扇区计数错误: paired=%d noStart=%d collisions=%d", s.paired, s.noStart, s.collisions)
+	}
+	// 直方图恰 1 个样本（绝不因撞键凭空多出/错位样本）。
+	if got := s.histOf()[histolog.Log2Slot(300)]; got != 1 {
+		t.Fatalf("直方图 300µs 桶应为 1，got %d", got)
+	}
+}
+
+// TestPairingSimPartialCompletion：一次 issue 多轮 complete（blk_update_request
+// 每轮完成都触发 trace_block_rq_complete）——首轮配对，其余轮 noStart。
+func TestPairingSimPartialCompletion(t *testing.T) {
+	s := newPairingSim()
+	s.issue(0, simKey)
+	if paired, lat, _ := s.complete(100_000, simKey); !paired || lat != 100_000 {
+		t.Fatalf("首轮完成应配对 100µs: paired=%v lat=%d", paired, lat)
+	}
+	if paired, _, _ := s.complete(1_000_000, simKey); paired {
+		t.Fatal("后续完成轮不应再配对")
+	}
+	if s.paired != 1 || s.noStart != 1 || s.collisions != 0 {
+		t.Fatalf("部分完成计数错误: %+v", s)
+	}
+}
+
+// TestPairingSimRequeue：同一请求 requeue 后再次 issue——keep-earliest 使
+// 延迟从首次 issue 起算（请求全生命周期），撞键可观测。
+func TestPairingSimRequeue(t *testing.T) {
+	s := newPairingSim()
+	s.issue(0, simKey)
+	s.issue(200_000, simKey) // requeue 再发
+	if s.collisions != 1 {
+		t.Fatalf("重发应计撞键 1，got %d", s.collisions)
+	}
+	if paired, lat, contended := s.complete(700_000, simKey); !paired || lat != 700_000 || !contended {
+		t.Fatalf("延迟应从首次 issue 起算 700µs: paired=%v lat=%d contended=%v", paired, lat, contended)
+	}
+}
+
+// TestPairingSimOutOfOrderCompletes：完成乱序（B 先于 A）——伙伴归属不确定，
+// 配对必须带 contended 标（用户态逐条降级），另一条进 noStart，绝不静默。
+func TestPairingSimOutOfOrderCompletes(t *testing.T) {
+	s := newPairingSim()
+	s.issue(0, simKey)       // A
+	s.issue(10_000, simKey)  // B（撞键）
+	if paired, lat, contended := s.complete(30_000, simKey); !paired || lat != 30_000 || !contended {
+		t.Fatalf("乱序 complete 应配对但标 contended（近似）: paired=%v lat=%d contended=%v", paired, lat, contended)
+	}
+	if paired, _, contended := s.complete(100_000, simKey); paired || contended {
+		t.Fatalf("被消费后的 complete 应 noStart: paired=%v contended=%v", paired, contended)
+	}
+	if s.noStart != 1 || s.collisions != 1 {
+		t.Fatalf("乱序完成计数错误: %+v", s)
+	}
+}
+
+// TestEmitWindowPairingDegraded：窗口内撞键 > 0 → 直方图事件显式降级
+// （quality=degraded + degraded_reason），stats 带 key_collisions；绝不静默。
+func TestEmitWindowPairingDegraded(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	slots := make([]uint64, histolog.MaxSlots)
+	slots[histolog.Log2Slot(300)] = 2
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs: []devAgg{{
+			Dev: (254 << 20) | 1,
+			Agg: DevStats{Slots: slots, RdIos: 2, RdBytes: 8192},
+		}},
+		DevKeys:  []uint32{(254 << 20) | 1},
+		Counters: blockioBlkCounters{Issues: 3, Completes: 3, CompletesNoStart: 1, KeyCollisions: 2},
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	var stats map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "blockio.stats" {
+			stats = r
+			break
+		}
+	}
+	if stats == nil || stats["key_collisions"] != uint64(2) {
+		t.Fatalf("stats 应带 key_collisions=2: %+v", stats)
+	}
+	if len(fe.histogram) != 1 {
+		t.Fatalf("应发射 1 条直方图，got %d", len(fe.histogram))
+	}
+	row := fe.histogram[0]
+	if row.labels["quality"] != qualityDegraded {
+		t.Fatalf("撞键窗口 quality 应为 degraded，got %v", row.labels["quality"])
+	}
+	reason, _ := row.labels["degraded_reason"].(string)
+	if !strings.Contains(reason, "2") {
+		t.Fatalf("degraded_reason 应含撞键次数: %q", reason)
+	}
+	// 降级事件仍须通过契约校验（quality/reason 是 labels，合法）。
+	if err := bpfevent.ValidateHistogram(row.histJSON); err != nil {
+		t.Fatalf("降级直方图未过契约校验: %v", err)
+	}
+}
+
+// ---- #44 blockio.error 坏盘预警（事件契约 / 扇区桶 / 限速 / hot_bucket） ----
+
+// errWindow 构造带错误的窗口快照：dev=254:1，3 次错误（读2写1），
+// 同一 1MiB 桶（bucket=1280 → 扇区 2621440 起）3 次 + 另一桶 1 次。
+func errWindow(end time.Time) windowStats {
+	dev := uint32((254 << 20) | 1)
+	return windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs: []devAgg{{
+			Dev: dev,
+			Agg: DevStats{Errors: 4, RdErrs: 3, WrErrs: 1},
+		}},
+		DevKeys:  []uint32{dev},
+		Counters: blockioBlkCounters{Issues: 10, Completes: 10, Errors: 4},
+		ErrBuckets: map[bucketKey]uint64{
+			{Dev: dev, Bucket: 1280}: 3,
+			{Dev: dev, Bucket: 2048}: 1,
+		},
+		ErrSamples: []ErrSample{
+			{TsNS: 1, Sector: 2621440, Dev: dev, Error: 5, Dir: "read", Comm: "fio"},
+		},
+	}
+}
+
+// TestEmitErrorEventContract 校验 blockio.error 事件与 blockio.errors
+// 产物行：契约校验通过、按设备聚合标签齐全、桶 top-N 与明细采样进产物。
+func TestEmitErrorEventContract(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := errWindow(end)
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+
+	if len(fe.artifacts) != 1 {
+		t.Fatalf("应发射 1 条 blockio.error 批次，got %d", len(fe.artifacts))
+	}
+	row := fe.artifacts[0]
+	if row.kind != KindError || row.artifactName != "blockio.errors" {
+		t.Fatalf("kind/artifactName = %s/%s", row.kind, row.artifactName)
+	}
+	if row.value != 4 {
+		t.Fatalf("value 应为窗口错误数 4，got %v", row.value)
+	}
+	// 事件必须通过共享契约校验（blockio.error 在命名表内，unit=count）。
+	event, err := bpfevent.NewEventNow(row.kind, row.value, row.opts)
+	if err != nil {
+		t.Fatalf("构造 blockio.error 事件失败: %v", err)
+	}
+	if err := bpfevent.ValidateEventMap(event); err != nil {
+		t.Fatalf("事件未过契约校验: %v", err)
+	}
+	if event["unit"] != "count" {
+		t.Fatalf("unit 应为 count，got %v", event["unit"])
+	}
+	labels := row.opts.Labels
+	for _, k := range []string{"dev", "dev_name", "errors", "rd_errs", "wr_errs", "window_start", "window_end", "quality"} {
+		if _, ok := labels[k]; !ok {
+			t.Fatalf("labels 缺少 %s: %v", k, labels)
+		}
+	}
+	if labels["dev"] != "254:1" || labels["errors"] != uint64(4) ||
+		labels["rd_errs"] != uint64(3) || labels["wr_errs"] != uint64(1) {
+		t.Fatalf("按设备聚合标签错误: %v", labels)
+	}
+	// 产物行：top-N 桶（含扇区区段与累计）+ 明细采样。
+	if row.artifact["dev"] != "254:1" {
+		t.Fatalf("产物 dev 错误: %v", row.artifact)
+	}
+	buckets, ok := row.artifact["buckets"].([]map[string]any)
+	if !ok || len(buckets) != 2 {
+		t.Fatalf("buckets 应为 2 条 top-N，got %v", row.artifact["buckets"])
+	}
+	if buckets[0]["bucket"] != uint32(1280) || buckets[0]["count"] != uint64(3) {
+		t.Fatalf("top-1 桶应为 1280×3: %v", buckets[0])
+	}
+	if buckets[0]["start_sector"] != uint64(1280)<<errBucketShift {
+		t.Fatalf("start_sector 应为 bucket<<%d: %v", errBucketShift, buckets[0])
+	}
+	samples, ok := row.artifact["samples"].([]map[string]any)
+	if !ok || len(samples) != 1 {
+		t.Fatalf("samples 应 1 条，got %v", row.artifact["samples"])
+	}
+	if samples[0]["comm"] != "fio" || samples[0]["error"] != int32(5) || samples[0]["dir"] != "read" {
+		t.Fatalf("采样明细错误: %v", samples[0])
+	}
+	// 无历史累计（首窗口 3 次 < 阈值 4）时不应有 hot_bucket。
+	if _, ok := labels["hot_bucket"]; ok {
+		t.Fatalf("未达阈值不应有 hot_bucket: %v", labels)
+	}
+	// stats 记录带上本窗口发射计数。
+	var stats map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "blockio.stats" {
+			stats = r
+		}
+	}
+	if stats == nil || stats["error_events_emitted"] != 1 || stats["error_events_dropped"] != 0 {
+		t.Fatalf("stats 应带 error_events_emitted=1: %+v", stats)
+	}
+}
+
+// TestEmitErrorEventNoErrorsQuiet：无错误窗口不发射 blockio.error。
+func TestEmitErrorEventNoErrorsQuiet(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs:        []devAgg{{Dev: (254 << 20) | 1, Agg: DevStats{RdIos: 5, RdBytes: 4096}}},
+		DevKeys:     []uint32{(254 << 20) |  1},
+		Counters:    blockioBlkCounters{Issues: 5, Completes: 5},
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	if len(fe.artifacts) != 0 {
+		t.Fatalf("无错误不应发射 blockio.error，got %d", len(fe.artifacts))
+	}
+}
+
+// TestErrTokenBucketRateLimit：令牌桶容量 5、每秒回填 1——突发打空后
+// 抑制，随时间回填恢复（与 blockio.slow 同款防风暴语义）。
+func TestErrTokenBucketRateLimit(t *testing.T) {
+	p := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "a")
+	base := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	dev := uint32((254 << 20) | 1)
+
+	// 新设备首发：直接放行并扣 1（余 4）。
+	for i := 0; i < 5; i++ {
+		if !p.takeErrToken(dev, base) {
+			t.Fatalf("第 %d 枚令牌应放行", i)
+		}
+	}
+	// 打空后同刻再取应抑制。
+	if p.takeErrToken(dev, base) {
+		t.Fatal("令牌耗尽应抑制")
+	}
+	// 3 秒后回填 3 枚。
+	now := base.Add(3 * time.Second)
+	got := 0
+	for i := 0; i < 3; i++ {
+		if p.takeErrToken(dev, now) {
+			got++
+		}
+	}
+	if got != 3 {
+		t.Fatalf("3 秒应回填 3 枚，got %d", got)
+	}
+	// 回填封顶 5：长时间后一次最多取 5。
+	later := base.Add(time.Hour)
+	got = 0
+	for i := 0; i < 8; i++ {
+		if p.takeErrToken(dev, later) {
+			got++
+		}
+	}
+	if got != errTokenCap {
+		t.Fatalf("回填封顶 %d，got %d", errTokenCap, got)
+	}
+}
+
+// TestHotBucketRangeAndCumBounds：累计 ≥ 阈值才出 hot_bucket 区段标签；
+// 每设备桶数与设备数双上限淘汰保证有界。
+func TestHotBucketRangeAndCumBounds(t *testing.T) {
+	p := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "a")
+	dev := uint32((254 << 20) | 1)
+
+	// 单窗口 3 次 < 阈值 4 → 无标签。
+	p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: 1280}: 3})
+	if got := p.hotBucketRange(dev); got != "" {
+		t.Fatalf("未达阈值不应有 hot_bucket，got %q", got)
+	}
+	// 再来 1 次 → 累计 4 达阈值，标签为该桶扇区区段。
+	p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: 1280}: 1})
+	want := strconv.FormatUint(1280<<errBucketShift, 10) + "-" +
+		strconv.FormatUint(1280<<errBucketShift+2047, 10)
+	if got := p.hotBucketRange(dev); got != want {
+		t.Fatalf("hot_bucket = %q, want %q", got, want)
+	}
+
+	// 每设备桶数上限：灌入超过 errCumBucketsPerDev 个桶，表必须有界且
+	// 高频桶存活（淘汰计数最低者）。
+	for b := uint32(0); b < errCumBucketsPerDev+50; b++ {
+		p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: b}: 1})
+	}
+	if n := len(p.errCum[dev]); n > errCumBucketsPerDev {
+		t.Fatalf("每设备桶数应 ≤%d，got %d", errCumBucketsPerDev, n)
+	}
+	if p.errCum[dev][1280] == 0 {
+		t.Fatal("高频桶不应被逐出")
+	}
+
+	// 设备数上限：灌入超过 errCumMaxDev 台设备后必须有界。
+	for d := uint32(1); d <= errCumMaxDev+10; d++ {
+		p.addErrCum(d, map[bucketKey]uint64{{Dev: d, Bucket: 0}: 1})
+	}
+	if n := len(p.errCum); n > errCumMaxDev {
+		t.Fatalf("设备数应 ≤%d，got %d", errCumMaxDev, n)
 	}
 }

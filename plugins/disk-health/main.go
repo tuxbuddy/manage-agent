@@ -1,0 +1,269 @@
+// Command disk_health 是磁盘 SMART 健康与坏盘预警周期采集插件
+// （manage-agent#44 第 4 条）。
+//
+// 明确的非 eBPF 边界：SMART 是磁盘协议层能力（用户态 SG_IO / NVMe ioctl），
+// eBPF 看不到——本插件不伪装成 eBPF 能力，走插件数据通道（SDK → agent）。
+//
+// 采集链路（逐级降级，绝不静默）：
+//  1. smartctl -A：ATA 三要素（Reallocated / Pending / Uncorrectable）
+//     与 NVMe 健康项（Media and Data Integrity Errors / Percentage Used /
+//     Critical Warning）；smartctl 缺失时 NVMe 设备回退 nvme-cli smart-log；
+//  2. SMART 不可达（USB 桥接 / RAID，issue 真实案例）→ 兜底有界扫描
+//     /dev/kmsg 的 blk_update_request: I/O error / Buffer I/O error 行；
+//  3. 双不可用 → status=unsupported + 结构化原因。
+//
+// 输出：disk_health 指标分组（risk 等级 + SMART 计数 + kmsg 计数 +
+// 采集状态），标签有界；趋势（较上次上升）用插件工作目录的状态文件，
+// 读写均 best-effort（首跑建基线，损坏则本轮无趋势并显式附注）。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+)
+
+// 插件标识与版本（与 disk_health.yml 保持一致）。
+const (
+	PluginName    = "disk_health"
+	PluginVersion = "v1.0.0"
+)
+
+// setWorkingDir 把工作目录切到可执行文件所在目录：状态文件等相对路径
+// 行为可预期（与 os-monitor 同款约定）。失败直接退出（路径不可预期时
+// 继续跑会把状态写到未知位置）。
+func setWorkingDir() {
+	ex, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Failed to get program path")
+		os.Exit(1)
+	}
+	if err := os.Chdir(filepath.Dir(ex)); err != nil {
+		fmt.Fprintln(os.Stderr, "Failed to change work dir")
+		os.Exit(1)
+	}
+}
+
+// pluginCapability 是与 manifest capabilities 同口径的能力声明（issue #6）。
+func pluginCapability() *sdk.Capabilities {
+	return &sdk.Capabilities{
+		Name:             "linux.disk.health.read",
+		Version:          "v1",
+		Provider:         "manage-agent",
+		RiskLevel:        sdk.RiskLevelLow,
+		ReadOnly:         true,
+		ApprovalRequired: false,
+		Requirements: sdk.Requirements{
+			OS:         "linux",
+			Privileges: []string{"CAP_SYSLOG"},
+		},
+		Supports: sdk.Supports{Idempotency: true, Verification: true},
+	}
+}
+
+func main() {
+	lookback := flag.Duration("kmsg-lookback", 65*time.Minute,
+		"kmsg 兜底扫描的时间回溯窗口（应大于采集周期以避免漏窗）")
+	statePath := flag.String("state", "disk_health.state.json",
+		"趋势状态文件路径（相对工作目录；读写均 best-effort）")
+	smartTimeout := flag.Duration("smart-timeout", 8*time.Second,
+		"单设备 SMART 读取超时（USB 桥接卡死不得拖垮整轮）")
+	flag.Parse()
+
+	setWorkingDir()
+
+	// 能力声明：握手帧携带（与 manifest 同口径）。
+	sdk.DeclarePluginCapabilities(pluginCapability())
+
+	ctx, cancel := signalContext()
+	defer cancel()
+	res := collectAll(ctx, *lookback, *statePath, *smartTimeout)
+
+	groups := buildGroups(&res)
+	data := &agent.MetricsData{
+		TsNs:   uint64(nowUnixNano()),
+		Groups: groups,
+	}
+	if err := sdk.PushMetricsData(PluginName, PluginVersion, map[string]string{}, data); err != nil {
+		fmt.Fprintf(os.Stderr, "push metric data failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// collectAll 执行一轮完整采集（枚举磁盘 → SMART → kmsg 兜底 → 风险
+// 评估 → 趋势状态）。
+func collectAll(ctx context.Context, lookback time.Duration, statePath string, smartTimeout time.Duration) CollectResult {
+	var res CollectResult
+
+	// 趋势状态：首跑（文件不存在）= 可建基线；损坏 = 本轮无趋势并附注。
+	prev, stateErr := loadState(statePath)
+	// 首跑（文件不存在）也算可建基线：本轮结束后落盘，下轮起有趋势。
+	res.StateOK = stateErr == nil || os.IsNotExist(stateErr)
+	if stateErr != nil && !os.IsNotExist(stateErr) {
+		res.Note = "趋势状态文件不可读（本轮无趋势判定）: " + firstLine(stateErr.Error())
+	}
+
+	// kmsg 兜底扫描（时间下界用 /proc/uptime 换算；不可读则退化为全缓冲
+	// 计数并显式标注——宁可多计也不漏）。
+	var cutoff int64
+	if up, err := uptimeSeconds(); err == nil {
+		if c := (up - lookback.Seconds()) * 1e6; c > 0 {
+			cutoff = int64(c)
+		}
+	} else if res.Note == "" {
+		res.Note = "/proc/uptime 不可读，kmsg 按全缓冲计数"
+	}
+	res.Kmsg = scanKmsg(cutoff)
+
+	// 枚举候选整盘。
+	disks, diskErr := listCandidateDisks()
+	if diskErr != nil {
+		disks = nil
+	}
+	sc := newSmartCollector()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	newState := stateFile{Devices: map[string]devState{}}
+	var smartOK int
+	var smartErrs []string
+	for _, dev := range disks {
+		var sd *SMARTData
+		var reason string
+		if sc.smartctl != "" || sc.nvme != "" {
+			cctx, cancel := context.WithTimeout(ctx, smartTimeout)
+			sd, reason = sc.collect(cctx, dev)
+			cancel()
+		} else {
+			reason = "smartctl/nvme-cli 均不在 PATH"
+		}
+		if sd != nil {
+			smartOK++
+		} else {
+			smartErrs = append(smartErrs, dev+": "+reason)
+		}
+
+		var pv *devState
+		if res.StateOK {
+			if s, ok := prev.Devices[dev]; ok {
+				pv = &s
+			}
+		}
+		v := assessDevice(assessInput{
+			Dev:           dev,
+			SMART:         sd,
+			SMARTErr:      reason,
+			KmsgErrors:    kmsgErrorsForDisk(res.Kmsg, dev),
+			KmsgAvailable: res.Kmsg.Available,
+			Prev:          pv,
+			StateOK:       res.StateOK,
+		})
+		if sd != nil && res.StateOK {
+			newState.Devices[dev] = nextState(sd, now)
+		}
+		res.Devices = append(res.Devices, DeviceResult{
+			Dev:        dev,
+			SMART:      sd,
+			SMARTErr:   reason,
+			Level:      v.Level,
+			Reason:     v.Reason,
+			KmsgErrors: kmsgErrorsForDisk(res.Kmsg, dev),
+		})
+	}
+
+	// 采集覆盖度：主来源 = SMART；不可达时 kmsg 兜底；双不可用 unsupported。
+	switch {
+	case diskErr != nil && !res.Kmsg.Available:
+		res.Mode, res.Status = "unsupported", "unsupported"
+		res.Reason = "枚举 /sys/block 失败（" + firstLine(diskErr.Error()) +
+			"）且 /dev/kmsg 不可读（" + res.Kmsg.Reason + "）"
+	case diskErr != nil:
+		res.Mode, res.Status = "kmsg", "degraded"
+		res.Reason = "枚举 /sys/block 失败（" + firstLine(diskErr.Error()) + "），仅 kmsg 兜底"
+	case smartOK > 0:
+		res.Mode, res.Status = "smart", "ok"
+		if !res.Kmsg.Available {
+			res.Note = joinNote(res.Note, "kmsg 兜底不可用（主来源健康，不降级）: "+res.Kmsg.Reason)
+		}
+	case res.Kmsg.Available:
+		res.Mode, res.Status = "kmsg", "degraded"
+		res.Reason = "SMART 不可达（smartctl/nvme-cli 缺失或全部设备读取失败）: " +
+			strings.Join(smartErrs, "; ")
+	default:
+		res.Mode, res.Status = "unsupported", "unsupported"
+		res.Reason = "SMART 不可达（" + strings.Join(smartErrs, "; ") +
+			"）且 /dev/kmsg 不可读（" + res.Kmsg.Reason + "）"
+	}
+	if diskErr != nil && res.Mode == "smart" {
+		res.Note = joinNote(res.Note, "枚举 /sys/block 部分失败: "+firstLine(diskErr.Error()))
+	}
+	if len(disks) == 0 && diskErr == nil {
+		res.Note = joinNote(res.Note, "未发现候选磁盘（/sys/block 无 sd/vd/nvme 等整盘）")
+	}
+
+	// 趋势状态落盘（best-effort；有 SMART 数据才更新基线）。
+	if res.StateOK && len(newState.Devices) > 0 {
+		if err := saveState(statePath, newState); err != nil {
+			res.Note = joinNote(res.Note, "趋势状态写入失败: "+firstLine(err.Error()))
+		}
+	}
+	return res
+}
+
+// kmsgErrorsForDisk 把 kmsg 的按设备计数归到整盘（分区名 sda1 / nvme0n1p2
+// 归到整盘 sda / nvme0n1；识别不了的留在全局）。
+func kmsgErrorsForDisk(scan KmsgScan, disk string) int64 {
+	var sum int64
+	for name, n := range scan.ByDev {
+		if name == disk || isPartitionOf(name, disk) {
+			sum += n
+		}
+	}
+	return sum
+}
+
+// isPartitionOf 判断 kmsg 设备名是否为整盘的分区：
+// sda1→sda（余缀以数字开头）、nvme0n1p2 / mmcblk0p1→（余缀 p+数字）。
+func isPartitionOf(name, disk string) bool {
+	if !strings.HasPrefix(name, disk) || len(name) <= len(disk) {
+		return false
+	}
+	rest := name[len(disk):]
+	if isDigit(rest[0]) {
+		return true
+	}
+	return rest[0] == 'p' && len(rest) > 1 && isDigit(rest[1])
+}
+
+func joinNote(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + "; " + b
+}
+
+func nowUnixNano() int64 { return time.Now().UnixNano() }
+
+// signalContext 返回 SIGINT/SIGTERM 取消的上下文（本轮采集被中断时
+// 让 smartctl 子进程一并退出）。
+func signalContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-ch
+		cancel()
+	}()
+	return ctx, cancel
+}

@@ -14,7 +14,8 @@
 # REGISTER / HEARTBEAT / PLUGIN_DATA 三类标记在超时窗口内全部出现。
 #
 # 用法: compat-smoke.sh   （挂载约定见 compat-matrix.sh）
-#   /smoke/scripts  ro —— 仓库 scripts/（install.sh、manage-agent.service、本脚本）
+#   /smoke/ci       ro —— 仓库 scripts/ci/（本脚本）
+#   /smoke/scripts  ro —— 仓库 scripts/（install.sh、manage-agent.service）
 #   /smoke/bin      ro —— 预编译二进制（manage-agent、os_monitor、stub-control-plane）
 #   /smoke/work     rw —— 冒烟载荷（config、插件配置）与产物（marks、日志）
 set -uo pipefail
@@ -65,6 +66,12 @@ exit 0
 SHIM
 chmod +x /smoke-shim/systemctl
 export PATH="/smoke-shim:$PATH"
+
+# 最小镜像（rockylinux / openeuler / opencloudos）连 /etc/systemd/system 都没有，
+# install.sh 会把 service 单元 cp 进去（set -e 即红）；ubuntu/debian 自带该目录，
+# 所以此前只有这三条腿红。容器内没有 systemd，目录同样显式补齐，让 cp 落到
+# 被 shim 接管的路径——不改 install.sh（真机上 systemd 必然存在）。
+mkdir -p /etc/systemd/system
 
 log "running install.sh"
 bash "$SCRIPTS/install.sh" > "$WORK/install.log" 2>&1 || {

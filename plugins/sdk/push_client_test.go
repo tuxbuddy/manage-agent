@@ -150,9 +150,11 @@ func TestClient_ReconnectAfterAgentRestart(t *testing.T) {
 					conn.Close()
 					return
 				}
-				frames <- strings.TrimRight(string(nameBuf), "\x00") + "|" + string(data)
-				// 读完一帧立刻断开：下一次推送必须触发自动重连。
+				// 竞态修复：先断开再发布——客户端收到 frame1 时连接已确定关闭，
+				// 下一次写必然 EPIPE 触发重连；原顺序（先发布后 Close）下，客户端的
+				// 第二次写可能在 Close 前落地，帧永久丢失并挂死在 <-frames（CI 600s 超时）。
 				conn.Close()
+				frames <- strings.TrimRight(string(nameBuf), "\x00") + "|" + string(data)
 			}()
 		}
 	}()
@@ -181,7 +183,13 @@ func TestClient_ReconnectAfterAgentRestart(t *testing.T) {
 	if lastErr != nil {
 		t.Fatalf("push after disconnect: %v", lastErr)
 	}
-	if got := <-frames; got != "plg|after-restart" {
+	var got string
+	select {
+	case got = <-frames:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("second frame not received within 5s (accepts=%d)", atomic.LoadInt32(&acceptCount))
+	}
+	if got != "plg|after-restart" {
 		t.Fatalf("frame = %q", got)
 	}
 	if atomic.LoadInt32(&acceptCount) < 2 {

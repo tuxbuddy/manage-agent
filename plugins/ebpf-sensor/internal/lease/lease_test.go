@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -233,8 +234,115 @@ func TestTempFileNoResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if e.Name() != "probe.lease" {
+		// 允许租约本体与跨进程 flock 锁文件；写入临时文件不得残留。
+		if e.Name() != "probe.lease" && e.Name() != "probe.lease.lock" {
 			t.Fatalf("临时文件残留: %s", e.Name())
 		}
+	}
+}
+
+// ---- #49：starttime 身份校验（PID 复用）----
+
+// TestPIDReuseStarttimeMismatch 核心用例：pid 被内核复用给无关进程后，
+// kill(pid,0) 仍报存活，但 starttime 与租约记录不一致 → 判死、可回收。
+func TestPIDReuseStarttimeMismatch(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	m, path := newTestManager(t, func() time.Time { return now }, func(int) bool { return true })
+	// 注入 starttime：初始与租约一致，随后「复用」为另一个值。
+	ticks := uint64(4242)
+	m.starttime = func(int) (uint64, bool) { return ticks, true }
+
+	if _, err := m.Acquire("someone-else", 100, []string{"x"}, time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	// starttime 一致：有效持有。
+	if st := m.Inspect(); !st.Held || st.Degraded {
+		t.Fatalf("starttime 一致应为有效持有: %+v", st)
+	}
+
+	// PID 被复用：同 pid 存活但 starttime 变化 → 判死。
+	ticks = 9999
+	st := m.Inspect()
+	if st.Held {
+		t.Fatalf("starttime 不一致（PID 复用）不应视为持有: %+v", st)
+	}
+	if !st.Occupied || !strings.Contains(st.Reason, "reused") {
+		t.Fatalf("应标记为 PID 复用可回收: %+v", st)
+	}
+	// 可被其他 owner 立即回收（无需等过期）。
+	if _, err := m.Acquire(OwnerSensor, 200, []string{"sched"}, time.Minute, 0); err != nil {
+		t.Fatalf("PID 复用的租约应可回收: %v", err)
+	}
+	// 回收后新租约记录新持有者的 starttime。
+	var l Lease
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &l); err != nil {
+		t.Fatal(err)
+	}
+	if l.StartTime != 9999 {
+		t.Fatalf("新租约应记录当前 starttime: %+v", l)
+	}
+}
+
+// TestStarttimeMissingDegraded 向后兼容：旧格式租约无 starttime →
+// 退化为仅 pid 判定，仍有效但状态标记 degraded。
+func TestStarttimeMissingDegraded(t *testing.T) {
+	m, path := newTestManager(t, func() time.Time { return time.Unix(1700000000, 0) }, func(int) bool { return true })
+	m.starttime = func(int) (uint64, bool) { return 7, true }
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 旧格式：无 starttime 字段。
+	old := `{"owner":"legacy-writer","pid":100,"probes":["sched"],"budget_bytes":0,` +
+		`"acquired_at":"2026-01-01T00:00:00Z","expires_at":"2999-01-01T00:00:00Z"}`
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := m.Inspect()
+	if !st.Held {
+		t.Fatalf("旧格式租约应仍有效（仅 pid 判定）: %+v", st)
+	}
+	if !st.Degraded {
+		t.Fatalf("缺少 starttime 应标记 degraded: %+v", st)
+	}
+	if !strings.Contains(st.Reason, "no starttime") {
+		t.Fatalf("原因应说明无 starttime: %q", st.Reason)
+	}
+}
+
+// TestStarttimeUnreadableDegraded 保守口径：starttime 读取不可用
+// （非 Linux / hidepid 权限）时按仅 pid 判定并降级，不误判死亡。
+func TestStarttimeUnreadableDegraded(t *testing.T) {
+	m, _ := newTestManager(t, func() time.Time { return time.Unix(1700000000, 0) }, func(int) bool { return true })
+	m.starttime = func(int) (uint64, bool) { return 0, false } // /proc 不可读
+	if _, err := m.Acquire(OwnerSensor, 100, []string{"sched"}, time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	st := m.Inspect()
+	if !st.Held {
+		t.Fatalf("starttime 不可读应保守判活: %+v", st)
+	}
+	if !st.Degraded {
+		t.Fatalf("starttime 不可读应标记 degraded: %+v", st)
+	}
+}
+
+// TestRenewRefusedOnPIDReuse 续约同样校验 starttime：pid 被复用后
+// 冒名者（同 owner 同 pid 的残留租约）不能续约。
+func TestRenewRefusedOnPIDReuse(t *testing.T) {
+	clock := time.Unix(1700000000, 0)
+	m, _ := newTestManager(t, func() time.Time { return clock }, func(int) bool { return true })
+	ticks := uint64(100)
+	m.starttime = func(int) (uint64, bool) { return ticks, true }
+	if _, err := m.Acquire(OwnerSensor, 100, []string{"sched"}, time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	// PID 复用：starttime 变化 → 续约拒绝。
+	ticks = 200
+	if _, err := m.Renew(OwnerSensor, 100, time.Minute); err == nil {
+		t.Fatal("starttime 不一致（PID 复用）时续约应被拒绝")
 	}
 }

@@ -1,10 +1,12 @@
 package offcpu
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 )
 
 // ---- Top-K ----
@@ -116,4 +118,172 @@ func mustTime(t *testing.T, s string) time.Time {
 		t.Fatalf("parse %s: %v", s, err)
 	}
 	return tm
+}
+
+// ---- 内核阻塞栈符号化 ----
+
+const stackKallsymsFixture = `
+ffffffff81000000 T _text
+ffffffff81001000 T do_idle
+ffffffff81002000 T schedule
+ffffffff81003000 T io_schedule
+ffffffff81004000 T wait_on_page_bit
+`
+
+type ksymSource string
+
+func (s ksymSource) ReadAll() ([]byte, error) { return []byte(s), nil }
+
+func TestFoldKernelStack(t *testing.T) {
+	tbl := ksym.NewSource(ksymSource(stackKallsymsFixture))
+	// 栈图 ips[0] = 最内层帧（io_schedule → wait_on_page_bit 调用方向相反，
+	// 此处按「叶子在前」构造），期望输出根在前（flamegraph folded 约定）。
+	ips := []uint64{
+		0xffffffff81003040, // io_schedule+0x40（叶子）
+		0xffffffff81004010, // wait_on_page_bit+0x10
+		0xffffffff81002008, // schedule+0x8
+		0,                  // 栈尾
+		0xffffffff81001000, // 不应被读取
+	}
+	got := foldKernelStack(tbl, ips)
+	want := "do_idle_placeholder" // 占位，下行断言
+	_ = want
+	want = "schedule+0x8;wait_on_page_bit+0x10;io_schedule+0x40"
+	if got != want {
+		t.Fatalf("foldKernelStack = %q, want %q", got, want)
+	}
+	// 不可解析地址回退十六进制（不伪造符号）。
+	// 低于全部符号的地址回退十六进制（符号表最小地址之下）。
+	got2 := foldKernelStack(tbl, []uint64{0x1000, 0xffffffff81002000})
+	if got2 != "schedule;0x1000" {
+		t.Fatalf("hex 回退 = %q", got2)
+	}
+	if got3 := foldKernelStack(tbl, nil); got3 != "(no stack)" {
+		t.Fatalf("空栈 = %q", got3)
+	}
+	// 相邻同帧合并（tracepoint 入口帧重复的常见情况）。
+	got4 := foldKernelStack(tbl, []uint64{0xffffffff81002000, 0xffffffff81002000, 0xffffffff81001000})
+	if got4 != "do_idle;schedule" {
+		t.Fatalf("相邻同帧应合并 = %q", got4)
+	}
+}
+
+func TestWaitClassName(t *testing.T) {
+	cases := map[uint32]string{
+		0: "unclassified", 1: "interruptible", 2: "uninterruptible",
+		3: "killable", 4: "frozen", 5: "stopped", 6: "other",
+	}
+	for id, name := range cases {
+		if waitClassName(id) != name {
+			t.Errorf("waitClassName(%d) = %q, want %q", id, waitClassName(id), name)
+		}
+	}
+	if waitClassName(99) != "unclassified" {
+		t.Fatal("越界等待类应回退 unclassified（不臆造）")
+	}
+}
+
+// ---- 阻塞栈 Top-K ----
+
+func TestTopStacks(t *testing.T) {
+	all := []stackAgg{
+		{PID: 1, Stack: "a;b", TotalNS: 100},
+		{PID: 2, Stack: "c;d", TotalNS: 900},
+		{PID: 3, Stack: "e;f", TotalNS: 300},
+	}
+	top := topStacks(all, 2)
+	if len(top) != 2 || top[0].PID != 2 || top[1].PID != 3 {
+		t.Fatalf("topStacks = %+v", top)
+	}
+	// 不足 k 全量返回（原序）。
+	if got := topStacks(all[:1], 5); len(got) != 1 {
+		t.Fatalf("不足 k 应全量: %+v", got)
+	}
+	if got := topStacks(all, 0); len(got) != 3 {
+		t.Fatalf("k<=0 应原样返回: %+v", got)
+	}
+}
+
+// ---- offcpu.stacks 发射形态 ----
+
+func TestEmitStacks(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{em: em, interval: defaultInterval, threshold: defaultThreshold,
+		agentID: "node-1", reclaimActive: true}
+
+	w := newWindow()
+	w.WindowStart = mustTime(t, "2026-12-13T00:00:00Z")
+	w.WindowEnd = mustTime(t, "2026-12-13T00:00:15Z")
+	w.StackOK = 42
+	w.StackErr = 2
+	w.Stacks = []stackAgg{
+		{PID: 7, Comm: "postgres", WaitClass: 2, Count: 5, TotalNS: 500000000,
+			MaxNS: 200000000, Stack: "schedule;io_schedule"},
+		{PID: 8, Comm: "nginx", WaitClass: 1, Count: 9, TotalNS: 900000000,
+			MaxNS: 300000000, Stack: "schedule;pipe_read"},
+	}
+	p.emit(w)
+
+	var stacksRec map[string]any
+	for _, r := range em.records {
+		if r["record"] == "offcpu.stacks" {
+			stacksRec = r
+		}
+	}
+	if stacksRec == nil {
+		t.Fatalf("应发 offcpu.stacks: %v", em.records)
+	}
+	// 验收 3 口径：artifact_ref / 制品字节数 / 实际窗口时长 / 丢失计数。
+	for _, f := range []string{"artifact_ref", "artifact_bytes", "window_s", "stack_loss", "stack_captured"} {
+		if _, ok := stacksRec[f]; !ok {
+			t.Fatalf("offcpu.stacks 缺少字段 %q: %v", f, stacksRec)
+		}
+	}
+	if stacksRec["stack_captured"] != uint64(42) || stacksRec["stack_loss"] != uint64(2) {
+		t.Fatalf("栈计数错误: %v", stacksRec)
+	}
+	if stacksRec["reclaim_note"] == "" || stacksRec["reclaim_note"] == nil {
+		t.Fatal("reclaim_note 必须如实标注归因边界")
+	}
+	// Top-K 按 total_ns 降序（nginx 900ms 在前），并截断到 stackTopK。
+	entries := stacksRec["stacks"].([]map[string]any)
+	if len(entries) != 2 || entries[0]["comm"] != "nginx" || entries[1]["comm"] != "postgres" {
+		t.Fatalf("stacks 条目错误: %+v", entries)
+	}
+	if entries[0]["wait_class"] != "interruptible" || entries[1]["wait_class"] != "uninterruptible" {
+		t.Fatalf("wait_class 分级错误: %+v", entries)
+	}
+	if entries[0]["stack"] != "schedule;pipe_read" {
+		t.Fatalf("stack 字段错误: %+v", entries[0])
+	}
+	folded := stacksRec["folded"].(string)
+	if !strings.Contains(folded, "nginx;schedule;pipe_read 9\n") {
+		t.Fatalf("folded 文本错误: %q", folded)
+	}
+	if stacksRec["artifact_bytes"].(int) != len(folded) {
+		t.Fatalf("artifact_bytes 应等于 folded 字节数")
+	}
+}
+
+func TestEmitStatsWaitClasses(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{em: em, interval: defaultInterval, threshold: defaultThreshold, agentID: "n"}
+	w := newWindow()
+	w.WaitNs[1] = 1000
+	w.WaitCnt[1] = 3
+	w.WaitNs[2] = 2000
+	w.WaitCnt[2] = 4
+	p.emit(w)
+	stats := em.records[0]
+	wn := stats["wait_ns"].(map[string]uint64)
+	wc := stats["wait_count"].(map[string]uint64)
+	if wn["interruptible"] != 1000 || wn["uninterruptible"] != 2000 {
+		t.Fatalf("wait_ns 错误: %v", wn)
+	}
+	if wc["interruptible"] != 3 || wc["uninterruptible"] != 4 {
+		t.Fatalf("wait_count 错误: %v", wc)
+	}
+	if _, ok := stats["stack_capture_enabled"]; !ok {
+		t.Fatal("stats 应标注 stack_capture_enabled")
+	}
 }

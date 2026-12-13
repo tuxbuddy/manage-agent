@@ -42,10 +42,12 @@ type EventKind struct {
 
 // EventKinds 是共享的 kind 命名表（顺序与 system-monitor 侧一致）。
 // 首批四类 + P1 扩展（VFS/页缓存、直接内存回收、内核丢包定位、中断/软中断/唤醒，
-// 对应 #21/#22/#23），与 system-monitor 契约仓同批扩展。
+// 对应 #21/#22/#23），与 system-monitor 契约仓同批扩展；
+// blockio.error 为 #44 坏盘预警扩展（出现即告警的错误计数，非窗口归一化）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
+	{Kind: "blockio.error", Unit: "count", Description: "块 I/O 错误"},
 	{Kind: "net.tcp_retrans", Unit: "count", Description: "TCP 重传次数"},
 	{Kind: "memory.oom", Unit: "count", Description: "OOM 事件次数"},
 	{Kind: "vfs.read", Unit: "microseconds", Description: "VFS 读延迟"},

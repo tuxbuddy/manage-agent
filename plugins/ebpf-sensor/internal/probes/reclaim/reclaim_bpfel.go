@@ -59,19 +59,21 @@ type reclaimSkbCounters struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	reclaimMapDropDev         = "drop_dev"
-	reclaimMapDropIfindex     = "drop_ifindex"
-	reclaimMapDropReason      = "drop_reason"
-	reclaimMapDropSite        = "drop_site"
-	reclaimMapReclaimCounters = "reclaim_counters"
-	reclaimMapReclaimHist     = "reclaim_hist"
-	reclaimMapReclaimProc     = "reclaim_proc"
-	reclaimMapReclaimStart    = "reclaim_start"
-	reclaimMapSkbCounters     = "skb_counters"
-	reclaimProgTpKfreeSkb     = "tp_kfree_skb"
-	reclaimProgTpKfreeSkbDev  = "tp_kfree_skb_dev"
-	reclaimProgTpReclaimBegin = "tp_reclaim_begin"
-	reclaimProgTpReclaimEnd   = "tp_reclaim_end"
+	reclaimMapDropDev              = "drop_dev"
+	reclaimMapDropIfindex          = "drop_ifindex"
+	reclaimMapDropReason           = "drop_reason"
+	reclaimMapDropSite             = "drop_site"
+	reclaimMapReclaimCounters      = "reclaim_counters"
+	reclaimMapReclaimHist          = "reclaim_hist"
+	reclaimMapReclaimProc          = "reclaim_proc"
+	reclaimMapReclaimStart         = "reclaim_start"
+	reclaimMapSkbCounters          = "skb_counters"
+	reclaimProgTpKfreeSkb          = "tp_kfree_skb"
+	reclaimProgTpKfreeSkbDev       = "tp_kfree_skb_dev"
+	reclaimProgTpKfreeSkbDevLegacy = "tp_kfree_skb_dev_legacy"
+	reclaimProgTpKfreeSkbLegacy    = "tp_kfree_skb_legacy"
+	reclaimProgTpReclaimBegin      = "tp_reclaim_begin"
+	reclaimProgTpReclaimEnd        = "tp_reclaim_end"
 )
 
 // loadReclaim returns the embedded CollectionSpec for reclaim.
@@ -116,10 +118,12 @@ type reclaimSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type reclaimProgramSpecs struct {
-	TpKfreeSkb     *ebpf.ProgramSpec `ebpf:"tp_kfree_skb"`
-	TpKfreeSkbDev  *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_dev"`
-	TpReclaimBegin *ebpf.ProgramSpec `ebpf:"tp_reclaim_begin"`
-	TpReclaimEnd   *ebpf.ProgramSpec `ebpf:"tp_reclaim_end"`
+	TpKfreeSkb          *ebpf.ProgramSpec `ebpf:"tp_kfree_skb"`
+	TpKfreeSkbDev       *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_dev"`
+	TpKfreeSkbDevLegacy *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_dev_legacy"`
+	TpKfreeSkbLegacy    *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_legacy"`
+	TpReclaimBegin      *ebpf.ProgramSpec `ebpf:"tp_reclaim_begin"`
+	TpReclaimEnd        *ebpf.ProgramSpec `ebpf:"tp_reclaim_end"`
 }
 
 // reclaimMapSpecs contains maps before they are loaded into the kernel.
@@ -198,16 +202,20 @@ type reclaimVariables struct {
 //
 // It can be passed to loadReclaimObjects or ebpf.CollectionSpec.LoadAndAssign.
 type reclaimPrograms struct {
-	TpKfreeSkb     *ebpf.Program `ebpf:"tp_kfree_skb"`
-	TpKfreeSkbDev  *ebpf.Program `ebpf:"tp_kfree_skb_dev"`
-	TpReclaimBegin *ebpf.Program `ebpf:"tp_reclaim_begin"`
-	TpReclaimEnd   *ebpf.Program `ebpf:"tp_reclaim_end"`
+	TpKfreeSkb          *ebpf.Program `ebpf:"tp_kfree_skb"`
+	TpKfreeSkbDev       *ebpf.Program `ebpf:"tp_kfree_skb_dev"`
+	TpKfreeSkbDevLegacy *ebpf.Program `ebpf:"tp_kfree_skb_dev_legacy"`
+	TpKfreeSkbLegacy    *ebpf.Program `ebpf:"tp_kfree_skb_legacy"`
+	TpReclaimBegin      *ebpf.Program `ebpf:"tp_reclaim_begin"`
+	TpReclaimEnd        *ebpf.Program `ebpf:"tp_reclaim_end"`
 }
 
 func (p *reclaimPrograms) Close() error {
 	return _ReclaimClose(
 		p.TpKfreeSkb,
 		p.TpKfreeSkbDev,
+		p.TpKfreeSkbDevLegacy,
+		p.TpKfreeSkbLegacy,
 		p.TpReclaimBegin,
 		p.TpReclaimEnd,
 	)

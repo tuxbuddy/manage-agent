@@ -13,6 +13,22 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type offcpuOffcpuAgg struct {
+	_       structs.HostLayout
+	Comm    [16]int8
+	Count   uint64
+	TotalNs uint64
+	MaxNs   uint64
+}
+
+type offcpuOffcpuAggKey struct {
+	_         structs.HostLayout
+	Pid       uint32
+	Stackid   int32
+	WaitClass uint32
+	Pad       uint32
+}
+
 type offcpuOffcpuCounters struct {
 	_         structs.HostLayout
 	SwitchOut uint64
@@ -21,6 +37,11 @@ type offcpuOffcpuCounters struct {
 	StartFull uint64
 	Counted   uint64
 	Preempt   uint64
+	StackOk   uint64
+	StackErr  uint64
+	AggFull   uint64
+	WaitNs    [7]uint64
+	WaitCnt   [7]uint64
 }
 
 type offcpuOffcpuHist struct {
@@ -36,14 +57,24 @@ type offcpuOffcpuProc struct {
 	MaxNs   uint64
 }
 
+type offcpuOffcpuStart struct {
+	_         structs.HostLayout
+	Ts        uint64
+	Stackid   int64
+	WaitClass uint32
+	Pad       uint32
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	offcpuMapOffcpuAgg      = "offcpu_agg"
 	offcpuMapOffcpuConfig   = "offcpu_config"
 	offcpuMapOffcpuCounters = "offcpu_counters"
 	offcpuMapOffcpuHist     = "offcpu_hist"
 	offcpuMapOffcpuProc     = "offcpu_proc"
+	offcpuMapOffcpuStacks   = "offcpu_stacks"
 	offcpuMapOffcpuStart    = "offcpu_start"
 	offcpuProgTpSwitch      = "tp_switch"
 )
@@ -97,10 +128,12 @@ type offcpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offcpuMapSpecs struct {
+	OffcpuAgg      *ebpf.MapSpec `ebpf:"offcpu_agg"`
 	OffcpuConfig   *ebpf.MapSpec `ebpf:"offcpu_config"`
 	OffcpuCounters *ebpf.MapSpec `ebpf:"offcpu_counters"`
 	OffcpuHist     *ebpf.MapSpec `ebpf:"offcpu_hist"`
 	OffcpuProc     *ebpf.MapSpec `ebpf:"offcpu_proc"`
+	OffcpuStacks   *ebpf.MapSpec `ebpf:"offcpu_stacks"`
 	OffcpuStart    *ebpf.MapSpec `ebpf:"offcpu_start"`
 }
 
@@ -130,19 +163,23 @@ func (o *offcpuObjects) Close() error {
 //
 // It can be passed to loadOffcpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offcpuMaps struct {
+	OffcpuAgg      *ebpf.Map `ebpf:"offcpu_agg"`
 	OffcpuConfig   *ebpf.Map `ebpf:"offcpu_config"`
 	OffcpuCounters *ebpf.Map `ebpf:"offcpu_counters"`
 	OffcpuHist     *ebpf.Map `ebpf:"offcpu_hist"`
 	OffcpuProc     *ebpf.Map `ebpf:"offcpu_proc"`
+	OffcpuStacks   *ebpf.Map `ebpf:"offcpu_stacks"`
 	OffcpuStart    *ebpf.Map `ebpf:"offcpu_start"`
 }
 
 func (m *offcpuMaps) Close() error {
 	return _OffcpuClose(
+		m.OffcpuAgg,
 		m.OffcpuConfig,
 		m.OffcpuCounters,
 		m.OffcpuHist,
 		m.OffcpuProc,
+		m.OffcpuStacks,
 		m.OffcpuStart,
 	)
 }

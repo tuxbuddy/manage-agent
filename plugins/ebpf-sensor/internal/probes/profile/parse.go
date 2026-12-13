@@ -2,8 +2,12 @@ package profile
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // perf 记录解析（可移植、可单测；perf_linux.go 调用）。
@@ -85,5 +89,41 @@ func hostByteOrder() binary.ByteOrder {
 		return binary.LittleEndian
 	default:
 		return binary.BigEndian
+	}
+}
+
+// ---- cgroup 过滤路径解析（-profile-cgroup；可移植、可单测） ----
+
+// resolveCgroupDir 把 -profile-cgroup 参数规范化为 cgroup 目录绝对路径：
+//   - 相对路径按 cgroup v2 统一层级 /sys/fs/cgroup 解析（挂载点不同的
+//     节点请传绝对路径）；
+//   - 已存在的目录原样返回；
+//   - 误传 cgroup 控制文件（.../cgroup）时取其所在目录——perf_event_open
+//     的 PERF_FLAG_PID_CGROUP 明确要求目录 fd（man perf_event_open）；
+//   - 其余情况（cgroupfs 未挂载、路径不存在/不是目录）返回以
+//     "cgroup filter unsupported" 开头的结构化错误，调用方不回退全机采样。
+func resolveCgroupDir(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", errors.New("cgroup filter unsupported: empty cgroup path")
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join("/sys/fs/cgroup", p)
+	}
+	p = filepath.Clean(p)
+	fi, err := os.Stat(p)
+	switch {
+	case err == nil && fi.IsDir():
+		return p, nil
+	case err == nil && filepath.Base(p) == "cgroup":
+		// 控制文件 → 所在 cgroup 目录。
+		return filepath.Dir(p), nil
+	case err == nil:
+		return "", fmt.Errorf("cgroup filter unsupported: %s is not a cgroup directory", p)
+	default:
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("cgroup filter unsupported: %s not found (cgroup fs unavailable or wrong path): %w", p, err)
+		}
+		return "", fmt.Errorf("cgroup filter unsupported: stat %s: %w", p, err)
 	}
 }

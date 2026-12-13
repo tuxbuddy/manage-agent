@@ -14,6 +14,13 @@
 //	 探针按能力探测结果自动降级；SIGINT/SIGTERM 触发全部 BPF 资源卸载。
 //
 //	-ttl > 0 时为诊断模式：探针到期自动卸载（#14 TTL 看门狗雏形）。
+//
+// 授权边界（manage-agent#16 验收 4）：-probe 是本机 root CLI，真正的
+// 「未授权拒绝 + 审计」主防线在调用层——manage-service 诊断任务审批 +
+// manage-agent 策略（internal/policy CheckAction）在下发/执行前裁决。本二进制
+// 侧提供可选的 -policy-file 本地闸门：指定后启动探针前先过
+// CheckAction("diagnosis.probe")，拒绝时以稳定的 DENIED_BY_LOCAL_POLICY
+// 语义发射 probe.status 审计记录并以退出码 3 拒绝执行（不加载任何 BPF）。
 package main
 
 import (
@@ -28,6 +35,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/cri"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
@@ -35,6 +44,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/fs"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/offcpu"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/oom"
@@ -50,14 +60,16 @@ const pluginVersion = "v0.2.0"
 
 func main() {
 	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
-	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile；all=全部），按行输出 JSON 事件")
+	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs；all=全部），按行输出 JSON 事件")
 	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
 	slowIO := flag.Duration("slow-io-threshold", 100*time.Millisecond, "慢 IO 事件阈值（blockio 探针）")
 	slowFsync := flag.Duration("slow-fsync-threshold", 100*time.Millisecond, "慢 fsync 阈值（vfs 探针）")
 	offcpuThreshold := flag.Duration("offcpu-threshold", 10*time.Millisecond, "Off-CPU 计入阈值（offcpu 探针）")
 	profileFreq := flag.Int("profile-freq", 99, "On-CPU 采样频率 Hz（白名单 19/49/99，profile 探针）")
 	profileDuration := flag.Duration("profile-duration", 60*time.Second, "On-CPU 采样时长（硬上限 300s，到期自动卸载）")
-	profilePID := flag.Int("profile-pid", -1, "On-CPU 采样目标 PID（-1 = 全机）")
+	profilePID := flag.Int("profile-pid", -1, "On-CPU 采样目标 PID（-1 = 全机；与 -profile-cgroup 互斥）")
+	profileCgroup := flag.String("profile-cgroup", "", "On-CPU 采样目标 cgroup 目录（cgroup v2 绝对路径或相对 /sys/fs/cgroup 的子路径；与 -profile-pid 互斥）")
+	policyFile := flag.String("policy-file", "", "节点本地策略 YAML（#29）；指定后 -probe 启动前执行 CheckAction(\"diagnosis.probe\")，拒绝时记录 DENIED_BY_LOCAL_POLICY 审计并以退出码 3 拒绝")
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
 	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
 	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
@@ -67,8 +79,20 @@ func main() {
 	case *doctor:
 		runDoctor(*detectTimeout)
 	case *probeList != "":
-		runProbes(*probeList, *interval, *slowIO, *slowFsync, *ttl, *mapBudget,
-			*offcpuThreshold, *profileDuration, *profileFreq, *profilePID)
+		runProbes(probeOptions{
+			list:            *probeList,
+			interval:        *interval,
+			slowIO:          *slowIO,
+			slowFsync:       *slowFsync,
+			ttl:             *ttl,
+			mapBudget:       *mapBudget,
+			offcpuThreshold: *offcpuThreshold,
+			profileDuration: *profileDuration,
+			profileFreq:     *profileFreq,
+			profilePID:      *profilePID,
+			profileCgroup:   *profileCgroup,
+			policyFile:      *policyFile,
+		})
 	default:
 		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
 		os.Exit(2)
@@ -112,12 +136,43 @@ func runDoctor(timeout time.Duration) {
 	// 避免宿主插件监控将「内核不兼容」误判为插件崩溃并反复重启。
 }
 
+// probeOptions 是 runProbes 的参数集合（探针选择、窗口、诊断与授权选项）。
+type probeOptions struct {
+	list            string
+	interval        time.Duration
+	slowIO          time.Duration
+	slowFsync       time.Duration
+	ttl             time.Duration
+	mapBudget       int64
+	offcpuThreshold time.Duration
+	profileDuration time.Duration
+	profileFreq     int
+	profilePID      int
+	profileCgroup   string
+	policyFile      string
+}
+
 // runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
-func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapBudget int64,
-	offcpuThreshold, profileDuration time.Duration, profileFreq, profilePID int) {
+func runProbes(opts probeOptions) {
+	list := opts.list
+	interval := opts.interval
+	slowIO := opts.slowIO
+	slowFsync := opts.slowFsync
+	ttl := opts.ttl
+	mapBudget := opts.mapBudget
+	offcpuThreshold := opts.offcpuThreshold
+	profileDuration := opts.profileDuration
+	profileFreq := opts.profileFreq
+	profilePID := opts.profilePID
+
 	names := parseProbeList(list)
 	if len(names) == 0 {
-		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile 或 all）\n", list)
+		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs 或 all）\n", list)
+		os.Exit(2)
+	}
+	// profile 过滤范围互斥（fail closed：非法组合直接拒绝，不静默取其一）。
+	if profilePID > 0 && opts.profileCgroup != "" {
+		fmt.Fprintln(os.Stderr, "-profile-pid 与 -profile-cgroup 互斥（perf 事件无法同时按任务与 cgroup 过滤）")
 		os.Exit(2)
 	}
 
@@ -131,6 +186,15 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 	}
 
 	em := emit.New(os.Stdout, "", probes.HostnameResourceID())
+
+	// #16 验收 4：可选节点本地策略闸门（-policy-file）。拒绝时记录
+	// DENIED_BY_LOCAL_POLICY 审计并退出——不提租约、不加载任何 BPF。
+	if opts.policyFile != "" {
+		if err := gateLocalPolicy(opts.policyFile, em, names); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(3)
+		}
+	}
 
 	// #14：RLIMIT_MEMLOCK 提升（老内核 ≤5.10 需要；≥5.11 由 CAP_BPF 管理，
 	// 失败不致命，如实记录）。SIGKILL 时内核自动回收本进程全部 BPF 资源。
@@ -224,6 +288,8 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 			run = append(run, sched.New(em, interval, probes.HostnameResourceID()))
 		case "blockio":
 			run = append(run, blockio.New(em, interval, slowIO, probes.HostnameResourceID()))
+		case "fs":
+			run = append(run, fs.New(em, interval, probes.HostnameResourceID()))
 		case "tcp":
 			run = append(run, tcp.New(em, interval, probes.HostnameResourceID()))
 		case "oom":
@@ -241,10 +307,14 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 			pb.SetContainerEnricher(resolver)
 			run = append(run, pb)
 		case "offcpu":
-			run = append(run, offcpu.New(em, interval, offcpuThreshold, probes.HostnameResourceID()))
+			pb := offcpu.New(em, interval, offcpuThreshold, probes.HostnameResourceID())
+			// direct-reclaim 归因提示：仅当 reclaim 探针同进程运行时标注可对照。
+			pb.SetReclaimActive(containsProbe(names, "reclaim"))
+			run = append(run, pb)
 		case "profile":
 			// On-CPU 火焰图：按需诊断（无 BPF 残留，时限到期自动卸载）。
-			run = append(run, profile.New(em, interval, profileFreq, profileDuration, profilePID, probes.HostnameResourceID()))
+			run = append(run, profile.New(em, interval, profileFreq, profileDuration,
+				profilePID, opts.profileCgroup, probes.HostnameResourceID()))
 		default:
 			// 其余探针随后续提交接入。
 		}
@@ -254,8 +324,8 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 		os.Exit(2)
 	}
 
-	opts := probes.Options{Interval: interval, TTL: ttl, Budget: budget.New(mapBudget)}
-	if err := probes.Run(ctx, run, rep, opts, em); err != nil {
+	runOpts := probes.Options{Interval: interval, TTL: ttl, Budget: budget.New(mapBudget)}
+	if err := probes.Run(ctx, run, rep, runOpts, em); err != nil {
 		fmt.Fprintf(os.Stderr, "probe run: %v\n", err)
 		os.Exit(1)
 	}
@@ -298,9 +368,67 @@ func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
 	return r, closeFn
 }
 
+// containsProbe 列表中是否含指定探针名。
+func containsProbe(names []string, want string) bool {
+	for _, n := range names {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
+
+// gateLocalPolicy 执行节点本地策略闸门（#16 验收 4 / #29 引擎）：
+//   - 读取 -policy-file 指定的 YAML（复用 config.Parse，缺失/损坏按
+//     fail-closed 语义——策略引擎对非法配置一律拒绝）；
+//   - CheckAction("diagnosis.probe") 裁决；拒绝时发射
+//     probe.status{phase:"denied"} 审计记录（reason 带稳定的
+//     DENIED_BY_LOCAL_POLICY 前缀）并返回错误，调用方以退出码 3 退出；
+//   - 放行时同样留一条 phase="policy-checked" 审计记录（谁在何时过了哪道闸）。
+//
+// 授权主防线仍在调用层（manage-service 审批 + manage-agent 策略）；本闸门是
+// 传感器进程内的最后一道本地裁决，二者不重复控制面语义。
+func gateLocalPolicy(path string, em *emit.Emitter, names []string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		msg := fmt.Sprintf("%s: read policy file: %s: %v", policy.RejectionPrefix, path, err)
+		auditPolicy(em, names, "denied", msg, "")
+		return errors.New(msg)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		msg := fmt.Sprintf("%s: parse policy file: %s: %v", policy.RejectionPrefix, path, err)
+		auditPolicy(em, names, "denied", msg, "")
+		return errors.New(msg)
+	}
+	eng := policy.New(cfg.Policy, nil) // log=nil → logx.Nop()，裁决语义不受影响
+	d := eng.CheckAction("diagnosis.probe")
+	if !d.Allowed {
+		msg := d.Message() // "DENIED_BY_LOCAL_POLICY: <reason>: <detail>"
+		auditPolicy(em, names, "denied", msg, eng.Version())
+		return errors.New(msg)
+	}
+	auditPolicy(em, names, "policy-checked", "", eng.Version())
+	return nil
+}
+
+// auditPolicy 发射策略闸门审计记录（传感器本地记录通道；调用层另有 agent 日志）。
+func auditPolicy(em *emit.Emitter, names []string, phase, reason, policyVersion string) {
+	fields := map[string]any{
+		"probe":          names,
+		"phase":          phase,
+		"action":         "diagnosis.probe",
+		"policy_version": policyVersion,
+	}
+	if reason != "" {
+		fields["reason"] = reason
+	}
+	_ = em.EmitSensorRecord("probe.status", fields)
+}
+
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。
 func parseProbeList(s string) []string {
-	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile"}
+	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile", "fs"}
 	parts := strings.Split(s, ",")
 	var out []string
 	seen := map[string]bool{}
