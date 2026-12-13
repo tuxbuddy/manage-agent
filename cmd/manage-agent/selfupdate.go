@@ -29,13 +29,10 @@ func startSelfUpdate(ctx context.Context, cfg *config.Config, configPath string,
 	applier *config.Applier, log logx.Logger) *selfupdate.Settings {
 	su := cfg.SelfUpdate
 
-	execPath, err := os.Executable()
+	execPath, err := resolveExecPath()
 	if err != nil {
 		log.Warn("self-update: cannot locate executable", logx.ErrKey, err)
 		return nil
-	}
-	if resolved, rerr := filepath.EvalSymlinks(execPath); rerr == nil {
-		execPath = resolved
 	}
 
 	dir := filepath.Join(cfg.DataDir, "selfupdate")
@@ -44,9 +41,7 @@ func startSelfUpdate(ctx context.Context, cfg *config.Config, configPath string,
 
 	// 容器形态：二进制来自镜像，替换容器可写层会在 Pod 重建后丢失，
 	// 因此不启这条通道（集群内节点的升级走镜像滚动）。
-	if reason := selfupdate.DetectContainerReason(selfupdate.OSFileSystem{}); reason != "" {
-		log.Info("self-update: container environment detected; upgrade must go through image rollout",
-			"reason", reason)
+	if selfUpdateContainerGate(selfupdate.OSFileSystem{}, journal, log) {
 		return nil
 	}
 
@@ -129,6 +124,23 @@ func startSelfUpdate(ctx context.Context, cfg *config.Config, configPath string,
 //
 // 只有显式登记的字段才会热生效；未登记的（如 manifest_url、keys_file）
 // 控制面回执是 PENDING_RESTART —— 这是仓内既定纪律，不谎称已生效。
+// selfUpdateContainerGate 是容器形态的入口闸门：命中时记一条 deferred 事件
+// （规格 §8.6 —— 跳过升级也必须留痕，否则运维看到的是「既没升也没原因」）
+// 并返回 true，调用方据此不启动自更新通道。
+func selfUpdateContainerGate(fs selfupdate.FileSystem, journal *selfupdate.Journal, log logx.Logger) bool {
+	reason := selfupdate.DetectContainerReason(fs)
+	if reason == "" {
+		return false
+	}
+	log.Info("self-update: container environment detected; upgrade must go through image rollout",
+		"reason", reason)
+	_ = journal.Append(selfupdate.Event{
+		Event:  selfupdate.EventDeferred,
+		Detail: "container environment (" + reason + "): upgrade must go through image rollout",
+	})
+	return true
+}
+
 func registerSelfUpdateHotFields(a *config.Applier, settings *selfupdate.Settings, log logx.Logger) {
 	if a == nil || settings == nil {
 		return

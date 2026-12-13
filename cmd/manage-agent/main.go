@@ -158,6 +158,18 @@ func run() error {
 		<-quit
 		selfUpdateCancel()
 	}()
+	// 启动期对账（issue #4 §7 的已知差距）：先结清旧两条升级通道（任务通道 /
+	// HTTP 运维通道）留下的 pending —— 任务通道的对账原本只挂在收到第一个
+	// 升级任务时，新版本启动即崩溃且此后收不到任务就没人来救。回滚发生时
+	// 磁盘已是旧版本，立即退出让 supervisor 用旧二进制重新拉起。
+	if execPath, rerr := resolveExecPath(); rerr != nil {
+		log.Warn("cannot locate executable for upgrade reconcile", logx.ErrKey, rerr)
+	} else if reconcileLegacyUpgrades(cfg, execPath, log) {
+		log.Error("legacy upgrade rolled back; exiting for supervisor restart")
+		agentlog.Sync()
+		os.Exit(0)
+	}
+
 	startSelfUpdate(selfUpdateCtx, cfg, *configPath, applier, log)
 
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。

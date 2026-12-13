@@ -104,8 +104,11 @@ signature_invalid | sha256_mismatch` 并写结构化日志；HTTP 通道回执
 
 ## 7. 已知差距
 
-- 任务通道的启动期对账由「首次升级任务」或 HTTP 通道的 ops 循环触发；
-  若新版本二进制启动即崩溃且不再收到任务，agent 侧无法自愈（需要
-  supervisor 侧的健康检查，或后续在 `cmd/manage-agent` 启动路径接入
-  `upgrade.ReconcilePending`）。
+- ~~任务通道的启动期对账由「首次升级任务」或 HTTP 通道的 ops 循环触发~~ **已补齐**：
+  `cmd/manage-agent/reconcile.go` 的 `reconcileLegacyUpgrades` 在进程启动早期
+  （配置加载后、任何对外服务之前）对账两条通道的状态目录 —— 任务通道
+  （二进制同目录）与 HTTP 运维通道（`<data_dir>/upgrade`）。回滚发生时立即
+  退出让 supervisor 用恢复后的旧版本重新拉起；pending 在退出前已标记
+  `rolled_back`，因此不会出现「每次启动都回滚一次」的循环。对账失败只记
+  日志、不挡启动（状态文件损坏时不阻塞 agent）。
 - 任务通道当前无版本号比较（以 md5 为幂等键），版本语义由控制面保证。
