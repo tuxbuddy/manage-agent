@@ -17,7 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cilium/ebpf"
+
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 )
 
@@ -36,6 +39,16 @@ type Options struct {
 	Interval time.Duration
 	// TTL > 0 时探针在 TTL 到期后自动卸载（看门狗计时，与控制面失联无关）。
 	TTL time.Duration
+	// Budget 非 nil 时按 map 内存预算核算每个探针（#14）：实现
+	// BudgetSpecProvider 的探针在 Start 前以未加载的 CollectionSpec 估算
+	// 占用，超预算的探针被拒绝启动并输出结构化 budget.status。
+	Budget *budget.Budget
+}
+
+// BudgetSpecProvider 是探针可选实现的预算核算接口：返回未加载的
+// CollectionSpec（bpf2go 生成的 load*() 即满足），供预算估算。
+type BudgetSpecProvider interface {
+	SpecForBudget() (*ebpf.CollectionSpec, error)
 }
 
 // NormalizedInterval 返回收敛后的采集窗口（15s~60s）。
@@ -127,6 +140,44 @@ func Run(ctx context.Context, list []Probe, rep features.Report, opts Options, e
 				"reason": dec.Reason,
 			})
 			continue
+		}
+		// #14：map 内存预算核算（实现 BudgetSpecProvider 的探针才参与）。
+		if opts.Budget != nil {
+			if provider, ok := p.(BudgetSpecProvider); ok {
+				spec, err := provider.SpecForBudget()
+				if err != nil {
+					_ = em.EmitSensorRecord("probe.status", map[string]any{
+						"probe":  p.Name(),
+						"phase":  "skipped",
+						"reason": "budget spec unavailable: " + err.Error(),
+					})
+					continue
+				}
+				est := budget.EstimateSpec(spec, 0)
+				if err := opts.Budget.Reserve(p.Name(), est); err != nil {
+					_ = em.EmitSensorRecord("probe.status", map[string]any{
+						"probe":  p.Name(),
+						"phase":  "skipped",
+						"reason": err.Error(),
+					})
+					_ = em.EmitSensorRecord("budget.status", map[string]any{
+						"phase":       "overload",
+						"probe":       p.Name(),
+						"estimate":    est,
+						"reserved":    opts.Budget.Used(),
+						"limit":       opts.Budget.Limit(),
+						"action":      "probe rejected (structured overload status)",
+					})
+					continue
+				}
+				_ = em.EmitSensorRecord("budget.status", map[string]any{
+					"phase":    "reserved",
+					"probe":    p.Name(),
+					"estimate": est,
+					"reserved": opts.Budget.Used(),
+					"limit":    opts.Budget.Limit(),
+				})
+			}
 		}
 		pctx, cancel := context.WithCancel(ctx)
 		sp := statusProbe{p: p, em: em}

@@ -17,7 +17,11 @@
 - [x] **#20（部分）共享特性位对齐**：`-doctor` 输出与 `probe-ownership.md` 同名的特性位表（`bpf_syscall/btf_core/tracepoint/kprobe/ringbuf/perfbuf/fentry/tracefs`，`btf→btf_core` 显式映射）；新增 `fentry`（试加载 `BPF_PROG_TYPE_TRACING`/fentry，需 BTF + ≥5.5）与 `tracefs`（挂载与 events 目录检查）两项探测，结论与 system-monitor `ebpf_doctor` 同口径。**未落地**：`/run/system-monitor-probe/probe.lease` 租约管理器（Acquire/Renew/Release）——留待与 system-monitor 联调时一并实现（见 #20 验收）。
 - [ ] #7 常驻 Daemon 插件生命周期
 - [ ] #8 遥测管道分级与批量上报
-- [ ] #14 BPF 资源预算/资源隔离完整实现（TTL 看门狗已随 `probes.Run` 落地：`-ttl` 到期自动卸载）
+- [x] **#14 BPF 资源预算 / TTL / 资源隔离（部分）**：`-map-budget`（默认 32MiB）sensor 级 map 内存预算——每个探针在加载前以未加载的 CollectionSpec 逐 map 估算（per-CPU 按 CPU 数放大，公式见 `internal/budget`），超限探针拒绝加载并输出结构化 `budget.status {phase: overload}` + `probe.status {phase: skipped}`；启动时尝试提升 `RLIMIT_MEMLOCK` 至无穷（≤5.10 内核需要；≥5.11 由 CAP_BPF 管理），结果如实记录 `budget.status`；TTL 看门狗已随 `probes.Run` 落地（`-ttl` 到期自动卸载，逐探针独立计时）；进程级隔离 = 独立插件子进程（SIGKILL 时内核自动回收其全部 BPF program/map）。**未落地**：开销自观测（bpf_prog run time / RSS 周期采集）与 cgroup 自动自纳管（见下）。
+
+### cgroup 隔离说明（#14）
+
+sensor 进程**不自动把自己写进 cgroup**（自纳管需要操作 `/sys/fs/cgroup`，与宿主 cgroup 拓扑/权限强耦合，误操作风险大于收益）。推荐部署形态：由宿主（systemd slice / containerd 容器 / agent 的 internal/cgroup 管理）把 `ebpf_sensor` 放入独立 cgroup，限制 CPU/Memory；sensor 自身只读取并上报当前 cgroup 路径（`budget.status.cgroup`，不可得时如实 `unknown`）。因 sensor 是独立进程，其持有的全部 BPF 资源在进程被 SIGKILL 时由内核自动回收，不会波及 manage-agent 主进程心跳。
 
 ## 事件输出（bpf-event/v1 契约）
 

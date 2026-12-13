@@ -94,6 +94,9 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
 
+// SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算）。
+func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadOom() }
+
 // Check 实现 probes.Probe：需要 bpf(2)、tracepoint 与 ringbuf；
 // BTF 只影响退出码路径（缺失时降级为仅计数，不阻断探针）。
 func (p *Probe) Check(rep features.Report) probes.Decision {

@@ -77,6 +77,9 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
 
+// SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算）。
+func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadSched() }
+
 // Check 实现 probes.Probe：本探针只需要 bpf(2) 可达与 tracepoint 程序可加载，
 // 不需要 BTF，也不需要事件传输通道。
 func (p *Probe) Check(rep features.Report) probes.Decision {

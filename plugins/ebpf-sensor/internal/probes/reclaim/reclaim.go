@@ -98,6 +98,10 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
 
+// SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算，
+// 使用未加载的 CollectionSpec 逐 map 估算）。
+func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadReclaim() }
+
 // Check 实现 probes.Probe：经典 tracepoint + map 聚合，无 BTF / 事件通道硬依赖。
 func (p *Probe) Check(rep features.Report) probes.Decision {
 	p.mu.Lock()

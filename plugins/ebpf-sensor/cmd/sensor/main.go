@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
@@ -49,6 +50,7 @@ func main() {
 	slowIO := flag.Duration("slow-io-threshold", 100*time.Millisecond, "慢 IO 事件阈值（blockio 探针）")
 	slowFsync := flag.Duration("slow-fsync-threshold", 100*time.Millisecond, "慢 fsync 阈值（vfs 探针）")
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
+	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
 	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
 	flag.Parse()
 
@@ -56,7 +58,7 @@ func main() {
 	case *doctor:
 		runDoctor(*detectTimeout)
 	case *probeList != "":
-		runProbes(*probeList, *interval, *slowIO, *slowFsync, *ttl)
+		runProbes(*probeList, *interval, *slowIO, *slowFsync, *ttl, *mapBudget)
 	default:
 		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
 		os.Exit(2)
@@ -99,7 +101,7 @@ func runDoctor(timeout time.Duration) {
 }
 
 // runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
-func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration) {
+func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapBudget int64) {
 	names := parseProbeList(list)
 	if len(names) == 0 {
 		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq 或 all）\n", list)
@@ -116,6 +118,22 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration) {
 	}
 
 	em := emit.New(os.Stdout, "", probes.HostnameResourceID())
+
+	// #14：RLIMIT_MEMLOCK 提升（老内核 ≤5.10 需要；≥5.11 由 CAP_BPF 管理，
+	// 失败不致命，如实记录）。SIGKILL 时内核自动回收本进程全部 BPF 资源。
+	ml, mlErr := budget.RaiseMemlock()
+	cgroupPath, cgErr := budget.CurrentCgroupPath()
+	_ = em.EmitSensorRecord("budget.status", map[string]any{
+		"phase":          "runner-started",
+		"map_budget":     mapBudget,
+		"memlock_before": ml.BeforeCur,
+		"memlock_after":  ml.AfterCur,
+		"memlock_raised": ml.Raised,
+		"memlock_error":  errString(mlErr),
+		"cgroup":         cgroupPath,
+		"cgroup_error":   errString(cgErr),
+	})
+
 	_ = em.EmitSensorRecord("probe.status", map[string]any{
 		"probe":    names,
 		"phase":    "runner-started",
@@ -151,11 +169,19 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration) {
 		os.Exit(2)
 	}
 
-	opts := probes.Options{Interval: interval, TTL: ttl}
+	opts := probes.Options{Interval: interval, TTL: ttl, Budget: budget.New(mapBudget)}
 	if err := probes.Run(ctx, run, rep, opts, em); err != nil {
 		fmt.Fprintf(os.Stderr, "probe run: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// errString 错误转字符串（nil → 空串），用于结构化记录。
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。

@@ -118,6 +118,9 @@ func New(em probes.Emitter, interval, slowFsync time.Duration, agentID string) *
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
 
+// SpecForBudget 实现 probes.BudgetSpecProvider（#14 map 内存预算核算）。
+func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadVfs() }
+
 // Check 实现 probes.Probe：经典 tracepoint + map 聚合，无 BTF / 事件通道依赖。
 func (p *Probe) Check(rep features.Report) probes.Decision {
 	var reasons []string
