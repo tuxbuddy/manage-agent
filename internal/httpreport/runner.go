@@ -63,7 +63,9 @@ func (g *identityGuard) id() uint64 {
 // 之后按间隔重复；命令拉取与仓库应用在独立 goroutine 中执行，
 // 不会阻塞心跳与退出响应。
 // pol 是节点本地策略引擎（manage-agent#29），nil = 不裁决。
-func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version string, log logx.Logger,
+// appCfg 是完整配置（#42 的 persistence 容量口径、#43 的 edge 离线自治
+// 从这里取）；nil 时相关节按零值/缺省处理。
+func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Config, dataDir, version string, log logx.Logger,
 	plugins PluginController, pol *policy.Engine,
 ) error {
 	cfg = preparePaths(cfg, dataDir)
@@ -289,7 +291,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered("auth failure") }, cfg, interval, log)
 	}()
 
-	pluginServer := startPluginSocket(runCtx, cfg, client, ids.id, dataDir, log)
+	pluginServer := startPluginSocket(runCtx, cfg, appCfg, client, ids.id, dataDir, log)
 	if pluginServer != nil {
 		defer pluginServer.Stop()
 	}
@@ -464,8 +466,9 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 // 旧 TCP 模式由 main.go 启动该 socket；HTTP 模式此前直接返回，导致
 // sysinfo_collector / os_monitor 等插件的数据被丢弃。
 // dataDir 用于插件遥测磁盘 spool（issue #8：events/artifacts 落盘补发）。
-func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, client *Client,
-	agentID func() uint64, dataDir string, log logx.Logger,
+// spool 容量/保留期/水位与补发限速取 persistence 节（#42/#43）。
+func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, appCfg *config.Config,
+	client *Client, agentID func() uint64, dataDir string, log logx.Logger,
 ) *dc.Server {
 	socket := strings.TrimSpace(cfg.PluginSocket)
 	if socket == "" {
@@ -480,9 +483,18 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, clien
 	if spoolDir == "" {
 		spoolDir = filepath.Join(dataDir, "telemetry", "spool")
 	}
+	var persist config.PersistenceConfig
+	if appCfg != nil {
+		persist = appCfg.Persistence
+	}
 	reporter := NewPluginReporter(ctx, client, agentID, log, TelemetryOptions{
-		SpoolDir:      spoolDir,
-		SpoolMaxBytes: cfg.TelemetrySpoolMaxMB << 20,
+		SpoolDir: spoolDir,
+		SpoolLimits: TelemetrySpoolLimits{
+			MaxBytes:         appCfg.TelemetrySpoolMaxBytes(),
+			MaxEntries:       persist.TelemetrySpool.MaxEntries,
+			RetainSec:        persist.TelemetrySpool.RetainSec,
+			WatermarkPercent: persist.WatermarkPercent,
+		},
 	})
 	// 遥测管道自监控接入本地指标面（拉取式：仅 scrape 时读快照）。
 	metrics.SetTelemetrySource(func() metrics.TelemetrySnapshot {

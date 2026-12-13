@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/oekit/logx"
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"google.golang.org/protobuf/proto"
 )
@@ -94,7 +100,7 @@ func TestClassifyTelemetry(t *testing.T) {
 // TestTelemetrySpool_FIFOAndRestart 验证 spool FIFO 顺序与「重启后继续补发」。
 func TestTelemetrySpool_FIFOAndRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
-	spool, err := newTelemetrySpool(dir, 0)
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{}, nil)
 	if err != nil {
 		t.Fatalf("new spool: %v", err)
 	}
@@ -112,7 +118,7 @@ func TestTelemetrySpool_FIFOAndRestart(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 	// 模拟进程重启：新实例打开同一目录，积压与顺序保留（原始字节不丢）。
-	reborn, err := newTelemetrySpool(dir, 0)
+	reborn, err := newTelemetrySpool(dir, TelemetrySpoolLimits{}, nil)
 	if err != nil {
 		t.Fatalf("reopen spool: %v", err)
 	}
@@ -130,7 +136,7 @@ func TestTelemetrySpool_FIFOAndRestart(t *testing.T) {
 func TestTelemetrySpool_CapEvictsOldest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
 	// 每条 ~300 字节，容量 1KB 只够 ~3 条。
-	spool, err := newTelemetrySpool(dir, 1024)
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{MaxBytes: 1024}, nil)
 	if err != nil {
 		t.Fatalf("new spool: %v", err)
 	}
@@ -297,4 +303,212 @@ func TestPluginReporterStatsDroppedCounters(t *testing.T) {
 		t.Fatalf("metrics queue_overflow counter missing: %+v", st.Dropped)
 	}
 	close(release)
+}
+
+// --- #42：telemetry spool 容量口径、淘汰计数、水位、保留期与降级 ---
+
+// TestTelemetrySpool_EvictedCounter 验证容量淘汰计入 evicted_total 并
+// 按层级细分（#42：驱逐有计数器随心跳上报）。
+func TestTelemetrySpool_EvictedCounter(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{MaxBytes: 1024}, nil)
+	if err != nil {
+		t.Fatalf("new spool: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := spool.push(tierEvents, bytes.Repeat([]byte{byte(i)}, 300), uint64(i)); err != nil {
+			t.Fatalf("push %d: %v", i, err)
+		}
+	}
+	_, _, evicted, byTier, _ := spool.snapshot()
+	if evicted == 0 {
+		t.Fatal("evicted should be > 0 after hitting cap")
+	}
+	if byTier[string(tierEvents)] != evicted {
+		t.Fatalf("evicted_by_tier = %v, want events=%d", byTier, evicted)
+	}
+	if evicted != byTier[string(tierEvents)] {
+		t.Fatalf("evicted total %d != events tier %d", evicted, byTier[string(tierEvents)])
+	}
+}
+
+// TestTelemetrySpool_Watermark 验证水位：用量达上限 80% 时 snapshot 的
+// watermark 置位并打 warn 日志（#42 水位告警）。
+func TestTelemetrySpool_Watermark(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	cap, log := newSpoolCaptureLogger()
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{MaxBytes: 1000}, log)
+	if err != nil {
+		t.Fatalf("new spool: %v", err)
+	}
+	// 700/1000 = 70% < 80%。
+	if err := spool.push(tierEvents, bytes.Repeat([]byte("x"), 700), 1); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if _, _, _, _, wm := spool.snapshot(); wm {
+		t.Fatal("watermark should be false at 70%")
+	}
+	// 700+300 = 1000/1000 → 触发淘汰后再算：先推 300 会淘汰 700 那条，
+	// 用量回到 300。改用两次 400：400 → 800(80%) 触发。
+	if err := spool.push(tierEvents, bytes.Repeat([]byte("y"), 100), 2); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	// 当前 800/1000 = 80% → watermark。
+	if _, _, _, _, wm := spool.snapshot(); !wm {
+		t.Fatal("watermark should be true at 80%")
+	}
+	if !cap.has("telemetry spool watermark reached") {
+		t.Fatal("watermark warn log missing")
+	}
+}
+
+// TestTelemetrySpool_RetentionSweep 验证保留期：超期文件在下一次 push
+// 前被清除并计入 evicted（#42 保留期口径）。
+func TestTelemetrySpool_RetentionSweep(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{RetainSec: 1}, nil)
+	if err != nil {
+		t.Fatalf("new spool: %v", err)
+	}
+	if err := spool.push(tierEvents, []byte("stale"), 1); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	// 拨回 2 小时前（文件名前缀即 unix 纳秒）。
+	files, _ := listSpoolFiles(spool.tierDir(tierEvents))
+	if len(files) != 1 {
+		t.Fatalf("files = %d, want 1", len(files))
+	}
+	backdateSpoolFile(t, files[0], -2*time.Hour)
+
+	if err := spool.push(tierEvents, []byte("fresh"), 2); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	files, _ = listSpoolFiles(spool.tierDir(tierEvents))
+	if len(files) != 1 {
+		t.Fatalf("files after sweep = %d, want 1", len(files))
+	}
+	_, _, evicted, _, _ := spool.snapshot()
+	if evicted != 1 {
+		t.Fatalf("evicted = %d, want 1 (retention)", evicted)
+	}
+}
+
+// TestTelemetrySpool_EntryCap 验证条数上限（max_entries，0=不限）。
+func TestTelemetrySpool_EntryCap(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	spool, err := newTelemetrySpool(dir, TelemetrySpoolLimits{MaxBytes: 1 << 20, MaxEntries: 3}, nil)
+	if err != nil {
+		t.Fatalf("new spool: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		if err := spool.push(tierEvents, []byte("entry"), uint64(i)); err != nil {
+			t.Fatalf("push %d: %v", i, err)
+		}
+	}
+	if _, entries, _, _, _ := spool.snapshot(); entries > 3 {
+		t.Fatalf("entries = %d, want <= 3", entries)
+	}
+}
+
+// TestPluginReporter_DegradedExplicit 验证目录不可创建时降级被显式
+// 上报：PersistenceStats 的 degraded=true 且随心跳字段带出（#42 验收：
+// 降级绝不静默）。
+func TestPluginReporter_DegradedExplicit(t *testing.T) {
+	// 用一个普通文件当父目录 → MkdirAll 必失败。
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	badDir := filepath.Join(blocker, "spool")
+
+	reporter := NewPluginReporter(context.Background(), nil, func() uint64 { return 7 }, logx.Nop(),
+		TelemetryOptions{SpoolDir: badDir})
+	t.Cleanup(func() { heartbeat.UnregisterStats(heartbeat.MechanismTelemetrySpool) })
+
+	st := reporter.PersistenceStats()
+	if st.Mechanism != heartbeat.MechanismTelemetrySpool {
+		t.Fatalf("mechanism = %q", st.Mechanism)
+	}
+	if !st.Degraded {
+		t.Fatal("degraded must be true when spool dir is uncreatable")
+	}
+	// 心跳载荷里能查到 degraded 状态。
+	fields := heartbeat.Fields()
+	raw, _ := json.Marshal(fields["persistence_stats"])
+	if !strings.Contains(string(raw), `"degraded":true`) {
+		t.Fatalf("heartbeat payload missing degraded=true: %s", raw)
+	}
+}
+
+// TestPluginReporter_SpoolStatsRegistered 验证正常构造时 telemetry_spool
+// 统计源注册且 limit 来自配置（#42 上限集中配置）。
+func TestPluginReporter_SpoolStatsRegistered(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	reporter := NewPluginReporter(context.Background(), nil, func() uint64 { return 7 }, logx.Nop(),
+		TelemetryOptions{
+			SpoolDir:   dir,
+			SpoolLimits: TelemetrySpoolLimits{MaxBytes: 4096, MaxEntries: 100, RetainSec: 60},
+		})
+	t.Cleanup(func() { heartbeat.UnregisterStats(heartbeat.MechanismTelemetrySpool) })
+
+	st := reporter.PersistenceStats()
+	if st.Degraded {
+		t.Fatal("degraded should be false with valid dir")
+	}
+	if st.LimitBytes != 4096 || st.LimitEntries != 100 || st.RetainSec != 60 {
+		t.Fatalf("limits = %+v", st)
+	}
+}
+
+// backdateSpoolFile 把 spool 文件的 mtime 与文件名时间戳拨回 delta。
+func backdateSpoolFile(t *testing.T, path string, delta time.Duration) {
+	t.Helper()
+	when := time.Now().Add(delta)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	base := filepath.Base(path)
+	// 名字形如 <ns>-<taskid>.payload，前缀即时间戳。
+	idx := strings.IndexByte(base, '-')
+	if idx <= 0 {
+		t.Fatalf("bad spool name: %s", base)
+	}
+	newName := fmt.Sprintf("%020d-%s", when.UnixNano(), base[idx+1:])
+	if err := os.Rename(path, filepath.Join(filepath.Dir(path), newName)); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+}
+
+// spoolCaptureHandler 把日志行收进内存（断言水位 warn 用）。
+type spoolCaptureHandler struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (h *spoolCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *spoolCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.lines = append(h.lines, r.Message)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *spoolCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *spoolCaptureHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *spoolCaptureHandler) has(substr string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, line := range h.lines {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func newSpoolCaptureLogger() (*spoolCaptureHandler, logx.Logger) {
+	h := &spoolCaptureHandler{}
+	return h, logx.NewSlogLogger("spool-test", logx.WithHandler(h), logx.WithLevel(logx.LevelWarn))
 }

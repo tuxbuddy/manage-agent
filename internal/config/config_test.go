@@ -4,7 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
+
+// yamlMarshal 是 Materialize 的等价物（测试内直接序列化当前配置）。
+func yamlMarshal(cfg *Config) ([]byte, error) {
+	return yaml.Marshal(cfg)
+}
 
 func TestAgentDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
@@ -129,5 +136,152 @@ func TestAgentDefaultConfig_TaskrunnerZero(t *testing.T) {
 	if cfg.Taskrunner.WorkDirCleanupIntervalSec != 0 {
 		t.Errorf("default Taskrunner.WorkDirCleanupIntervalSec = %d, want 0",
 			cfg.Taskrunner.WorkDirCleanupIntervalSec)
+	}
+}
+
+// TestDefaultConfig_Persistence 验证 #42 统一容量口径的缺省值：
+// ReportSpool 新增上限 10000 条 / 256MB、PendingQueue 保持历史 1000 条、
+// telemetrySpool 走 legacy 回落、水位阈值 80%、补发限速 20 条/秒。
+func TestDefaultConfig_Persistence(t *testing.T) {
+	cfg := DefaultConfig()
+	p := cfg.Persistence
+	if p.ReportSpool.MaxEntries != 10000 {
+		t.Errorf("ReportSpool.MaxEntries = %d, want 10000", p.ReportSpool.MaxEntries)
+	}
+	if p.ReportSpool.MaxBytes != 256<<20 {
+		t.Errorf("ReportSpool.MaxBytes = %d, want %d", p.ReportSpool.MaxBytes, 256<<20)
+	}
+	if p.ReportSpool.RetainSec != 0 {
+		t.Errorf("ReportSpool.RetainSec = %d, want 0 (不按时间淘汰)", p.ReportSpool.RetainSec)
+	}
+	if p.PendingQueue.MaxEntries != 1000 {
+		t.Errorf("PendingQueue.MaxEntries = %d, want 1000 (历史硬编码)", p.PendingQueue.MaxEntries)
+	}
+	if p.PendingQueue.RetainSec != 0 {
+		t.Errorf("PendingQueue.RetainSec = %d, want 0", p.PendingQueue.RetainSec)
+	}
+	if p.TelemetrySpool.MaxMB != 0 {
+		t.Errorf("TelemetrySpool.MaxMB = %d, want 0 (回落 legacy)", p.TelemetrySpool.MaxMB)
+	}
+	if p.WatermarkPercent != 80 {
+		t.Errorf("WatermarkPercent = %d, want 80", p.WatermarkPercent)
+	}
+	// 缺省回落链：persistence 未声明 → legacy → 256MB。
+	if got := cfg.TelemetrySpoolMaxMB(); got != 256 {
+		t.Errorf("TelemetrySpoolMaxMB() = %d, want 256", got)
+	}
+	if got := cfg.TelemetrySpoolMaxBytes(); got != 256<<20 {
+		t.Errorf("TelemetrySpoolMaxBytes() = %d, want %d", got, 256<<20)
+	}
+}
+
+// TestLoadConfig_Persistence 验证 YAML persistence 节的解析与优先级：
+// 显式声明的 max_mb 覆盖 legacy 字段；未声明时 legacy 生效。
+func TestLoadConfig_Persistence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := `
+gateway_addrs: ["127.0.0.1:8989"]
+persistence:
+  report_spool:
+    max_entries: 500
+    max_bytes: 1048576
+    retain_sec: 3600
+  pending_queue:
+    max_entries: 200
+    retain_sec: 600
+  telemetry_spool:
+    max_mb: 64
+    max_entries: 5000
+    retain_sec: 86400
+  watermark_percent: 90
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p := cfg.Persistence
+	if p.ReportSpool.MaxEntries != 500 || p.ReportSpool.MaxBytes != 1048576 || p.ReportSpool.RetainSec != 3600 {
+		t.Errorf("ReportSpool = %+v", p.ReportSpool)
+	}
+	if p.PendingQueue.MaxEntries != 200 || p.PendingQueue.RetainSec != 600 {
+		t.Errorf("PendingQueue = %+v", p.PendingQueue)
+	}
+	if p.TelemetrySpool.MaxMB != 64 || p.TelemetrySpool.MaxEntries != 5000 ||
+		p.TelemetrySpool.RetainSec != 86400 {
+		t.Errorf("TelemetrySpool = %+v", p.TelemetrySpool)
+	}
+	if p.WatermarkPercent != 90 {
+		t.Errorf("WatermarkPercent = %d, want 90", p.WatermarkPercent)
+	}
+	// 显式 persistence.max_mb 优先于 legacy 字段。
+	cfg.ControlPlane.TelemetrySpoolMaxMB = 128
+	if got := cfg.TelemetrySpoolMaxMB(); got != 64 {
+		t.Errorf("TelemetrySpoolMaxMB() = %d, want 64 (persistence 优先)", got)
+	}
+}
+
+// TestTelemetrySpoolMaxMB_LegacyFallback 验证 legacy 字段的回落语义
+// （旧配置零改动继续生效）。
+func TestTelemetrySpoolMaxMB_LegacyFallback(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ControlPlane.TelemetrySpoolMaxMB = 128
+	if got := cfg.TelemetrySpoolMaxMB(); got != 128 {
+		t.Errorf("legacy fallback = %d, want 128", got)
+	}
+	// persistence 显式声明覆盖 legacy。
+	cfg.Persistence.TelemetrySpool.MaxMB = 32
+	if got := cfg.TelemetrySpoolMaxMB(); got != 32 {
+		t.Errorf("persistence override = %d, want 32", got)
+	}
+	// nil receiver 安全。
+	var nilCfg *Config
+	if got := nilCfg.TelemetrySpoolMaxMB(); got != 256 {
+		t.Errorf("nil receiver = %d, want 256", got)
+	}
+}
+
+// TestPersistence_RoundTrip 验证 persistence 节的规范化往返：Parse →
+// Materialize 形态（yaml.Marshal）→ 再 Parse，版本号与字段值不变
+// （#28 声明式对账依赖 CanonicalVersion 稳定）。
+func TestPersistence_RoundTrip(t *testing.T) {
+	yaml := `
+gateway_addrs: ["127.0.0.1:8989"]
+persistence:
+  report_spool:
+    max_entries: 500
+    max_bytes: 1048576
+    retain_sec: 60
+  pending_queue:
+    max_entries: 200
+    retain_sec: 30
+  telemetry_spool:
+    max_mb: 64
+    max_entries: 100
+    retain_sec: 120
+  watermark_percent: 85
+`
+	cfg1, err := Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	raw, err := yamlMarshal(cfg1)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	cfg2, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("re-Parse: %v", err)
+	}
+	if v1, v2 := CanonicalVersion(cfg1), CanonicalVersion(cfg2); v1 != v2 {
+		t.Fatalf("canonical version drifted: %s vs %s", v1, v2)
+	}
+	if cfg2.Persistence.ReportSpool.MaxEntries != 500 ||
+		cfg2.Persistence.PendingQueue.MaxEntries != 200 ||
+		cfg2.Persistence.WatermarkPercent != 85 {
+		t.Fatalf("round-trip lost fields: %+v", cfg2.Persistence)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
@@ -204,9 +205,17 @@ func (c *Client) Register(ctx context.Context, identity Identity, registerToken 
 }
 
 // Heartbeat 刷新节点心跳。
+//
+// 心跳体除 agent_version 外，还携带 heartbeat.Fields() 的观测块
+// （#42 的 persistence_stats、#43 的 edge 离线窗口）：JSON 多余字段对
+// 服务端绑定（仅 agent_id/agent_version）向前兼容，控制面后续按需消费。
 func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion string) error {
 	path := fmt.Sprintf("/api/v1/agents/%d/heartbeat", agentID)
-	return c.call(ctx, http.MethodPost, path, map[string]string{"agent_version": agentVersion}, nil, nil)
+	body := map[string]any{"agent_version": agentVersion}
+	for k, v := range heartbeat.Fields() {
+		body[k] = v
+	}
+	return c.call(ctx, http.MethodPost, path, body, nil, nil)
 }
 
 // RepositoryConfigItem 是控制面下发的仓库期望状态。

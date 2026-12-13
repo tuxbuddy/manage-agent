@@ -138,6 +138,12 @@ func (r *Reporter) send() {
 	if v := r.configVersion(); v != "" {
 		req.ConfigVersion = v
 	}
+	// 携带本地持久化观测块（persistence_stats，#42）与可选扩展块（#43 的
+	// edge 离线窗口）。SystemInfo 是不透明字节字段，网关侧不做解析，
+	// JSON 载荷向前兼容；无内容时保持 nil，不改变既有帧形态。
+	if blob := SystemInfoJSON(); len(blob) > 0 {
+		req.SystemInfo = blob
+	}
 
 	payload, err := proto.Marshal(req)
 	if err != nil {

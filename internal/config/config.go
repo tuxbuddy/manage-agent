@@ -21,6 +21,82 @@ type Config struct {
 	ControlPlane      ControlPlaneConfig `yaml:"control_plane" json:"control_plane"`
 	SelfUpdate        SelfUpdateConfig   `yaml:"self_update" json:"self_update"`
 	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
+	Persistence       PersistenceConfig  `yaml:"persistence" json:"persistence"`
+}
+
+// PersistenceConfig 集中声明节点侧三套本地持久化/排队机制的容量、保留期与
+// 水位阈值（manage-agent#42）。三套机制此前各自为政：ReportSpool 无上限、
+// PendingQueue 上限硬编码、telemetrySpool 的 256MB 散落在 control_plane 节。
+// 本节是它们唯一的声明入口（与 #28 的声明式风格对齐），运行态观测见
+// 心跳 persistence_stats 块与 manage_agent_persistence_* 指标。
+//
+// 保留期语义统一为：retain_sec=0（缺省）= 不按时间淘汰，仅靠容量与补发
+// 删除——保持三套机制的历史行为；>0 时超期条目在下一次写入/清扫时被清除
+// 并计入 dropped_total。
+type PersistenceConfig struct {
+	// ReportSpool 是任务结果磁盘 spool（taskrunner.ReportSpool）。
+	ReportSpool ReportSpoolConfig `yaml:"report_spool" json:"report_spool"`
+	// PendingQueue 是未确认小报文的内存有界 LRU 队列（data.PendingQueue）。
+	PendingQueue PendingQueueConfig `yaml:"pending_queue" json:"pending_queue"`
+	// TelemetrySpool 是插件遥测磁盘 spool（httpreport.telemetrySpool）。
+	TelemetrySpool TelemetrySpoolConfig `yaml:"telemetry_spool" json:"telemetry_spool"`
+	// WatermarkPercent 是水位告警阈值（用量达到上限的该百分比时告警），
+	// 缺省 80；取值范围 1..100，越界按 80 处理。
+	WatermarkPercent int `yaml:"watermark_percent" json:"watermark_percent"`
+}
+
+// ReportSpoolConfig 是任务结果 spool 的容量与保留期。
+// 缺省上限是本单新增的（此前无上限）：10000 条 / 256MB，超限淘汰最旧。
+type ReportSpoolConfig struct {
+	// MaxEntries 条数上限；<=0 取缺省 10000。
+	MaxEntries int `yaml:"max_entries" json:"max_entries"`
+	// MaxBytes 字节上限；<=0 取缺省 256MB。
+	MaxBytes int64 `yaml:"max_bytes" json:"max_bytes"`
+	// RetainSec 保留期（秒）；0 = 不按时间淘汰（缺省，历史行为）。
+	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
+}
+
+// PendingQueueConfig 是内存 LRU 队列的容量与保留期。
+type PendingQueueConfig struct {
+	// MaxEntries 条数上限；<=0 取缺省 1000（与历史硬编码一致）。
+	MaxEntries int `yaml:"max_entries" json:"max_entries"`
+	// RetainSec 未确认条目的最长保留（秒）；0 = 不按时间淘汰（缺省，
+	// 生命周期由重试预算决定——历史行为）。
+	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
+}
+
+// TelemetrySpoolConfig 是插件遥测磁盘 spool 的容量、保留期与补发限速。
+type TelemetrySpoolConfig struct {
+	// MaxMB 容量上限（MB）；0 = 沿用历史字段
+	// control_plane.telemetry_spool_max_mb（其为 0 时取缺省 256MB）。
+	// 显式声明本字段时以本字段为准——新配置请写这里。
+	MaxMB int64 `yaml:"max_mb" json:"max_mb"`
+	// MaxEntries 条数上限；0 = 不限条数（缺省，仅按字节配额，历史行为）。
+	MaxEntries int `yaml:"max_entries" json:"max_entries"`
+	// RetainSec 保留期（秒）；0 = 不按时间淘汰（缺省，历史行为）。
+	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
+}
+
+// TelemetrySpoolMaxMB 解析 telemetry spool 容量上限（MB）：本节字段优先，
+// 未声明（0）时回落历史字段 control_plane.telemetry_spool_max_mb，仍为 0
+// 取缺省 256。保留 legacy 字段是为了旧配置零改动继续生效。
+func (c *Config) TelemetrySpoolMaxMB() int64 {
+	if c == nil {
+		return 256
+	}
+	if c.Persistence.TelemetrySpool.MaxMB > 0 {
+		return c.Persistence.TelemetrySpool.MaxMB
+	}
+	if c.ControlPlane.TelemetrySpoolMaxMB > 0 {
+		return c.ControlPlane.TelemetrySpoolMaxMB
+	}
+	return 256
+}
+
+// TelemetrySpoolMaxBytes 是 TelemetrySpoolMaxMB 的字节形态（运行态消费方
+// 直接用，避免各自移位出错）。
+func (c *Config) TelemetrySpoolMaxBytes() int64 {
+	return c.TelemetrySpoolMaxMB() << 20
 }
 
 // MetricsConfig 控制 agent 本地指标面（Prometheus 拉取式 /metrics）。
@@ -352,6 +428,26 @@ func DefaultConfig() *Config {
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们
 			// 显式保留为零，以便用户 YAML 可以按字段覆盖。
 			OngoingDBPath: "", // 为空时在运行时解析为 <DataDir>/ongoing.db
+		},
+		Persistence: PersistenceConfig{
+			// ReportSpool 上限是 #42 新增的缺省（此前无上限）：
+			// 10000 条 / 256MB，超限淘汰最旧。
+			ReportSpool: ReportSpoolConfig{
+				MaxEntries: 10000,
+				MaxBytes:   256 << 20,
+				RetainSec:  0,
+			},
+			PendingQueue: PendingQueueConfig{
+				MaxEntries: 1000, // 与 data.NewReporter 历史硬编码一致
+				RetainSec:  0,
+			},
+			TelemetrySpool: TelemetrySpoolConfig{
+				// MaxMB=0 → 回落 control_plane.telemetry_spool_max_mb → 256MB。
+				MaxMB:      0,
+				MaxEntries: 0,
+				RetainSec:  0,
+			},
+			WatermarkPercent: 80,
 		},
 	}
 }

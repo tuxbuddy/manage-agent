@@ -210,7 +210,7 @@ func run() error {
 		}
 		controlPlane := cfg.ControlPlane
 		controlPlane.PluginsConfDir = cfg.PluginsConfDir
-		return httpreport.Run(quit, controlPlane, cfg.DataDir, version.Version, log, pluginManager, polEngine)
+		return httpreport.Run(quit, controlPlane, cfg, cfg.DataDir, version.Version, log, pluginManager, polEngine)
 	}
 
 	// 连接到网关。
@@ -386,8 +386,12 @@ func connectionSupervisor(
 		hbReporter.SetConfigVersionProvider(applier.Version)
 		hbReporter.Start()
 
-		// 小数据上报器
-		reporter := data.NewReporter(conn, agentID, log)
+		// 小数据上报器（待发队列容量/保留期来自 persistence.pending_queue，#42）
+		reporter := data.NewReporter(conn, agentID, log, data.WithPendingQueueLimits(data.PendingQueueLimits{
+			MaxEntries:       cfg.Persistence.PendingQueue.MaxEntries,
+			RetainSec:        cfg.Persistence.PendingQueue.RetainSec,
+			WatermarkPercent: cfg.Persistence.WatermarkPercent,
+		}))
 		reporter.Start()
 		metrics.SetSmallDataSource(reporter.SmallDataStats)
 

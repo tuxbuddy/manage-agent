@@ -83,6 +83,26 @@ metrics_push / artifact_download / artifact_upload / other`（新增端点必须
 `tier ∈ {metrics, events, artifacts}`；`reason ∈ {queue_overflow, upload_failed,
 spool_write_failed}`。
 
+### 本地持久化容量（issue #42）
+
+三套机制（任务结果磁盘 spool / 未确认小报文内存 LRU / 插件遥测磁盘 spool）
+的统一容量口径。拉取式：仅 scrape 时读 `heartbeat.SnapshotStats()` 快照；
+同一份数据随心跳 `persistence_stats` 块上报控制面（两处口径一致）。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `persistence_limit_entries` / `persistence_limit_bytes` | gauge | `mechanism` | 配置上限（0 = 该维度不限） |
+| `persistence_used_entries` / `persistence_used_bytes` | gauge | `mechanism` | 当前占用 |
+| `persistence_dropped_total` | counter | `mechanism`, `payload_type` | 累计丢弃（写入被拒/显式放弃） |
+| `persistence_evicted_total` | counter | `mechanism`, `payload_type` | 累计驱逐（容量淘汰/保留期清除） |
+| `persistence_degraded` | gauge | `mechanism` | 降级态（1 = 如 spool 目录不可创建退化为内存） |
+| `persistence_watermark` | gauge | `mechanism` | 水位态（1 = 用量达阈值，缺省 80% 上限） |
+
+`mechanism ∈ {report_spool, pending_queue, telemetry_spool}`；
+`payload_type ∈ {report, small_data, events, artifacts}`（有界枚举）。
+水位告警是**事前**信号：达到 `persistence.watermark_percent` 即置位并打
+warn 日志，而不是等真丢数据才报。
+
 ### 结果 Outbox
 
 | 指标 | 类型 | 标签 | 说明 |

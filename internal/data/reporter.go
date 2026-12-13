@@ -60,14 +60,32 @@ type Reporter struct {
 
 // NewReporter 创建一个新的数据上报器。调用方必须调用 Start 启动重试
 // 调度协程，并在结束时调用 Stop 干净地关闭。
-func NewReporter(conn *connector.Connector, agentID uint64, log logx.Logger) *Reporter {
+//
+// 可选 opts 用于按 persistence.pending_queue 配置待发队列的容量/保留期
+// （manage-agent#42）；不传时保持历史缺省（1000 条、不按时间淘汰）。
+func NewReporter(conn *connector.Connector, agentID uint64, log logx.Logger, opts ...ReporterOption) *Reporter {
+	var lim PendingQueueLimits
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&lim)
+		}
+	}
 	return &Reporter{
 		conn:    conn,
 		agentID: agentID,
 		log:     log,
-		pending: NewPendingQueue(1000),
+		pending: NewPendingQueueWithLimits(lim, log),
 		stopCh:  make(chan struct{}),
 	}
+}
+
+// ReporterOption 是 NewReporter 的可选参数（可变参数，既有调用点无需改动）。
+type ReporterOption func(*PendingQueueLimits)
+
+// WithPendingQueueLimits 按 persistence.pending_queue 配置设置待发队列的
+// 容量、保留期与水位阈值（manage-agent#42）。
+func WithPendingQueueLimits(lim PendingQueueLimits) ReporterOption {
+	return func(l *PendingQueueLimits) { *l = lim }
 }
 
 // Start 启动重试调度协程与指标定时器。

@@ -7,6 +7,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
@@ -38,6 +39,9 @@ var telemetryReplayInterval = 5 * time.Second
 type TelemetryOptions struct {
 	SpoolDir      string
 	SpoolMaxBytes int64 // <=0 取 defaultSpoolMaxBytes
+	// SpoolLimits 是 #42 的条数上限/保留期/水位配置；SpoolMaxBytes 与
+	// Limits.MaxBytes 同时给出时以 Limits.MaxBytes 为准（非零时）。
+	SpoolLimits TelemetrySpoolLimits
 	// UploadDeadline 是单条消息的总上传时间预算（含重试）；<=0 取默认 30s。
 	UploadDeadline time.Duration
 	// UploadAttempts 是预算内的尝试次数；<=0 取默认 3。
@@ -94,6 +98,49 @@ type PluginReporter struct {
 	artifactsUploadFailures atomic.Int64
 	uploadLatencyNanos      atomic.Int64
 	uploadLatencyCount      atomic.Int64
+
+	// #42 观测：spool 配置（用于上报 limit）与降级态。
+	// degraded=true 表示配置了 SpoolDir 但目录不可创建、退化为纯内存
+	// 队列——必须显式随心跳/指标上报，否则可靠性被悄悄降级。
+	spoolLimits TelemetrySpoolLimits
+	degraded    atomic.Bool
+}
+
+// PersistenceStats 返回 telemetry_spool 机制的观测快照（#42）：
+// 容量/占用来自磁盘 spool，丢弃按层级来自本管道的 drop 计数
+// （队列溢出且落盘失败、上传耗尽且落盘失败——这些是真正丢失的条目），
+// 降级态在 SpoolDir 已配置但 spool 构造失败时置位。
+func (r *PluginReporter) PersistenceStats() heartbeat.MechanismStats {
+	st := heartbeat.MechanismStats{
+		Mechanism:    heartbeat.MechanismTelemetrySpool,
+		LimitBytes:   r.spoolLimits.MaxBytes,
+		LimitEntries: int64(r.spoolLimits.MaxEntries),
+		RetainSec:    int64(r.spoolLimits.RetainSec),
+		Degraded:     r.degraded.Load(),
+	}
+	droppedByType := map[string]int64{
+		string(tierEvents):    r.eventsDroppedOverflow.Load() + r.eventsDroppedUpload.Load(),
+		string(tierArtifacts): r.artifactsDroppedOverflow.Load() + r.artifactsDroppedUpload.Load(),
+	}
+	if r.spool != nil {
+		usedBytes, usedEntries, evicted, evictedByTier, watermark := r.spool.snapshot()
+		st.UsedBytes = usedBytes
+		st.UsedEntries = usedEntries
+		st.Watermark = watermark
+		st.EvictedTotal = evicted
+		if len(evictedByTier) > 0 {
+			st.EvictedByType = evictedByTier
+		}
+	} else {
+		// 降级/未启用：占用以内存队列深度近似（条数），字节未知记 0。
+		st.UsedEntries = int64(len(r.eventQ) + len(r.artifactQ))
+		st.Watermark = heartbeat.WatermarkHit(st.UsedEntries, st.LimitEntries, r.spoolLimits.WatermarkPercent)
+	}
+	for _, n := range droppedByType {
+		st.DroppedTotal += n
+	}
+	st.DroppedByType = droppedByType
+	return st
 }
 
 // NewPluginReporter 构造分级插件数据上报器并启动各层上传 goroutine
@@ -108,6 +155,13 @@ func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint6
 	if attempts <= 0 {
 		attempts = defaultUploadAttempts
 	}
+	limits := opts.SpoolLimits
+	if opts.SpoolMaxBytes > 0 && limits.MaxBytes <= 0 {
+		limits.MaxBytes = opts.SpoolMaxBytes
+	}
+	if log == nil {
+		log = logx.Nop()
+	}
 	r := &PluginReporter{
 		client:         client,
 		agentID:        agentID,
@@ -117,18 +171,23 @@ func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint6
 		artifactQ:      make(chan pendingReport, artifactQueueDepth),
 		uploadDeadline: deadline,
 		uploadAttempts: attempts,
+		spoolLimits:    limits,
 	}
 	if opts.SpoolDir != "" {
-		spool, err := newTelemetrySpool(opts.SpoolDir, opts.SpoolMaxBytes)
+		spool, err := newTelemetrySpool(opts.SpoolDir, limits, log)
 		if err != nil {
 			// spool 不可用（磁盘/权限问题）：events/artifacts 退化为纯内存
 			// 丢弃语义，不能阻断插件数据主链路。
-			log.Warn("telemetry spool unavailable; events will be dropped on overflow",
-				"dir", opts.SpoolDir, logx.ErrKey, err)
+			// degraded 必须显式上报（#42 验收）：置位并随心跳/指标带出。
+			r.degraded.Store(true)
+			log.Warn("telemetry spool unavailable; DEGRADED to in-memory only, events will be dropped on overflow",
+				"dir", opts.SpoolDir, "degraded", true, logx.ErrKey, err)
 		} else {
 			r.spool = spool
 		}
 	}
+	// #42：注册心跳 persistence_stats 统计源（同名覆盖，进程内单实例）。
+	heartbeat.RegisterStats(heartbeat.MechanismTelemetrySpool, r.PersistenceStats)
 	go r.uploadLoop(ctx, tierMetrics)
 	go r.uploadLoop(ctx, tierEvents)
 	go r.uploadLoop(ctx, tierArtifacts)

@@ -76,6 +76,34 @@ policy:
   deny_paths:
     - "/etc/shadow"
 
+# 本地持久化三套机制的统一容量口径（issue #42）：上限、保留期与水位阈值
+# 集中声明于此，运行态观测随心跳 persistence_stats 块上报（控制面可查询
+# 「节点 X 的 telemetry spool 已丢 N 条」），并暴露为
+# manage_agent_persistence_* 指标（/metrics 抓取面）。
+# 保留期语义统一：retain_sec=0（缺省）= 不按时间淘汰（仅靠容量与补发
+# 删除，保持历史行为）；>0 时超期条目在下一次写入/清扫时清除并计入
+# dropped/evicted 计数。水位达到 watermark_percent（缺省 80%）时打 warn
+# 日志并在心跳/指标置位——真丢数据之前控制面就能看到「接近上限」。
+persistence:
+  # 任务结果磁盘 spool（taskrunner.ReportSpool）：超限淘汰最旧；
+  # 单条超过 max_bytes 时拒绝写入并计数（不写爆磁盘）。
+  report_spool:
+    max_entries: 10000           # 条数上限
+    max_bytes: 268435456         # 字节上限（256MB）
+    retain_sec: 0                # 0 = 不按时间淘汰
+  # 未确认小报文内存 LRU 队列（data.PendingQueue）：满则驱逐最旧。
+  pending_queue:
+    max_entries: 1000            # 与历史硬编码一致
+    retain_sec: 0                # 0 = 不按时间淘汰（生命周期由重试预算决定）
+  # 插件遥测磁盘 spool（httpreport.telemetrySpool）：跨 events/artifacts
+  # 共享配额，超限按层级淘汰最旧；目录不可创建时降级为纯内存队列并
+  # 显式上报 degraded。
+  telemetry_spool:
+    max_mb: 0                    # 0 = 沿用 control_plane.telemetry_spool_max_mb（缺省 256MB）
+    max_entries: 0               # 0 = 不限条数（仅按字节配额）
+    retain_sec: 0                # 0 = 不按时间淘汰
+  watermark_percent: 80          # 水位告警阈值（%）
+
 # HTTP 控制面模式（manage-service 直连，不建立 TCP 帧连接）
 control_plane:
   enabled: false
@@ -142,7 +170,9 @@ control_plane:
   #   上传失败时落盘 spool，控制面恢复后按优先级补发（events 先于
   #   artifacts），原始时间戳随载荷保留。
   telemetry_spool_dir: ""         # 缺省 <data_dir>/telemetry/spool
-  telemetry_spool_max_mb: 256     # spool 容量上限；超限按层级淘汰最旧
+  # 遗留字段：容量上限建议写进 persistence.telemetry_spool.max_mb（issue #42
+  # 的统一口径）；本字段仅在新字段未声明（0）时生效，保持旧配置兼容。
+  telemetry_spool_max_mb: 256
   # 指标 / 清单
   enable_metrics: false
   metrics_interval_sec: 60

@@ -1,6 +1,7 @@
 package heartbeat
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -86,5 +87,44 @@ func TestReporter_FallsBackToStaticInterval(t *testing.T) {
 	r.SetIntervalProvider(func() time.Duration { return 0 })
 	if got := r.currentInterval(); got != 60*time.Second {
 		t.Fatalf("interval = %v, want 60s", got)
+	}
+}
+
+// TestReporter_CarriesPersistenceStats 验证 TCP 心跳的 SystemInfo 携带
+// persistence_stats 观测块（#42：随心跳上报，控制面可查询）；无注册源时
+// 字段保持 nil（不改变既有帧形态）。
+func TestReporter_CarriesPersistenceStats(t *testing.T) {
+	RegisterStats("report_spool", func() MechanismStats {
+		return MechanismStats{Mechanism: "report_spool", UsedEntries: 4, DroppedTotal: 2}
+	})
+	t.Cleanup(func() { UnregisterStats("report_spool") })
+
+	sender := &fakeSender{}
+	r := New(sender, 60, 7, logx.Nop())
+	r.send()
+
+	req := sender.last(t)
+	if len(req.GetSystemInfo()) == 0 {
+		t.Fatal("SystemInfo should carry persistence stats")
+	}
+	var payload struct {
+		PersistenceStats []MechanismStats `json:"persistence_stats"`
+	}
+	if err := json.Unmarshal(req.GetSystemInfo(), &payload); err != nil {
+		t.Fatalf("unmarshal SystemInfo: %v", err)
+	}
+	if len(payload.PersistenceStats) != 1 || payload.PersistenceStats[0].UsedEntries != 4 {
+		t.Fatalf("persistence_stats = %+v", payload.PersistenceStats)
+	}
+}
+
+// TestReporter_NoStatsSystemInfoEmpty 验证没有注册源时 SystemInfo 为空
+// （既有帧形态不变，向后兼容）。
+func TestReporter_NoStatsSystemInfoEmpty(t *testing.T) {
+	sender := &fakeSender{}
+	r := New(sender, 60, 7, logx.Nop())
+	r.send()
+	if got := sender.last(t).GetSystemInfo(); len(got) != 0 {
+		t.Fatalf("SystemInfo = %s, want empty", got)
 	}
 }
