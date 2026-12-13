@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/tuxbuddy/manage-agent/internal/protect"
 )
 
 // 事件名。取值是运维契约的一部分（journal 与将来的上报都依赖它）。
@@ -76,7 +78,7 @@ func (j *Journal) Append(e Event) error {
 	if j == nil || j.Path == "" {
 		return errors.New("journal: path is required")
 	}
-	return WithWriteWindow(filepath.Dir(j.Path), nil, func() error {
+	return protect.WithWriteWindow(filepath.Dir(j.Path), nil, func() error {
 		if err := os.MkdirAll(filepath.Dir(j.Path), 0o755); err != nil {
 			return err
 		}

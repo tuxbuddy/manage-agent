@@ -13,6 +13,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
 )
 
@@ -81,7 +82,7 @@ func SavePending(stateDir string, p *PendingUpgrade) error {
 	// 任务通道的 StateDir 默认是二进制同目录（被 chattr +i 锁住），
 	// 写状态文件必须走可写窗口；数据目录上窗口是纯 no-op。
 	path := pendingPath(stateDir)
-	return selfupdate.WithWriteWindow(filepath.Dir(path), nil, func() error {
+	return protect.WithWriteWindow(filepath.Dir(path), nil, func() error {
 		return writeFileAtomic(path, raw, 0o600)
 	})
 }
@@ -104,7 +105,7 @@ func LoadPending(stateDir string) (*PendingUpgrade, error) {
 
 // RemovePending 删除 pending 状态文件（升级确认成功等场景）。
 func RemovePending(stateDir string) error {
-	err := selfupdate.WithWriteWindow(stateDir, nil, func() error {
+	err := protect.WithWriteWindow(stateDir, nil, func() error {
 		err := os.Remove(pendingPath(stateDir))
 		if err != nil && !os.IsNotExist(err) {
 			return err

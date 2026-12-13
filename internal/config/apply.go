@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"gopkg.in/yaml.v3"
 )
 
@@ -230,15 +232,19 @@ func (a *Applier) persist(raw []byte) error {
 	if a.path == "" {
 		return fmt.Errorf("no config path configured")
 	}
-	tmp := a.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("write tmp: %w", err)
-	}
-	if err := os.Rename(tmp, a.path); err != nil {
-		_ = os.Remove(tmp) // best-effort 清理
-		return fmt.Errorf("rename: %w", err)
-	}
-	return nil
+	// gateway 模式下配置文件所在的安装目录被 chattr +i 锁住（protect.Protect），
+	// 落盘必须走可写窗口；普通目录（HTTP 模式、测试）上窗口是纯 no-op。
+	return protect.WithWriteWindow(filepath.Dir(a.path), nil, func() error {
+		tmp := a.path + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			return fmt.Errorf("write tmp: %w", err)
+		}
+		if err := os.Rename(tmp, a.path); err != nil {
+			_ = os.Remove(tmp) // best-effort 清理
+			return fmt.Errorf("rename: %w", err)
+		}
+		return nil
+	})
 }
 
 // CanonicalVersion 是配置的规范化版本号。

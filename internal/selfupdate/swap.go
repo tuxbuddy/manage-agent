@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/protect"
 )
 
 // Swapper 负责二进制的备份、替换与回滚。
@@ -87,7 +89,7 @@ func (s *Swapper) Rollback() error {
 func (s *Swapper) withWindow(fn func() error) error {
 	dir := filepath.Dir(s.ExecPath)
 	if s.Unprotect == nil && s.Protect == nil {
-		return WithWriteWindow(dir, s.Log, fn)
+		return protect.WithWriteWindow(dir, s.Log, fn)
 	}
 	if s.Unprotect != nil {
 		if err := s.Unprotect(dir); err != nil {

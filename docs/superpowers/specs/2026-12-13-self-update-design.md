@@ -204,7 +204,7 @@ manage-agent 目前有三条互不统口的升级路径：
 1) 下载产物已在 staging 且三道闸门通过
 2) 备份：copy 当前二进制 → <install>/manage-agent.prev.tmp → rename → manage-agent.prev
    ★ 安装目录被 `chattr +i` 锁住（`cmd/manage-agent/main.go` 既有行为，仅 gateway 模式），
-   写文件前必须开「可写窗口」。落地口径为**条件式**（`selfupdate.WithWriteWindow`）：
+   写文件前必须开「可写窗口」。落地口径为**条件式**（`protect.WithWriteWindow`，窗口归 chattr 语义的属主包）：
    先用 `lsattr -d` 判定目录确实带不可变位才 `chattr -i` → 写 → `chattr +i` 恢复；
    普通目录上是纯 no-op。刻意不做无条件 `+i` —— HTTP 控制面模式的安装目录本就不该被锁，
    无条件恢复会把它意外锁上（保护动作 `protect.Protect` 只在 gateway 模式执行）。
