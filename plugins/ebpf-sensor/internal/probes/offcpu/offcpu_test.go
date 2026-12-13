@@ -1,9 +1,14 @@
 package offcpu
 
 import (
+	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
@@ -285,5 +290,130 @@ func TestEmitStatsWaitClasses(t *testing.T) {
 	}
 	if _, ok := stats["stack_capture_enabled"]; !ok {
 		t.Fatal("stats 应标注 stack_capture_enabled")
+	}
+}
+
+// ---- 回退链状态发射时序（矩阵回归 run 49121871966） ----
+//
+// 矩阵 harness（manage 仓 scripts/ci/ebpf-kernel-matrix.sh phase_of）取该探针
+// **首个** probe.status 的相位判终态（started/failed/skipped）。degraded 若
+// 在 Start 内先于 runner 的 started 发出，即被误判「窗口内状态缺失」。
+// 本组用例锁死：Start 内零 probe.status；降级原因在 started 之后经
+// flushPendingDegraded 发射；两步加载失败 → 结构化 error（runner 发 failed）。
+
+// stubLink 只需 Close（link.Link 带 isLink() 不可外实现，接缝用 io.Closer）。
+type stubLink struct{}
+
+func (stubLink) Close() error { return nil }
+
+// swapSeams 替换加载/挂载注入点并在测试结束时恢复。
+func swapSeams(t *testing.T, full, nostack func(any, *ebpf.CollectionOptions) error) {
+	t.Helper()
+	oFull, oNS, oAttach, oPut := loadFullObj, loadNoStackObj, attachSwitch, putThreshold
+	t.Cleanup(func() {
+		loadFullObj, loadNoStackObj, attachSwitch, putThreshold = oFull, oNS, oAttach, oPut
+	})
+	loadFullObj = full
+	loadNoStackObj = nostack
+	attachSwitch = func(prog *ebpf.Program) (io.Closer, error) { return stubLink{}, nil }
+	putThreshold = func(m *ebpf.Map, ns uint64) error { return nil }
+}
+
+// offcpuPhases 按发射顺序取 offcpu 的 probe.status 相位（镜像 harness phase_of）。
+func offcpuPhases(em *fakeEmitter) []string {
+	var out []string
+	for _, r := range em.records {
+		if r["record"] == "probe.status" && r["probe"] == Name {
+			out = append(out, r["phase"].(string))
+		}
+	}
+	return out
+}
+
+func TestStartEmitsNoStatusPrimaryOK(t *testing.T) {
+	swapSeams(t,
+		func(obj any, opts *ebpf.CollectionOptions) error { return nil },
+		func(obj any, opts *ebpf.CollectionOptions) error {
+			t.Fatal("主对象成功时不应触发无栈回退")
+			return nil
+		})
+	em := &fakeEmitter{}
+	p := New(em, defaultInterval, defaultThreshold, "n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Close()
+	// Start 内绝不发 probe.status（started 由 runner 在返回后首发）。
+	if ph := offcpuPhases(em); len(ph) != 0 {
+		t.Fatalf("Start 内不应有 probe.status，实际相位序列: %v", ph)
+	}
+	p.mu.Lock()
+	pending := p.pendingDegraded
+	p.mu.Unlock()
+	if pending != "" {
+		t.Fatalf("主对象成功不应有待发降级原因: %q", pending)
+	}
+}
+
+func TestFallbackDegradedAfterStarted(t *testing.T) {
+	swapSeams(t,
+		func(obj any, opts *ebpf.CollectionOptions) error {
+			return errors.New("stackmap create: permission denied (simulated)")
+		},
+		func(obj any, opts *ebpf.CollectionOptions) error { return nil })
+	em := &fakeEmitter{}
+	p := New(em, defaultInterval, defaultThreshold, "n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("回退成功应返回 nil: %v", err)
+	}
+	defer p.Close()
+
+	// Start 阶段：零状态记录，降级原因仅挂起（绝不先于 started 发出）。
+	if ph := offcpuPhases(em); len(ph) != 0 {
+		t.Fatalf("Start 内不应有 probe.status，实际: %v", ph)
+	}
+	p.mu.Lock()
+	pending := p.pendingDegraded
+	p.mu.Unlock()
+	if !strings.Contains(pending, "kernel stack capture unsupported") {
+		t.Fatalf("待发降级原因错误: %q", pending)
+	}
+
+	// 模拟 runner：started 首发 → 首个聚合窗口 flush 降级原因。
+	_ = em.EmitSensorRecord("probe.status", map[string]any{"probe": Name, "phase": "started"})
+	p.flushPendingDegraded()
+	ph := offcpuPhases(em)
+	if len(ph) != 2 || ph[0] != "started" || ph[1] != "degraded" {
+		t.Fatalf("相位序列必须是 [started degraded]（harness 取首个判终态），实际: %v", ph)
+	}
+	// 幂等：重复 flush 不再发。
+	p.flushPendingDegraded()
+	if got := len(offcpuPhases(em)); got != 2 {
+		t.Fatalf("flush 应幂等，实际相位数: %d", got)
+	}
+}
+
+func TestBothLoadsFailStructured(t *testing.T) {
+	swapSeams(t,
+		func(obj any, opts *ebpf.CollectionOptions) error { return errors.New("primary boom") },
+		func(obj any, opts *ebpf.CollectionOptions) error { return errors.New("fallback boom") })
+	em := &fakeEmitter{}
+	p := New(em, defaultInterval, defaultThreshold, "n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := p.Start(ctx)
+	if err == nil {
+		t.Fatal("两步加载都失败必须返回错误（runner 发 failed），绝不静默")
+	}
+	// 双重原因都要带上（结构化 failed 的 reason 可诊断）。
+	if !strings.Contains(err.Error(), "primary boom") || !strings.Contains(err.Error(), "fallback boom") {
+		t.Fatalf("错误应含主对象与回退双重原因: %v", err)
+	}
+	if ph := offcpuPhases(em); len(ph) != 0 {
+		t.Fatalf("失败路径也不应在 Start 内发状态（runner 统一发 failed）: %v", ph)
 	}
 }

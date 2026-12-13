@@ -19,8 +19,11 @@
 //
 // 降级：内核栈图/bpf_get_stackid 不可用（CONFIG_STACKTRACE 缺失、
 // sysctl_perf_event_max_stack 过小、verifier 拒绝等）→ 自动改载无栈变体
-// （SENSOR_NO_STACKS 构建），直方图/Top-K 照常工作，probe.status
-// phase=degraded 记录结构化原因；本探针无 BTF / 事件通道依赖。
+// （SENSOR_NO_STACKS 构建），直方图/Top-K 照常工作；降级原因在**首个聚合
+// 窗口**发 probe.status phase=degraded（必须晚于 runner 的 started——矩阵
+// harness 按首个相位判终态，见 flushPendingDegraded），两步加载都失败则
+// Start 返回结构化 failed（双重原因）。Start 内绝不发状态记录、绝不静默；
+// 本探针无 BTF / 事件通道依赖。
 //
 // 输出边界（诚实）：bpf-event/v1 尚无 offcpu kind（kind 扩展须走 #19 流程
 // 与 system-monitor 对齐），本探针仅输出 offcpu.stats / offcpu.top /
@@ -35,6 +38,7 @@ package offcpu
 import (
 	"context"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -106,12 +110,15 @@ type Probe struct {
 	ksyms         *ksym.Table                                // 内核栈符号化（internal/ksym，复用）
 
 	mu       sync.Mutex
-	links    []link.Link
+	links    []io.Closer
 	core     coreMaps
 	stacksOn bool // 当前加载的对象是否含内核栈采集
 	cleanup  func() error
 	degraded []string
-	closed   bool
+	// pendingDegraded 是 Start 回退链记录、待首个聚合窗口发射的降级原因。
+	// 不能在 Start 内直接发：见 flushPendingDegraded 注释（相位时序回归）。
+	pendingDegraded string
+	closed          bool
 }
 
 // New 构造探针；threshold 为计入阈值（<=0 取默认 10ms）。
@@ -159,19 +166,44 @@ func (p *Probe) Check(rep features.Report) probes.Decision {
 // 返回含栈图的主对象（预算按最坏情况核算；无栈变体占用更小）。
 func (p *Probe) SpecForBudget() (*ebpf.CollectionSpec, error) { return loadOffcpu() }
 
+// 加载/挂载注入点（单测桩；生产即 bpf2go 生成函数与 link.Tracepoint）。
+// 拆出的目的：回退链的状态发射时序可脱离内核验证（矩阵 harness 按探针
+// 首个 probe.status 相位判终态，见 flushPendingDegraded 注释）。
+var (
+	loadFullObj    = loadOffcpuObjects
+	loadNoStackObj = loadOffcpu_nostackObjects
+	// 返回 io.Closer（而非 link.Link）：link.Link 带 isLink() 不可外实现，
+	// 测试桩只需 Close 语义（Close 路径也只调用 Close）。
+	attachSwitch = func(prog *ebpf.Program) (io.Closer, error) {
+		return link.Tracepoint("sched", "sched_switch", prog, nil)
+	}
+	putThreshold = func(m *ebpf.Map, ns uint64) error {
+		return m.Put(uint32(0), ns)
+	}
+)
+
 // Start 实现 probes.Probe：优先加载含内核栈的主对象；栈图/栈游走在该内核
-// 不可用（创建失败或 verifier 拒绝）时降级加载无栈变体并记录结构化 degraded
-// 原因——直方图/进程 Top-K 不受影响。
+// 不可用（创建失败或 verifier 拒绝）时降级加载无栈变体——直方图/进程 Top-K
+// 不受影响。
+//
+// 状态发射契约（#16 回归，run 49121871966）：Start 内绝不发 probe.status。
+// runner 的 statusProbe 在 Start 返回后发 phase=started（失败则 failed），
+// 那必须是该探针的首个相位——矩阵 harness（manage 仓 phase_of）取首个
+// 相位判终态，degraded 若先于 started 发出会被误判「窗口内状态缺失」。
+// 回退降级原因改由 pendingDegraded 携带，在首个聚合窗口 flushPendingDegraded
+// 发射（距 started 至少一个窗口，时序确定）；两步加载都失败则返回结构化
+// error（含主对象与回退的双重原因）→ runner 发 failed。
 func (p *Probe) Start(ctx context.Context) error {
 	var (
-		core     coreMaps
-		prog     *ebpf.Program
-		cleanup  func() error
-		stacksOn bool
+		core       coreMaps
+		prog       *ebpf.Program
+		cleanup    func() error
+		stacksOn   bool
+		degradeWhy string
 	)
 
 	objs := &offcpuObjects{}
-	if err := loadOffcpuObjects(objs, nil); err == nil {
+	if err := loadFullObj(objs, nil); err == nil {
 		core = coreMaps{
 			hist: objs.OffcpuHist, counters: objs.OffcpuCounters, proc: objs.OffcpuProc,
 			start: objs.OffcpuStart, config: objs.OffcpuConfig,
@@ -183,9 +215,9 @@ func (p *Probe) Start(ctx context.Context) error {
 	} else {
 		primaryErr := err
 		alt := &offcpu_nostackObjects{}
-		if err2 := loadOffcpu_nostackObjects(alt, nil); err2 != nil {
-			// 两个变体都失败：报主对象错误（含栈图/verifier 的具体原因）。
-			return fmt.Errorf("load BPF objects: %w", primaryErr)
+		if err2 := loadNoStackObj(alt, nil); err2 != nil {
+			// 两个变体都失败：结构化 failed，双重原因都带上（绝不静默）。
+			return fmt.Errorf("load BPF objects: %w (no-stack fallback also failed: %v)", primaryErr, err2)
 		}
 		core = coreMaps{
 			hist: alt.OffcpuHist, counters: alt.OffcpuCounters, proc: alt.OffcpuProc,
@@ -193,15 +225,15 @@ func (p *Probe) Start(ctx context.Context) error {
 		}
 		prog = alt.TpSwitch
 		cleanup = alt.Close
-		p.recordDegraded("kernel stack capture unsupported: " + primaryErr.Error() +
-			" (running histogram/top-K without kernel blocking stacks)")
+		degradeWhy = "kernel stack capture unsupported: " + primaryErr.Error() +
+			" (running histogram/top-K without kernel blocking stacks)"
 	}
 
-	if err := core.config.Put(uint32(0), uint64(p.threshold.Nanoseconds())); err != nil {
+	if err := putThreshold(core.config, uint64(p.threshold.Nanoseconds())); err != nil {
 		_ = cleanup()
 		return fmt.Errorf("set offcpu_config: %w", err)
 	}
-	l, err := link.Tracepoint("sched", "sched_switch", prog, nil)
+	l, err := attachSwitch(prog)
 	if err != nil {
 		_ = cleanup()
 		return fmt.Errorf("attach sched:sched_switch: %w", err)
@@ -212,6 +244,7 @@ func (p *Probe) Start(ctx context.Context) error {
 	p.core = core
 	p.stacksOn = stacksOn
 	p.cleanup = cleanup
+	p.pendingDegraded = degradeWhy
 	p.mu.Unlock()
 
 	go p.run(ctx)
@@ -258,6 +291,23 @@ func (p *Probe) recordDegraded(reason string) {
 	}
 }
 
+// flushPendingDegraded 在首个聚合窗口发射 Start 回退链记录的降级原因。
+//
+// 时序硬约束（#16 回归，矩阵 run 49121871966）：矩阵 harness 的 phase_of
+// 取该探针**首个** probe.status 的相位判终态（started/failed/skipped），
+// degraded 先于 started 发出即被误判「窗口内状态缺失」。runner 的 started
+// 在 Start 返回后立即发射，而首个聚合窗口距 Start 返回 ≥ 一个 interval
+// （≥10s），此处发射必然晚于 started，时序确定。幂等：只发一次。
+func (p *Probe) flushPendingDegraded() {
+	p.mu.Lock()
+	reason := p.pendingDegraded
+	p.pendingDegraded = ""
+	p.mu.Unlock()
+	if reason != "" {
+		p.recordDegraded(reason)
+	}
+}
+
 func (p *Probe) run(ctx context.Context) {
 	t := time.NewTicker(p.interval)
 	defer t.Stop()
@@ -266,6 +316,8 @@ func (p *Probe) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
+			// 先发降级原因（保证进入本窗口 stats 的 degraded 字段之前已留痕）。
+			p.flushPendingDegraded()
 			w, err := p.collect(now)
 			if err != nil {
 				_ = p.em.EmitSensorRecord("probe.status", map[string]any{

@@ -24,8 +24,8 @@ type offcpu_nostackOffcpuCounters struct {
 	StackOk   uint64
 	StackErr  uint64
 	AggFull   uint64
-	WaitNs    [7]uint64
-	WaitCnt   [7]uint64
+	WaitNs    [8]uint64
+	WaitCnt   [8]uint64
 }
 
 type offcpu_nostackOffcpuHist struct {

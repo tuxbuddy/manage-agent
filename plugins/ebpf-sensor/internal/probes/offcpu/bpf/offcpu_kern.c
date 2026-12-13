@@ -46,6 +46,14 @@
 #define WAIT_STOPPED 5           /* STOPPED / TRACED / PARKED */
 #define WAIT_OTHER 6             /* 其余状态（退出态等） */
 #define WAIT_CLASSES 7
+/* WAIT_SLOTS 是等待类直方图的物理桶数（2 的幂）。分支式边界检查
+ * （if cls < WAIT_CLASSES）在 5.10/6.8 验证器上会被「先溢出后窄化」的
+ * 寄存器分配击穿：clang 把 cls 溢出到栈再在分支里窄化寄存器，重载取到的
+ * 是溢出时的未窄化值 → 「R2 unbounded memory access」拒载（7.0 验证器
+ * 能穿透该模式，故仅老内核暴露）。掩码索引 cls&(WAIT_SLOTS-1) 对任何
+ * 重载路径都恒有界（umax=7 < 8），是各内核版本都可证的形式。
+ * classify_wait 只产出 0..6，第 8 桶结构性恒为 0（用户态只读前 7 桶）。 */
+#define WAIT_SLOTS 8
 
 /* 任务状态位（与现代内核 include/linux/sched.h 一致；老内核无 TASK_FROZEN
  * 位时该位不置位，分类自然落到 uninterruptible，如实即可）。 */
@@ -156,8 +164,8 @@ struct offcpu_counters {
 	__u64 stack_ok;       /* 切出时内核栈抓取成功次数 */
 	__u64 stack_err;      /* bpf_get_stackid 返回负值次数（-E2BIG 等） */
 	__u64 agg_full;       /* offcpu_agg 满导致插入失败次数 */
-	__u64 wait_ns[WAIT_CLASSES];  /* 按等待类的 off-cpu 纳秒（全部配对样本） */
-	__u64 wait_cnt[WAIT_CLASSES]; /* 按等待类的配对样本数 */
+	__u64 wait_ns[WAIT_SLOTS];  /* 按等待类的 off-cpu 纳秒（全部配对样本；桶 7 见 WAIT_SLOTS 注释） */
+	__u64 wait_cnt[WAIT_SLOTS]; /* 按等待类的配对样本数 */
 };
 
 struct {
@@ -253,9 +261,12 @@ int tp_switch(struct tp_sched_switch *ctx)
 	/* 配对完成即删除快照（避免 ts=0 死项；孤儿清扫只见到真切出）。 */
 	bpf_map_delete_elem(&offcpu_start, &next);
 
-	if (c && cls < WAIT_CLASSES) {
-		c->wait_ns[cls] += delta;
-		c->wait_cnt[cls]++;
+	/* 掩码索引（而非分支窄化）：见 WAIT_SLOTS 注释——老内核验证器下
+	 * 分支窄化 + 寄存器溢出重载会被判 unbounded。 */
+	if (c) {
+		__u32 wi = cls & (WAIT_SLOTS - 1);
+		c->wait_ns[wi] += delta;
+		c->wait_cnt[wi]++;
 	}
 
 	__u32 key0 = 0;
