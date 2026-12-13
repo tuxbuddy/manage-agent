@@ -400,7 +400,7 @@ self_update:
 
 ### 8.5 事件与排障
 
-事件先落本地 journal（`<data_dir>/selfupdate/journal.jsonl`），断网不丢：
+事件先落本地 journal（`<data_dir>/selfupdate/journal.jsonl`），断网不丢；开启 `report_to_control_plane`（缺省 true）且处于 HTTP 控制面模式时，另按偏移补报到控制面 `POST /api/v1/agents/:id/self-update-events`，重复上报由服务端按事件 id 去重：
 
 | 事件 | 含义 |
 |---|---|
@@ -428,7 +428,8 @@ cat /opt/manage-agent/data/selfupdate/blocked.json      # 熔断列表
 
 ### 8.7 本期已知边界
 
-- `self_update.health_check_timeout_sec` 与 `self_update.report_to_control_plane` 是**预留项**：健康确认当前由「启动自检 + 启动次数（`max_boot_attempts`）」判定，事件也只落本地 journal；设置这两个字段当前不会有任何效果（事件上报端点属 M4，尚未落地）。
+- `self_update.health_check_timeout_sec` 是**预留项**：健康确认当前由「启动自检 + 启动次数（`max_boot_attempts`）」判定，设置它不会有任何效果。
+- 事件补报已实装（M4）：`report_to_control_plane: true` 且 `control_plane.enabled` 时，agent 按 journal 字节偏移把事件批量补报到 `<base_url>/api/v1/agents/:id/self-update-events`（per-agent token 每次从状态文件热读）；失败进指数退避，本地 journal 与已上报进度都不丢。
 - `self_update.*` 的**热生效目前只在 gateway 帧模式生效**：HTTP 控制面模式下的配置下发走 ops task（`config_push`），不经过 `config.Applier`，因此改 `self_update` 段需要重启 agent。
 
 ## 9. 卸载

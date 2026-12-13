@@ -175,7 +175,7 @@ type SelfUpdateConfig struct {
 	HealthCheckTimeoutSec int `yaml:"health_check_timeout_sec" json:"health_check_timeout_sec,omitempty"`
 	// MaxBootAttempts 是判定崩溃循环的启动次数阈值；缺省 2。
 	MaxBootAttempts int `yaml:"max_boot_attempts" json:"max_boot_attempts,omitempty"`
-	// ReportToControlPlane 预留：控制面事件上报端点尚未落地（M4），事件当前只落本地 journal；设置它不会有任何效果（规格 §15）。
+	// ReportToControlPlane 开启后把 journal 事件补报给控制面（journal 本地先写，补报失败下一轮重试）；仅 HTTP 控制面模式生效。缺省 true。
 	ReportToControlPlane bool `yaml:"report_to_control_plane" json:"report_to_control_plane,omitempty"`
 }
 
@@ -304,6 +304,7 @@ func DefaultConfig() *Config {
 			MinFreeMB:             200,
 			HealthCheckTimeoutSec: 120,
 			MaxBootAttempts:       2,
+			ReportToControlPlane:  true,
 		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们

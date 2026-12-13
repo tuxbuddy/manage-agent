@@ -172,6 +172,10 @@ func run() error {
 
 	startSelfUpdate(selfUpdateCtx, cfg, *configPath, applier, log)
 
+	// 自升级事件补报（M4）：journal 落本地是硬要求，补报只是把它送到控制面，
+	// 断网期间由 journal + 偏移重放兜底，服务端按事件 id 去重。
+	startSelfUpdateReporter(selfUpdateCtx, cfg, log)
+
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {

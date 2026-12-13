@@ -281,7 +281,7 @@ manage-agent 目前有三条互不统口的升级路径：
 ├── blocked.json          熔断列表
 ├── upgrade.lock          flock 互斥锁
 ├── journal.jsonl         事件流水（每行一个 JSON）
-├── pending-report.jsonl  待上报事件队列（离线补报）
+├── report.offset         已上报到控制面的 journal 字节偏移（补报断点）
 └── staging/              下载暂存
 ```
 
@@ -294,8 +294,10 @@ manage-agent 目前有三条互不统口的升级路径：
 ### 9.3 上报
 
 - 本地 journal 永远先写（离线可查是硬要求）。
-- 若控制面可达且开启 `self_update.report_to_control_plane`，把 `pending-report.jsonl` 中的事件补报到一个 HTTP 端点（`<base_url>/api/v1/agents/:id/self-update-events`），带 agent token；上报失败不阻塞本地流程，下一轮重试。
-- **控制面端点属于 M4 里程碑**；在端点落地前，事件只落本地 journal，agent 功能不受影响（这正是"独立"的含义）。
+- 补报由 `selfupdate.Reporter` 实现：按 **journal 字节偏移**重放，而不是独立待发队列 —— journal 是事件唯一真相源，偏移重放天然幂等。
+- 端点为 `<base_url>/api/v1/agents/:id/self-update-events`，带 per-agent token；token 每次上报从 `http-agent-state.json` **热读**（控制面重注册换 token 后不会失效）。
+- 偏移只在整批 POST 成功后推进；失败从断点重放，末尾半行留到下一轮，坏行跳过，journal 被截断/外部改写时偏移重置从头重放 —— **重复上报由服务端按 (agent_id, event_id) 唯一索引去重**，重放是安全的。
+- 上报失败不阻塞本地流程（指数退避 1m → 30m 封顶）；**控制面端点已在 M4 落地**（manage-service PR #14）。
 
 ## 10. 配置项
 
@@ -317,7 +319,7 @@ self_update:
   allow_in_container: false     # 容器形态下自更新没有正确语义，恒拒绝（§8.6）
   health_check_timeout_sec: 120 # 预留：当前健康确认由「启动自检 + 启动次数」判定，此项无效
   max_boot_attempts: 2          # 超过即判定崩溃循环并回滚
-  report_to_control_plane: true # 预留：事件上报端点属 M4，当前只落本地 journal
+  report_to_control_plane: true # 把 journal 事件补报给控制面（缺省 true；journal 本地先写）
   manifest_auth_token: ""       # 可选，作为 X-Agent-Token 拉清单
 ```
 
@@ -397,7 +399,7 @@ self_update:
 2. **控制面灰度批次**：清单分批发布 + 准入闸门 + 自动回滚策略。
 3. **插件独立升级**：插件版本化与能力协商（issue #6）。
 4. **A/B 双槽**：常驻双版本槽位，升级失败无需替换文件即可切回。
-5. **两个预留配置项**：`health_check_timeout_sec`（健康确认时间窗）与 `report_to_control_plane`（事件上报）本期**未接线**，设置它们不会有任何效果；接线时分别对应「按时间窗确认健康」与「控制面事件上报端点（M4）」。
+5. **预留配置项**：`health_check_timeout_sec`（健康确认时间窗）本期**未接线**，设置它不会有任何效果；`report_to_control_plane`（事件上报）已在 M4 实装。
 
 ## 16. 现状证据索引
 
