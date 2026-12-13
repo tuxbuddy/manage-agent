@@ -25,6 +25,7 @@ type irqIrqCounters struct {
 	Exits        uint64
 	ExitsNoStart uint64
 	Truncated    uint64
+	OutOfRange   uint64
 }
 
 type irqMigStat struct {

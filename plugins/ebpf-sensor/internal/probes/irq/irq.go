@@ -9,8 +9,13 @@
 //     所在 CPU 的远程入队路径）——与 #10 runqlat（全量入队→上核）互补，
 //     同核唤醒计入 local_wakeups 供总量核对；
 //   - sched.migrations：sched_migrate_task 计数（可选挂载点，缺失降级）；
-//   - 嵌套与离群：entry/exit 按槽位（IRQ 号/vec 号）独立配对，跨嵌套不串扰；
-//     时延超 1s 钳制进直方图并计 truncated（无负延迟离群值）；
+//   - 嵌套与离群（#48 审计结论，单测 pairSim 镜像验证）：entry/exit 按
+//     (CPU 隐含)×槽位（IRQ 号/vec 号）独立配对——同 CPU 不同 id 嵌套不串扰，
+//     同一 id 同一 CPU 不可能重入（中断线屏蔽/softirq 不嵌套），硬中断打断
+//     软中断走两张独立 map；exit 无 entry 计 exits_no_start，残留 ts 被下次
+//     entry 覆盖（无负延迟），时延超 1s 钳制并计 truncated；
+//   - 覆盖上界：irq≥256（GICv3 ARM64 可能超）/vec≥32 不入直方图，entry 侧
+//     计 out_of_range 并逐窗 degraded 可见（对账差值可解释，绝不静默丢）；
 //   - 唤醒起点孤儿由 sched_process_exit 之外的 2×窗口用户态清扫兜底。
 //
 // 高频中断全部内核侧聚合（IRQ 256 / vec 32 条目有界），不逐条上报事件。
@@ -59,6 +64,10 @@ const (
 	defaultInterval = 15 * time.Second
 	topK            = 8
 	orphanFactor    = 2
+
+	// 直方图覆盖上界（与 C 侧 IRQ_MAX_SLOTS / SOFTIRQ_MAX_VECS 严格一致）。
+	irqMaxSlots    = 256
+	softirqMaxVecs = 32
 )
 
 // softirqNames 是 vec 号 → 名称（内核 softirq 向量表，2.6 起稳定 ABI）。
@@ -273,6 +282,7 @@ type window struct {
 		Exits        uint64
 		ExitsNoStart uint64
 		Truncated    uint64
+		OutOfRange   uint64 // irq≥256/vec≥32 不入直方图（#48：对账差值可解释）
 	}
 
 	WakeHist []uint64
@@ -337,10 +347,17 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		w.IrqCounters.Exits += c.Exits
 		w.IrqCounters.ExitsNoStart += c.ExitsNoStart
 		w.IrqCounters.Truncated += c.Truncated
+		w.IrqCounters.OutOfRange += c.OutOfRange
 	}
 	zeroI := make([]irqIrqCounters, len(perCPUIrq))
 	if err := objs.IrqCounters.Put(uint32(0), zeroI); err != nil {
 		return w, fmt.Errorf("reset irq_counters: %w", err)
+	}
+	// #48：直方图覆盖范围之外的事件必须在本窗口显式可见（对账 gap 解释项）。
+	if w.IrqCounters.OutOfRange > 0 {
+		w.Degraded = append(w.Degraded, fmt.Sprintf(
+			"IRQ/vec 超出直方图覆盖（irq>=%d/vec>=%d）：%d 次仅计入 irq.stats.out_of_range",
+			irqMaxSlots, softirqMaxVecs, w.IrqCounters.OutOfRange))
 	}
 
 	// 唤醒直方图。
@@ -493,6 +510,7 @@ func (p *Probe) emit(w window) error {
 		"exits":           w.IrqCounters.Exits,
 		"exits_no_start":  w.IrqCounters.ExitsNoStart,
 		"truncated":       w.IrqCounters.Truncated,
+		"out_of_range":    w.IrqCounters.OutOfRange,
 		"degraded":        w.Degraded,
 	})
 	_ = p.em.EmitSensorRecord("wake.stats", map[string]any{

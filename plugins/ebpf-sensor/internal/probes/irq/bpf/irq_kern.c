@@ -8,10 +8,19 @@
  *   - sched:sched_wakeup     / sched:sched_switch（跨核唤醒子集，见下）
  *   - sched:sched_migrate_task（可选；缺失仅迁移计数为 0）
  *
- * 嵌套处理：entry/exit 起始时间按 (cpu 隐含) × irq 号（或 vec 号）独立槽位
- * 记录——同 CPU 上不同 irq 嵌套互不干扰；同一 irq 自嵌套覆盖外层时间戳，
- * 造成的测量误差由 exit 无 entry（no_start）与超上限截断计数兜底可观测。
- * 时延上限 1s（超出视为配对错乱的离群值：钳制进直方图并计 truncated++）。
+ * 嵌套与并发（manage-agent#48 正确性审计结论，单测 pairSim 镜像验证）：
+ *   - 槽位 = (CPU 隐含) × irq 号（或 vec 号），PERCPU 隔离——同 CPU 上不同
+ *     irq/vec 嵌套互不干扰（A entry, B entry, B exit, A exit 各配各的）；
+ *   - 同一 irq/vec 在同一 CPU 上不可能重入（硬中断处理期间该中断线被屏蔽；
+ *     软中断执行期间 in_serving_softirq() 使 irq_exit 不再进 __do_softirq，
+ *     同 vec 顺序执行不嵌套；共享中断线的多个 action 也是 entry/exit 顺序
+ *     配对）——同槽位快速连发（entry/exit ×N）逐次精确配对；
+ *   - 硬中断打断软中断走两张独立 map（irq_ts/softirq_ts），互不串扰；
+ *   - exit 无 entry（attach 竞态/自嵌套覆盖）计 exits_no_start；entry 后
+ *     exit 丢失时残留 ts 会被下一次 entry 覆盖（不产生负延迟）；时延上限
+ *     1s，超出钳制进直方图并计 truncated++；
+ *   - irq≥IRQ_MAX_SLOTS（256，GICv3 ARM64 可能超）/ vec≥32 的事件不入
+ *     直方图，但 entry 侧计 out_of_range——对账差值可解释，绝不静默丢。
  *
  * 唤醒延迟（sched.wakeup_latency）与 #10 runqlat 的分工：本探针只记录
  * 「跨核唤醒」子集（target_cpu != 当前 CPU，即需要 IPI/远程入队的路径），
@@ -126,8 +135,9 @@ struct {
 struct irq_counters {
 	__u64 entries;
 	__u64 exits;
-	__u64 exits_no_start; /* exit 无配对 entry（自嵌套覆盖/竞态） */
+	__u64 exits_no_start; /* exit 无配对 entry（attach 竞态/残留覆盖） */
 	__u64 truncated;      /* 超过 1s 的离群值钳制计数 */
+	__u64 out_of_range;   /* irq≥256/vec≥32 不入直方图（entry 侧计数，#48 对账可解释） */
 };
 
 struct {
@@ -272,8 +282,13 @@ static __always_inline int handler_exit(void *ts_map, void *stats_map, __u32 id,
 SEC("tracepoint/irq/irq_handler_entry")
 int tp_irq_entry(struct tp_irq_entry *ctx)
 {
-	if ((__u32)ctx->irq >= IRQ_MAX_SLOTS)
+	if ((__u32)ctx->irq >= IRQ_MAX_SLOTS) {
+		/* 覆盖范围之外：entry 侧计数（exit 侧不计，避免双计），对账可解释。 */
+		struct irq_counters *c = irq_cnt();
+		if (c)
+			c->out_of_range++;
 		return 0;
+	}
 	return handler_entry(&irq_ts, (__u32)ctx->irq);
 }
 
@@ -290,8 +305,12 @@ int tp_irq_exit(struct tp_irq_exit *ctx)
 SEC("tracepoint/irq/softirq_entry")
 int tp_softirq_entry(struct tp_softirq *ctx)
 {
-	if (ctx->vec >= SOFTIRQ_MAX_VECS)
+	if (ctx->vec >= SOFTIRQ_MAX_VECS) {
+		struct irq_counters *c = irq_cnt();
+		if (c)
+			c->out_of_range++;
 		return 0;
+	}
 	return handler_entry(&softirq_ts, ctx->vec);
 }
 

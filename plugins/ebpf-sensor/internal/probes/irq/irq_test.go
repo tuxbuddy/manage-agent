@@ -222,3 +222,188 @@ func TestCheckDecisions(t *testing.T) {
 		t.Fatalf("缺 bpf_syscall 应禁用且带原因: %+v", d)
 	}
 }
+
+// ---- #48 配对状态机模拟（scripted event sequences → 计数/延迟断言） ----
+
+// pairSim 是 irq_kern.c handler_entry/handler_exit 状态机的镜像：BPF C 无法
+// 在宿主单测直接驱动，按同一语义（per-槽位 ts、0=无、钳制截断、越界计数）
+// 复刻事件序列。C 侧改动必须同步本实现。
+type pairSample struct {
+	id    uint32
+	latUS uint64
+}
+
+type pairSim struct {
+	slots      map[uint32]uint64 // id → 起始 ts（0=无未配对 entry）
+	entries    uint64
+	exits      uint64
+	noStart    uint64
+	truncated  uint64
+	outOfRange uint64
+	samples    []pairSample
+}
+
+func newPairSim() *pairSim { return &pairSim{slots: map[uint32]uint64{}} }
+
+// entry 对应 handler_entry：越界在 entry 侧计 out_of_range，否则记槽位 ts。
+func (s *pairSim) entry(id, maxID, tsNS uint64) {
+	if id >= maxID {
+		s.outOfRange++
+		return
+	}
+	s.entries++
+	s.slots[uint32(id)] = tsNS
+}
+
+// exit 对应 handler_exit：无 ts → noStart；否则配对、按 cap 钳制并清槽位。
+func (s *pairSim) exit(id, maxID, tsNS, capUS uint64) {
+	if id >= maxID {
+		return // 与 C 一致：exit 侧越界静默（entry 侧已计数，避免双计）
+	}
+	start := s.slots[uint32(id)]
+	if start == 0 {
+		s.noStart++
+		return
+	}
+	s.exits++
+	latUS := (tsNS - start) / 1000
+	s.slots[uint32(id)] = 0
+	if latUS > capUS {
+		s.truncated++
+		latUS = capUS
+	}
+	s.samples = append(s.samples, pairSample{id: uint32(id), latUS: latUS})
+}
+
+// TestPairSimNestedInterleaved：同 CPU 嵌套（A entry, B entry, B exit, A exit）
+// 跨槽位互不串扰——各自延迟精确。
+func TestPairSimNestedInterleaved(t *testing.T) {
+	s := newPairSim()
+	const capUS = 1_000_000
+	s.entry(24, 256, 1_000_000)           // A 进入
+	s.entry(25, 256, 1_010_000)           // B 打断 A（10µs 后）
+	s.exit(25, 256, 1_110_000, capUS)     // B 先出 → 100µs
+	s.exit(24, 256, 1_500_000, capUS)     // A 后出 → 500µs
+	if s.exits != 2 || s.noStart != 0 || s.truncated != 0 {
+		t.Fatalf("嵌套配对计数错误: %+v", s)
+	}
+	if len(s.samples) != 2 || s.samples[0] != (pairSample{25, 100}) || s.samples[1] != (pairSample{24, 500}) {
+		t.Fatalf("嵌套延迟应各自精确: %+v", s.samples)
+	}
+}
+
+// TestPairSimSequentialSameID：同一 id 快速连发（共享中断线多 action/软中断
+// 顺序重入）——逐次精确配对，无残留。
+func TestPairSimSequentialSameID(t *testing.T) {
+	s := newPairSim()
+	const capUS = 1_000_000
+	for i := uint64(0); i < 3; i++ {
+		base := 1_000_000 + i*1_000_000
+		s.entry(7, 256, base)
+		s.exit(7, 256, base+42_000, capUS)
+	}
+	if s.exits != 3 || s.noStart != 0 || len(s.samples) != 3 {
+		t.Fatalf("连发配对错误: %+v", s)
+	}
+	for i, sm := range s.samples {
+		if sm.latUS != 42 {
+			t.Fatalf("第 %d 次延迟应 42µs，got %d", i, sm.latUS)
+		}
+	}
+	if s.slots[7] != 0 {
+		t.Fatal("配对后槽位必须清零")
+	}
+}
+
+// TestPairSimExitWithoutEntry：exit 无 entry（attach 竞态）→ exits_no_start，
+// 不产样本。
+func TestPairSimExitWithoutEntry(t *testing.T) {
+	s := newPairSim()
+	s.exit(9, 256, 1_000_000, 1_000_000)
+	if s.noStart != 1 || s.exits != 0 || len(s.samples) != 0 {
+		t.Fatalf("无 entry 的 exit 应只计 noStart: %+v", s)
+	}
+}
+
+// TestPairSimEntryWithoutExitReuse：entry 后 exit 丢失（探针中途卸载类竞态）
+// ——残留 ts 被下一次 entry 覆盖，不产生负延迟；再来的孤立 exit 计 noStart。
+func TestPairSimEntryWithoutExitReuse(t *testing.T) {
+	s := newPairSim()
+	const capUS = 1_000_000
+	s.entry(3, 256, 1_000_000) // exit 丢失
+	s.entry(3, 256, 10_000_000)
+	s.exit(3, 256, 10_500_000, capUS)
+	if len(s.samples) != 1 || s.samples[0].latUS != 500 {
+		t.Fatalf("覆盖后应从新 entry 起算 500µs: %+v", s.samples)
+	}
+	s.exit(3, 256, 11_000_000, capUS) // 孤立 exit
+	if s.noStart != 1 {
+		t.Fatalf("孤立 exit 应计 noStart: %+v", s)
+	}
+	for _, sm := range s.samples {
+		if sm.latUS > capUS {
+			t.Fatalf("不应出现超上限样本: %+v", sm)
+		}
+	}
+}
+
+// TestPairSimTruncatedCap：超 1s 离群值钳制进直方图并计 truncated（无负值）。
+func TestPairSimTruncatedCap(t *testing.T) {
+	s := newPairSim()
+	const capUS = 1_000_000
+	s.entry(1, 256, 1_000_000)
+	s.exit(1, 256, 2_001_000_000, capUS) // 2s
+	if s.truncated != 1 || len(s.samples) != 1 || s.samples[0].latUS != capUS {
+		t.Fatalf("超上限应钳制为 1s 并计 truncated: %+v", s)
+	}
+}
+
+// TestPairSimOutOfRange：irq≥256 / vec≥32 不入直方图，entry 侧计
+// out_of_range（exit 侧静默，避免双计）——对账 gap 显式可解释。
+func TestPairSimOutOfRange(t *testing.T) {
+	s := newPairSim()
+	s.entry(300, 256, 1_000_000)
+	s.exit(300, 256, 2_000_000, 1_000_000)
+	s.entry(40, 32, 1_000_000) // vec 越界（软中断上界 32）
+	s.exit(40, 32, 1_000_000, 1_000_000)
+	if s.outOfRange != 2 || s.entries != 0 || s.exits != 0 || len(s.samples) != 0 {
+		t.Fatalf("越界事件应只计 out_of_range: %+v", s)
+	}
+}
+
+// TestEmitIrqStatsOutOfRange：out_of_range>0 的窗口必须在 irq.stats 可见并带
+// degraded 说明（绝不静默丢覆盖外事件）。
+func TestEmitIrqStatsOutOfRange(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{
+		em: em, interval: defaultInterval, agentID: "node-1",
+		irqNames:   map[uint32]string{},
+		interrupts: func() (string, error) { return "", nil },
+	}
+	w := newWindow()
+	w.WindowStart = mustTime(t, "2026-12-12T00:00:17Z")
+	w.WindowEnd = mustTime(t, "2026-12-12T00:00:32Z")
+	w.IrqCounters.Entries = 10
+	w.IrqCounters.OutOfRange = 5
+	w.Degraded = append(w.Degraded, "IRQ/vec 超出直方图覆盖（irq>=256/vec>=32）：5 次仅计入 irq.stats.out_of_range")
+
+	if err := p.emit(w); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	var stats map[string]any
+	for _, r := range em.records {
+		if r["record"] == "irq.stats" {
+			stats = r
+		}
+	}
+	if stats == nil {
+		t.Fatalf("缺少 irq.stats: %+v", em.records)
+	}
+	if stats["out_of_range"] != uint64(5) {
+		t.Fatalf("irq.stats 应带 out_of_range=5: %+v", stats)
+	}
+	deg, _ := stats["degraded"].([]string)
+	if len(deg) != 1 || !strings.Contains(deg[0], "覆盖") {
+		t.Fatalf("degraded 应含覆盖说明: %+v", stats["degraded"])
+	}
+}
