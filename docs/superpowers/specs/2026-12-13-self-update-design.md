@@ -203,6 +203,8 @@ manage-agent 目前有三条互不统口的升级路径：
 ```
 1) 下载产物已在 staging 且三道闸门通过
 2) 备份：copy 当前二进制 → <install>/manage-agent.prev.tmp → rename → manage-agent.prev
+   ★ 安装目录被 `chattr +i` 锁住（`cmd/manage-agent/main.go` 既有行为），写文件前必须开「可写窗口」：
+   `chattr -i` → 写 → `chattr +i`（解除与恢复都必须做，否则升级会因 EPERM 失败）
 3) 写 pending.json（原子写：tmp + rename）：
    { "from_version", "to_version", "sha256", "key_id", "prev_path",
      "installed_at", "attempts": 0, "boot_id": <本次启动 id> }
@@ -282,7 +284,7 @@ manage-agent 目前有三条互不统口的升级路径：
 
 ### 9.2 事件字段
 
-每条事件：`ts`、`event`（`fetched` / `selected` / `noop` / `downloading` / `verify_failed` / `signature_rejected` / `replaced` / `succeeded` / `rolled_back` / `blocked` / `deferred`）、`from_version`、`to_version`、`sha256`、`key_id`、`channel`、`detail`。
+每条事件：`ts`、`event`（`fetched` / `manifest_failed` / `selected` / `noop` / `downloading` / `download_failed` / `verify_failed` / `signature_rejected` / `replaced` / `succeeded` / `rolled_back` / `blocked` / `deferred`）、`from_version`、`to_version`、`sha256`、`key_id`、`channel`、`detail`。
 
 事件 id = `sha256(version + sha256 + event + ts)`，用于上报幂等去重。
 

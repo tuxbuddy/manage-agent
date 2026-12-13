@@ -18,6 +18,7 @@ type Config struct {
 	Taskrunner        TaskrunnerConfig   `yaml:"taskrunner" json:"taskrunner"`
 	PluginsConfDir    string             `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
 	ControlPlane      ControlPlaneConfig `yaml:"control_plane" json:"control_plane"`
+	SelfUpdate        SelfUpdateConfig   `yaml:"self_update" json:"self_update"`
 }
 
 // ControlPlaneConfig 启用后 agent 走 HTTP 协议直连 manage-service：
@@ -86,6 +87,47 @@ type ControlPlaneConfig struct {
 	InventoryIntervalSec int `yaml:"inventory_interval_sec" json:"inventory_interval_sec,omitempty"`
 	// ArtifactDir 物料下载临时目录；缺省 <data_dir>/artifacts。
 	ArtifactDir string `yaml:"artifact_dir" json:"artifact_dir,omitempty"`
+}
+
+// SelfUpdateConfig 配置独立自助升级通道（清单 schema: agent-release-manifest/v1）。
+//
+// 该通道不依赖控制面任务、也不依赖 SSH：agent 自己拉清单、自己校验、
+// 自己替换二进制，失败自动回滚。默认关闭 —— 升级属于高危能力，
+// 与 execute_commands / enable_ops / allow_upgrade 同一纪律。
+type SelfUpdateConfig struct {
+	// Enabled 总开关；缺省 false。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// ManifestURL 是版本清单地址（https）。
+	ManifestURL string `yaml:"manifest_url" json:"manifest_url,omitempty"`
+	// Channel 是通道：stable / beta。
+	Channel string `yaml:"channel" json:"channel,omitempty"`
+	// KeysFile 是受信任的签名公钥文件；RevokedKeysFile 是吊销列表。
+	KeysFile        string `yaml:"keys_file" json:"keys_file,omitempty"`
+	RevokedKeysFile string `yaml:"revoked_keys_file" json:"revoked_keys_file,omitempty"`
+	// CAFile 是校验清单/制品 HTTPS 时使用的 CA；为空则用系统根证书。
+	CAFile string `yaml:"ca_file" json:"ca_file,omitempty"`
+	// InsecureSkipVerify 跳过 TLS 校验；默认 false，开启会留审计事件。
+	InsecureSkipVerify bool `yaml:"insecure_skip_verify" json:"insecure_skip_verify,omitempty"`
+	// AuthToken 是拉清单时附带的令牌（可选）。
+	AuthToken string `yaml:"auth_token" json:"auth_token,omitempty"`
+	// PollIntervalSec 轮询周期（最小 300）；JitterSec 是抖动上限。
+	PollIntervalSec int `yaml:"poll_interval_sec" json:"poll_interval_sec,omitempty"`
+	JitterSec       int `yaml:"jitter_sec" json:"jitter_sec,omitempty"`
+	// DownloadTimeoutSec 单次下载超时。
+	DownloadTimeoutSec int `yaml:"download_timeout_sec" json:"download_timeout_sec,omitempty"`
+	// MinFreeMB 下载前的可用空间下限。
+	MinFreeMB int64 `yaml:"min_free_mb" json:"min_free_mb,omitempty"`
+	// MaxVersion 是版本上限（人工灰度闸门）；AllowDowngrade 允许降级。
+	MaxVersion     string `yaml:"max_version" json:"max_version,omitempty"`
+	AllowDowngrade bool   `yaml:"allow_downgrade" json:"allow_downgrade,omitempty"`
+	// AllowInContainer 保留给将来支持容器内自更新；当前实现恒拒绝容器形态。
+	AllowInContainer bool `yaml:"allow_in_container" json:"allow_in_container,omitempty"`
+	// HealthCheckTimeoutSec 是升级后的健康确认窗口。
+	HealthCheckTimeoutSec int `yaml:"health_check_timeout_sec" json:"health_check_timeout_sec,omitempty"`
+	// MaxBootAttempts 是判定崩溃循环的启动次数阈值；缺省 2。
+	MaxBootAttempts int `yaml:"max_boot_attempts" json:"max_boot_attempts,omitempty"`
+	// ReportToControlPlane 是否把事件补报给控制面（端点落地前只落本地）。
+	ReportToControlPlane bool `yaml:"report_to_control_plane" json:"report_to_control_plane,omitempty"`
 }
 
 // TaskrunnerConfig 控制 run_artifact 任务的本地落盘与清理策略。
@@ -177,6 +219,17 @@ func DefaultConfig() *Config {
 			OpsApplyRoot:           "/",
 			MetricsIntervalSec:     60,
 			InventoryIntervalSec:   6 * 3600,
+		},
+		SelfUpdate: SelfUpdateConfig{
+			// 默认关闭：升级是高危能力，必须显式开启。
+			Enabled:               false,
+			Channel:               "stable",
+			PollIntervalSec:       3600,
+			JitterSec:             300,
+			DownloadTimeoutSec:    900,
+			MinFreeMB:             200,
+			HealthCheckTimeoutSec: 120,
+			MaxBootAttempts:       2,
 		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们

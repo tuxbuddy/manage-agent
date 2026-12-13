@@ -330,7 +330,103 @@ sudo systemctl start manage-agent
 **注意**：`/opt/manage-agent/data/` 保留，`client.crt`、`ongoing.db` 不可丢失，
 否则 agent_id 会作废重新注册。
 
-## 8. 卸载
+## 8. 独立自助升级通道（self-update）
+
+除控制面下发任务（§7.1）与 SSH 脚本（`manage` 仓 `scripts/upgrade-agent-fleet.sh`）外，
+agent 还有一条**完全独立**的升级通道：它自己拉版本清单、自己校验、自己替换二进制，
+**不依赖控制面任务，也不依赖 SSH**。
+
+### 8.1 适用范围
+
+| 形态 | 自更新 | 说明 |
+|---|---|---|
+| systemd 直装的裸机 / VM | 支持 | 本节描述的形态 |
+| 容器（k8s DaemonSet / docker） | 恒拒绝 | 二进制来自镜像，替换容器可写层会在 Pod 重建后丢失 |
+
+容器形态下 agent 会记一条 `deferred` 事件并跳过升级，集群内节点的升级走镜像滚动
+（`manage` 仓 `scripts/rollout-agent-fleet.sh` 与 `kubectl rollout`）。
+
+### 8.2 开启方式
+
+```yaml
+self_update:
+  enabled: true
+  manifest_url: "https://dl.example.com/tuxbuddy/manifest.json"
+  channel: "stable"
+  keys_file: "/opt/manage-agent/data/release-keys.pem"
+  ca_file: "/opt/manage-agent/data/ca.crt"
+```
+
+公钥文件（`release-keys.pem`）是**受信任的签名公钥集合**：PEM 格式，每个公钥一个
+`PUBLIC KEY` block，`key_id` 取公钥 SPKI(DER) 的 SHA-256 前 16 位。轮换时把新公钥
+追加进文件即可（文件按 mtime 热加载，无需重启）；吊销则把 `key_id` 写进
+`release-keys.revoked`（每行一个）。
+
+### 8.3 升级流程与三重校验
+
+```
+拉清单 -> 选版本 -> 下载（断点续传） -> 三重校验 -> 备份旧二进制 -> 原子替换 -> 退出 -> systemd 拉起
+```
+
+三重校验（任一不过即拒绝升级、当前版本纹丝不动）：
+
+1. **sha256 必填校验** —— 期望值为空一律拒绝（不复刻旧通道「空值即放行」的行为）；
+2. **ed25519 签名** —— 按**条目**签名，key_id 未知或已吊销即拒绝；
+3. **制品形态** —— ELF 魔数 + 64 位 + 架构匹配 + 大小匹配。
+
+清单 schema 为 `agent-release-manifest/v1`，条目形如：
+
+```json
+{
+  "version": "0.3.0",
+  "os": "linux",
+  "arch": "arm64",
+  "url": "https://dl.example.com/tuxbuddy/manage-agent/0.3.0/manage-agent-linux-arm64",
+  "sha256": "6eb16d470787e4428b766e5b17478408e824b2793dcf9945a2f5d202f69eaff6",
+  "size": 13208688,
+  "signature": "<base64 ed25519 分离签名>",
+  "key_id": "3f2a91c0b7d45e68"
+}
+```
+
+### 8.4 回滚与熔断
+
+- 替换前把旧二进制备份为 `/opt/manage-agent/manage-agent.prev`；
+- 新进程启动时做自检（版本对得上、配置能重新解析、数据目录可写）；
+- 自检失败或崩溃循环（启动次数 >= `max_boot_attempts`）→ **自动换回旧版本**并退出，
+  由 systemd 拉起旧二进制；
+- 回滚后该版本被写入 `blocked.json` **熔断**，不再自动重试（避免「升级 -> 崩溃 -> 回滚 ->
+  又升级」的循环）；解除需运维显式删除该条目。
+
+### 8.5 事件与排障
+
+事件先落本地 journal（`<data_dir>/selfupdate/journal.jsonl`），断网不丢：
+
+| 事件 | 含义 |
+|---|---|
+| `fetched` / `manifest_failed` | 清单拉取结果 |
+| `selected` / `noop` | 版本选择结果（`noop` 的 detail 是原因） |
+| `downloading` / `download_failed` | 下载 |
+| `verify_failed` / `signature_rejected` | 三重校验 |
+| `replaced` / `succeeded` / `rolled_back` / `blocked` / `deferred` | 替换、健康确认、回滚、熔断、容器形态跳过 |
+
+```bash
+# 看最近的自更新事件
+tail -n 50 /opt/manage-agent/data/selfupdate/journal.jsonl
+
+# 看升级状态与熔断列表
+cat /opt/manage-agent/data/selfupdate/pending.json      # 升级未确认时存在
+cat /opt/manage-agent/data/selfupdate/blocked.json      # 熔断列表
+```
+
+### 8.6 与其它升级路径的关系
+
+- 本通道与控制面 `upgrade` 动作（`control_plane.allow_upgrade`）**不要同时开启**：
+  两者都会替换同一个二进制，而旧通道尚未接入本通道的升级锁；
+- 旧通道的校验口径（MD5 / 空值放行）未在本期收口，见 issue #4；
+- 本通道与 SSH 脚本的关系：先用本通道铺开，最后几台因权限拿不到的再用脚本兜。
+
+## 9. 卸载
 
 使用仓库提供的 `uninstall.sh`（`scripts/uninstall.sh`）：
 
@@ -346,7 +442,7 @@ sudo /opt/manage-agent/uninstall.sh    # 如未拷贝可直接用 tar 里的脚�
 卸载后 Gateway 侧的 agent_id 将随心跳超时变为 OFFLINE；如需从
 task-manager 清理注册记录，使用平台的下线接口。
 
-## 9. 批量部署参考（Ansible）
+## 10. 批量部署参考（Ansible）
 
 仅作参考，生产请按自己的 inventory 与密钥规范改写：
 

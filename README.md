@@ -79,6 +79,7 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 - **mTLS 身份**：首次启动向 `asset-manager` 发起注册 + 证书签发；后续连接全部携带客户端证书。
 - **自保护**：使用 Linux cgroup 限制自身的 CPU / 内存占用，避免"运维代理反而成为事故源头"。
 - **热升级**：收到 `ACTION_UPGRADE` 后拉取新版本二进制、优雅退出、由 systemd 拉起新进程。
+- **自助升级**：独立通道 —— agent 自己拉版本清单（sha256 必填 + ed25519 验签 + ELF 形态校验），自主替换二进制，失败自动回滚并熔断；不依赖控制面任务，也不依赖 SSH，仅 systemd 直装形态可用（容器形态恒拒绝）。
 - **指纹识别**：启动时采集主机指纹（MAC + uuid + hostname）用于唯一标识；实现位于 `internal/fingerprint/`。
 
 ## 端口与接口

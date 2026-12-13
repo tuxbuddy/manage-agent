@@ -51,39 +51,46 @@ func (d *Downloader) Download(ctx context.Context, rawURL, dest string, expectSi
 		offset = st.Size()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("build request: %w", err)
-	}
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-
 	client := d.Client
 	if client == nil {
 		client = &http.Client{}
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download %s: %w", rawURL, err)
+
+	var resp *http.Response
+	flags := os.O_CREATE | os.O_WRONLY
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return "", fmt.Errorf("build request: %w", err)
+		}
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		resp, err = client.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("download %s: %w", rawURL, err)
+		}
+		switch resp.StatusCode {
+		case http.StatusOK:
+			// 服务端不支持续传：从头重下。
+			flags |= os.O_TRUNC
+			offset = 0
+		case http.StatusPartialContent:
+			flags |= os.O_APPEND
+		case http.StatusRequestedRangeNotSatisfiable:
+			// 断点已失效：丢弃残留并从头重下（重试一次）。
+			resp.Body.Close()
+			_ = os.Remove(part)
+			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+			offset = 0
+			continue
+		default:
+			resp.Body.Close()
+			return "", fmt.Errorf("download %s: unexpected status %d", rawURL, resp.StatusCode)
+		}
+		break
 	}
 	defer resp.Body.Close()
-
-	flags := os.O_CREATE | os.O_WRONLY
-	switch resp.StatusCode {
-	case http.StatusOK:
-		// 服务端不支持续传：从头重下。
-		flags |= os.O_TRUNC
-		offset = 0
-	case http.StatusPartialContent:
-		flags |= os.O_APPEND
-	case http.StatusRequestedRangeNotSatisfiable:
-		// 断点已失效：丢弃残留重下。
-		flags |= os.O_TRUNC
-		offset = 0
-	default:
-		return "", fmt.Errorf("download %s: unexpected status %d", rawURL, resp.StatusCode)
-	}
 
 	f, err := os.OpenFile(part, flags, 0o755)
 	if err != nil {

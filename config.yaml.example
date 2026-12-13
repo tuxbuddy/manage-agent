@@ -76,3 +76,26 @@ control_plane:
   enable_inventory: false
   inventory_interval_sec: 21600
   artifact_dir: ""
+
+# 独立自助升级通道（self-update）：agent 自己拉清单、自己校验、自己替换二进制，
+# 不依赖控制面任务、也不依赖 SSH。仅适用于 systemd 直装的裸机 / VM；
+# 容器（DaemonSet）形态下二进制来自镜像，agent 会恒拒绝自更新。
+self_update:
+  enabled: false
+  manifest_url: ""            # 版本清单地址（https）
+  channel: "stable"           # stable | beta
+  keys_file: "/opt/manage-agent/data/release-keys.pem"
+  revoked_keys_file: "/opt/manage-agent/data/release-keys.revoked"
+  ca_file: ""                 # 校验清单/制品 HTTPS 用的 CA；为空用系统根证书
+  insecure_skip_verify: false
+  auth_token: ""              # 拉清单时的可选令牌
+  poll_interval_sec: 3600
+  jitter_sec: 300
+  download_timeout_sec: 900
+  min_free_mb: 200
+  max_version: ""             # 版本上限（人工灰度闸门）
+  allow_downgrade: false
+  allow_in_container: false   # 容器形态恒拒绝，此项仅为将来预留
+  health_check_timeout_sec: 120
+  max_boot_attempts: 2        # 超过即判定崩溃循环并自动回滚
+  report_to_control_plane: true
