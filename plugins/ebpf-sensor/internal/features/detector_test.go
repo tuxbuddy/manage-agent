@@ -183,8 +183,8 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 		{
 			name:   "modern kernel: ringbuf for event probes, none for aggregation-only",
 			mutate: func(c []Check) []Check { return c }, btfOK: true,
-			wantEn: []bool{true, true, true, true, true, true, true, true},
-			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", "", ""},
+			wantEn: []bool{true, true, true, true, true, true, true, true, true},
+			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", "", "", ""},
 		},
 		{
 			name: "kernel without ringbuf disables only the event probes",
@@ -194,21 +194,21 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:     true,
-			wantEn:    []bool{true, false, true, false, true, true, true, true},
-			wantTr:    []Transport{"", "", "", "", "", "", "", ""},
+			wantEn:    []bool{true, false, true, false, true, true, true, true, true},
+			wantTr:    []Transport{"", "", "", "", "", "", "", "", ""},
 			wantSub:   "no usable event transport",
 			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 		{
 			name:   "missing BTF disables only the CO-RE probe",
 			mutate: func(c []Check) []Check { return c }, btfOK: false,
-			wantEn:    []bool{true, true, false, true, true, true, true, true},
-			wantTr:    []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", "", ""},
+			wantEn:    []bool{true, true, false, true, true, true, true, true, true},
+			wantTr:    []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", "", "", ""},
 			wantSub:   CheckBTF,
 			wantProbe: []string{"tcp_retrans"},
 		},
 		{
-			name: "seccomp blocks bpf syscall disables all probes with reason",
+			name: "seccomp blocks bpf syscall disables all BPF probes with reason",
 			mutate: func(c []Check) []Check {
 				for i := range c {
 					c[i].OK = false
@@ -217,7 +217,8 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:   true,
-			wantEn:  []bool{false, false, false, false, false, false, false, false},
+			wantEn:  []bool{false, false, false, false, false, false, false, false, true},
+			wantTr:  []Transport{"", "", "", "", "", "", "", "", ""},
 			wantSub: "seccomp",
 		},
 		{
@@ -228,7 +229,8 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:   true,
-			wantEn:  []bool{false, false, false, false, false, false, false, false},
+			wantEn:  []bool{false, false, false, false, false, false, false, false, true},
+			wantTr:  []Transport{"", "", "", "", "", "", "", "", ""},
 			wantSub: CheckTracepoint,
 		},
 		{
@@ -239,13 +241,13 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:     true,
-			wantEn:    []bool{true, false, true, false, true, true, true, true},
-			wantTr:    []Transport{"", "", "", "", "", "", "", ""},
+			wantEn:    []bool{true, false, true, false, true, true, true, true, true},
+			wantTr:    []Transport{"", "", "", "", "", "", "", "", ""},
 			wantSub:   "no usable event transport",
 			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 	}
-	probes := []string{"sched_runqlat", "blockio_latency", "tcp_retrans", "oom_events", "reclaim_skbdrop", "vfs_pagefault", "irq_wakeup", "offcpu"}
+	probes := []string{"sched_runqlat", "blockio_latency", "tcp_retrans", "oom_events", "reclaim_skbdrop", "vfs_pagefault", "irq_wakeup", "offcpu", "profile_oncpu"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := Report{Checks: tc.mutate(fullBPFChecks())}
@@ -264,7 +266,13 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 					t.Fatalf("probe %s Enabled = %v, want %v (reason=%s)", d.Probe, d.Enabled, tc.wantEn[i], d.Reason)
 				}
 				if tc.wantEn[i] {
-					if d.Quality != QualityValid || d.Transport != tc.wantTr[i] || d.Reason != "" {
+					// perf_event 直挂探针恒可用，但必须带豁免口径标注；
+					// 其余启用决策不带 reason。
+					wantReason := ""
+					if d.Probe == "profile_oncpu" {
+						wantReason = PerfEventExemptNote
+					}
+					if d.Quality != QualityValid || d.Transport != tc.wantTr[i] || d.Reason != wantReason {
 						t.Fatalf("unexpected enabled decision: %+v", d)
 					}
 				} else {
@@ -331,6 +339,10 @@ func TestDetector_RealProberSmoke(t *testing.T) {
 		t.Fatalf("non-Linux must not report bpf_syscall supported")
 	}
 	for _, dec := range Plan(DefaultRequirements(), rep) {
+		if dec.Reason == PerfEventExemptNote {
+			// perf_event 直挂探针（profile_oncpu）不经 bpf() 门控，恒判可用。
+			continue
+		}
 		if dec.Enabled && !rep.Supports(CheckBPFSyscall) {
 			t.Fatalf("probe enabled without bpf_syscall: %+v", dec)
 		}

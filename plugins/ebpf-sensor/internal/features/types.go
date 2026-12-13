@@ -147,6 +147,10 @@ func (r Report) UnsupportedReasons() []string {
 	return out
 }
 
+// PerfEventExemptNote 是 perf_event 直挂探针在 doctor 决策里的诚实标注：
+// 该探针不经 bpf() 能力位门控（不加载 BPF 程序），恒判可用。
+const PerfEventExemptNote = "perf_event(bpf-gate-exempt)"
+
 // ProbeRequirement 描述一个探针运行所需的内核能力。
 type ProbeRequirement struct {
 	// Name 探针唯一标识，如 sched_runqlat。
@@ -157,6 +161,11 @@ type ProbeRequirement struct {
 	NeedsProg string
 	// Transports 可接受的事件传输通道，按优先级排列（前者不可用时回退到后者）。
 	Transports []Transport
+	// PerfEventOnly 表示探针走 perf_event_open 直挂（不加载 BPF 程序，
+	// 不依赖 bpf() 能力位，如 profile_oncpu）。此类探针在 doctor 决策里
+	// 恒 Enabled=true 并以 PerfEventExemptNote 标注豁免口径——否则 runner
+	// 真跑了该探针而 doctor 清单缺席，CI 矩阵会误报「命名口径漂移」NOTE。
+	PerfEventOnly bool
 }
 
 // ProbeDecision 是某个探针在当前内核上的调度决策。
@@ -185,6 +194,17 @@ func transportCheckName(t Transport) string {
 func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 	out := make([]ProbeDecision, 0, len(reqs))
 	for _, req := range reqs {
+		if req.PerfEventOnly {
+			// perf_event 直挂探针：bpf() 位不适用（纯 perf_event_open 采样），
+			// 恒判可用并如实标注豁免口径，保持 doctor 清单与 runner 事件同集。
+			out = append(out, ProbeDecision{
+				Probe:   req.Name,
+				Enabled: true,
+				Quality: QualityValid,
+				Reason:  PerfEventExemptNote,
+			})
+			continue
+		}
 		var reasons []string
 		if !rep.Supports(CheckBPFSyscall) {
 			reasons = append(reasons, CheckBPFSyscall+": "+rep.Reason(CheckBPFSyscall))
@@ -247,7 +267,11 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //   - irq_wakeup（#23）：irq/sched 经典 tracepoint（migrate_task 可选降级），
 //     无 BTF 依赖；纯 map 聚合输出；
 //   - offcpu（#16）：sched_switch 经典 tracepoint，无 BTF 依赖；纯 map 聚合
-//     输出（profile_oncpu 走 perf_event，不依赖 BPF 能力位，不在本表）。
+//     输出；
+//   - profile_oncpu（#16）：perf_event_open 直挂采样（PERF_TYPE_SOFTWARE
+//     CPU_CLOCK，不加载 BPF 程序），不依赖 bpf() 能力位——以 PerfEventOnly
+//     单独列入，doctor 标注 PerfEventExemptNote，保持 doctor 清单与 runner
+//     事件同集（否则 CI 矩阵误报「事件存在但 doctor 未列出」NOTE）。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -259,5 +283,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "vfs_pagefault", NeedsProg: CheckTracepoint},
 		{Name: "irq_wakeup", NeedsProg: CheckTracepoint},
 		{Name: "offcpu", NeedsProg: CheckTracepoint},
+		{Name: "profile_oncpu", PerfEventOnly: true},
 	}
 }

@@ -7,9 +7,10 @@
 //   - 进程级回收 Top-K（LRU 4096）；
 //   - net.skb_drop 计数：内核 ≥5.17 读 reason 枚举（数值→名称由用户态从
 //     tracefs format 的 __print_symbolic 表提取，内核自述零伪造；表不可用时
-//     如实输出十进制码）；<5.17 时 reason 字段是 padding，一律忽略，降级为
-//     丢弃调用点地址经 kallsyms 符号化（解析失败输出十六进制原始地址并
-//     标注 unresolved，绝不伪造符号名）；
+//     如实输出十进制码）；<5.17 的 kfree_skb 事件没有 reason 字段（挂载期
+//     越界读 ctx->reason 会被内核以 EACCES 拒绝，见 skbAttachChain），改挂
+//     legacy 形态并一律忽略 reason，降级为丢弃调用点地址经 kallsyms 符号化
+//     （解析失败输出十六进制原始地址并标注 unresolved，绝不伪造符号名）；
 //   - 设备维度（(reason, ifindex) 交叉聚合）依赖 BTF CO-RE 读 skb->dev；
 //     BTF 缺失自动改挂无设备版本程序，退化为 reason/call-site 维度。
 //
@@ -156,18 +157,17 @@ func (p *Probe) Start(ctx context.Context) error {
 		return fmt.Errorf("load BPF objects: %w", err)
 	}
 	p.mu.Lock()
-	useDev := p.kernelDropReasonBTF()
+	kernelReason, devBTF := p.kernelDropReason, p.devBTF
 	p.mu.Unlock()
 
-	// 必备 tracepoint：vmscan begin/end + kfree_skb（二选一形态）。
+	// 必备 tracepoint：vmscan begin/end（两程序都不读 ctx 专有字段，
+	// 4.19→6.x 布局漂移免疫）。
 	for _, tp := range []struct {
 		group, name string
 		prog        *ebpf.Program
-		optional    bool
 	}{
-		{"vmscan", "mm_vmscan_direct_reclaim_begin", objs.TpReclaimBegin, false},
-		{"vmscan", "mm_vmscan_direct_reclaim_end", objs.TpReclaimEnd, false},
-		{"skb", "kfree_skb", objs.TpKfreeSkb, false},
+		{"vmscan", "mm_vmscan_direct_reclaim_begin", objs.TpReclaimBegin},
+		{"vmscan", "mm_vmscan_direct_reclaim_end", objs.TpReclaimEnd},
 	} {
 		l, err := link.Tracepoint(tp.group, tp.name, tp.prog, nil)
 		if err != nil {
@@ -179,16 +179,33 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.mu.Unlock()
 	}
 
-	// BTF 可用时改挂带设备归因的 kfree_skb 程序（两个程序挂同一 tracepoint，
-	// 全部卸载由 Close 兜底；BTF 缺失时跳过并记录，已挂的基础形态不受影响）。
-	if useDev {
-		if l, err := link.Tracepoint("skb", "kfree_skb", objs.TpKfreeSkbDev, nil); err == nil {
-			p.mu.Lock()
-			p.links = append(p.links, l)
-			p.mu.Unlock()
-		} else {
-			p.recordDegraded(fmt.Sprintf("attach skb:kfree_skb device variant unavailable (%v): reason-only attribution", err))
+	// kfree_skb：挂载链选形态（语义见 skbAttachChain）——同一 tracepoint 只挂
+	// 链上第一个成功的程序（挂两个会让每次丢包被 record_drop_common 计两遍）；
+	// 首选失败回退并如实降级，全部失败才整体失败。
+	chain := skbAttachChain(objs, kernelReason, devBTF)
+	attached := -1
+	var firstErr error
+	for i, cand := range chain {
+		l, err := link.Tracepoint("skb", "kfree_skb", cand.prog, nil)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if i == len(chain)-1 {
+				_ = objs.Close()
+				return fmt.Errorf("attach skb:kfree_skb (%s): %w", cand.form, err)
+			}
+			continue
 		}
+		p.mu.Lock()
+		p.links = append(p.links, l)
+		p.mu.Unlock()
+		attached = i
+		break
+	}
+	if attached > 0 {
+		p.recordDegraded(fmt.Sprintf("attach skb:kfree_skb %s unavailable (%v): falling back to %s",
+			chain[0].form, firstErr, chain[attached].form))
 	}
 
 	// 挂载全部成功后才登记 objs：tick/Close 都按 p.objs 取用。
@@ -203,8 +220,39 @@ func (p *Probe) Start(ctx context.Context) error {
 	return nil
 }
 
-// kernelDropReasonBTF 依据能力报告判断能否挂载带设备维度的 kfree_skb 变体。
-func (p *Probe) kernelDropReasonBTF() bool { return p.devBTF }
+// skbAttachCandidate 是 kfree_skb 挂载链上的一个候选（形态名 + 程序）。
+type skbAttachCandidate struct {
+	form string
+	prog *ebpf.Program
+}
+
+// skbAttachChain 按内核能力给出 skb:kfree_skb 的挂载候选链（首选 → 回退）。
+// 同一 tracepoint 只挂链上第一个成功的程序（挂两个会让每次丢包被
+// record_drop_common 计两遍）：
+//
+//	kernel ≥5.17 + BTF → tp_kfree_skb_dev（reason+设备）→ tp_kfree_skb（reason）
+//	kernel ≥5.17       → tp_kfree_skb（reason）
+//	kernel <5.17 + BTF → tp_kfree_skb_dev_legacy（call-site+设备）→ tp_kfree_skb_legacy
+//	kernel <5.17       → tp_kfree_skb_legacy（call-site）
+//
+// <5.17 必须用 legacy 形态：老内核的 kfree_skb 事件没有 reason 字段
+// （trace_event_get_offsets==26），挂载期内核校验
+// prog->aux->max_ctx_offset ≤ trace_event_get_offsets，读 ctx->reason 的
+// 程序被 PERF_EVENT_IOC_SET_BPF 以 EACCES 拒绝——即 Debian 5.10 QEMU 矩阵
+// 上的 "setting perf event bpf program: permission denied"（加载期不查，
+// 所以错误出现在挂载而非加载）。纯函数，供单测。
+func skbAttachChain(objs *reclaimObjects, kernelReason, devBTF bool) []skbAttachCandidate {
+	baseForm, devForm := "tp_kfree_skb", "tp_kfree_skb_dev"
+	baseProg, devProg := objs.TpKfreeSkb, objs.TpKfreeSkbDev
+	if !kernelReason {
+		baseForm, devForm = "tp_kfree_skb_legacy", "tp_kfree_skb_dev_legacy"
+		baseProg, devProg = objs.TpKfreeSkbLegacy, objs.TpKfreeSkbDevLegacy
+	}
+	if devBTF {
+		return []skbAttachCandidate{{devForm, devProg}, {baseForm, baseProg}}
+	}
+	return []skbAttachCandidate{{baseForm, baseProg}}
+}
 
 // Close 实现 probes.Probe（幂等）。
 func (p *Probe) Close() error {
