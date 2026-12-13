@@ -947,6 +947,21 @@ func (rp *RunningPlugin) verifyProcessIdentity() (bool, error) {
 	case scriptInterpreters[filepath.Base(realPath)]: // 当目标插件是脚本时，进程的可执行文件是解释器，需要进一步判断是否是目标进程
 		scriptPath, err := rp.readScriptPath()
 		if err != nil {
+			// fd 消失有两种时序竞态，都不该当成「身份不明」：
+			//  a) 进程刚好在这段窗口里退出（脚本 fd 随进程消失）→ 按已停止处理；
+			//  b) 解释器刚 exec 完、尚未打开脚本 fd（启动竞态）→ 短暂重试一次。
+			if rp.exited() || rp.waitExitSignal(300*time.Millisecond) {
+				return true, nil
+			}
+			time.Sleep(100 * time.Millisecond)
+			if scriptPath, retryErr := rp.readScriptPath(); retryErr == nil {
+				err = nil
+				if scriptPath == rp.GetAbsPath() {
+					return false, nil
+				}
+				return false, fmt.Errorf("cannot verify process identity for pid %d (script path %s does not match %s), refusing to report it as stopped", rp.Pid, scriptPath, rp.GetAbsPath())
+			}
+			// 重试后仍读不到且进程还活着：维持 #24 的保守语义。
 			return false, fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
 		}
 		rp.log.Debug("Plugin real path and script path", "plugin", rp.Plugin.Name, "abs_path", rp.GetAbsPath(), "script_path", scriptPath)

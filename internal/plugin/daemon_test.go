@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,27 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) 
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("condition not met within %s: %s", timeout, msg)
+}
+
+// waitScriptFDs 等待脚本解释器打开脚本 fd（bash=255 / dash,busybox=10）。
+// cmd.Start 返回后子进程可能尚未 exec 完，/proc/<pid>/exe 与脚本 fd 都可能
+// 还不存在——身份核验（verifyProcessIdentity）在此之前必然失败，所以
+// 停机类测试必须先等解释器就绪，消除启动竞态。仅 Linux 有意义。
+func waitScriptFDs(t *testing.T, pid int) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, fd := range scriptFDs {
+			if _, err := os.Readlink(fmt.Sprintf("%s/%d/fd/%s", procRoot, pid, fd)); err == nil {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("script fds of pid %d never appeared within 3s", pid)
 }
 
 // TestDaemonValidateMode 覆盖 Validate 的 mode 语义：
@@ -131,7 +153,7 @@ func TestDaemonStartsAndKeepsRunning(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
 	writeDaemonPlugin(t, confDir, execDir, "resident",
-		"#!/bin/sh\nexec sleep 30\n", "timeout: 99999\n")
+		"#!/bin/sh\nsleep 30\n", "timeout: 99999\n")
 
 	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
 	if err != nil {
@@ -261,6 +283,7 @@ func TestDaemonGracefulStopSIGTERM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunPlugin: %v", err)
 	}
+	waitScriptFDs(t, rp.Pid) // 解释器就绪后再停机，消除启动竞态
 	if err := rp.StopGracefully(p.ShutdownGrace()); err != nil {
 		t.Fatalf("StopGracefully: %v", err)
 	}
@@ -307,6 +330,7 @@ func TestDaemonGracefulStopTimeoutFallsBackToKill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunPlugin: %v", err)
 	}
+	waitScriptFDs(t, rp.Pid) // 解释器就绪后再停机，消除启动竞态
 	started := time.Now()
 	if err := rp.StopGracefully(p.ShutdownGrace()); err != nil {
 		t.Fatalf("StopGracefully: %v", err)
@@ -331,7 +355,7 @@ func TestDaemonDisableStopsAndEnableRestarts(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
 	writeDaemonPlugin(t, confDir, execDir, "toggle",
-		"#!/bin/sh\nexec sleep 30\n", "")
+		"#!/bin/sh\nsleep 30\n", "")
 
 	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
 	if err != nil {
@@ -343,6 +367,9 @@ func TestDaemonDisableStopsAndEnableRestarts(t *testing.T) {
 		s := mgr.Snapshot()
 		return len(s) == 1 && s[0].Running
 	}, "daemon should start on boot")
+	if rp := mgr.runningRP("toggle"); rp != nil {
+		waitScriptFDs(t, rp.Pid)
+	}
 
 	if err := mgr.SetEnabled("toggle", false); err != nil {
 		t.Fatalf("disable: %v", err)
@@ -359,6 +386,9 @@ func TestDaemonDisableStopsAndEnableRestarts(t *testing.T) {
 		s := mgr.Snapshot()
 		return len(s) == 1 && s[0].Running
 	}, "daemon should restart after enable")
+	if rp := mgr.runningRP("toggle"); rp != nil {
+		waitScriptFDs(t, rp.Pid)
+	}
 }
 
 // TestDaemonStopNowNoRestart（验收：显式停止后守护循环不得再自动重启）。
@@ -367,7 +397,7 @@ func TestDaemonStopNowNoRestart(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
 	writeDaemonPlugin(t, confDir, execDir, "stoppable",
-		"#!/bin/sh\nexec sleep 30\n", "")
+		"#!/bin/sh\nsleep 30\n", "")
 
 	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
 	if err != nil {
@@ -379,6 +409,9 @@ func TestDaemonStopNowNoRestart(t *testing.T) {
 		s := mgr.Snapshot()
 		return len(s) == 1 && s[0].Running
 	}, "daemon should start on boot")
+	if rp := mgr.runningRP("stoppable"); rp != nil {
+		waitScriptFDs(t, rp.Pid)
+	}
 
 	_ = mgr.StopNow("stoppable") // darwin 上优雅停机因 /proc 缺失而失败，这里不阻塞断言
 	if runtime.GOOS != "linux" {
@@ -393,4 +426,11 @@ func TestDaemonStopNowNoRestart(t *testing.T) {
 	if got := mgr.restartCount("stoppable"); got != count {
 		t.Fatalf("daemon restarted after explicit stop: %d -> %d", count, got)
 	}
+}
+
+// runningRP 读取插件当前运行实例（测试辅助）。
+func (m *Manager) runningRP(name string) *RunningPlugin {
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	return m.RunningPlugins[name]
 }
