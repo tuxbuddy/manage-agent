@@ -525,19 +525,32 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return w, fmt.Errorf("reset offcpu_counters: %w", err)
 	}
 
+	// 进程级聚合快照并清空：优先批量查删（#52 第二轮——每批一次 bpf(2)，
+	// 替代逐键 GET_NEXT_KEY/LOOKUP+DELETE，TCG 档系统调用次数收敛）；
+	// 批量不可用时回退原逐键路径（语义一致）。
 	var pid uint32
-	var po offcpuOffcpuProc
-	iter := core.proc.Iterate()
-	for iter.Next(&pid, &po) {
-		w.Procs[pid] = procOff{Comm: commString(po.Comm), Count: po.Count, TotalNS: po.TotalNs, MaxNS: po.MaxNs}
-		w.ProcKeys = append(w.ProcKeys, pid)
+	procDrained, err := probes.DrainBatch(core.proc, func(k uint32, po offcpuOffcpuProc) error {
+		w.Procs[k] = procOff{Comm: commString(po.Comm), Count: po.Count, TotalNS: po.TotalNs, MaxNS: po.MaxNs}
+		w.ProcKeys = append(w.ProcKeys, k)
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear offcpu_proc: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return w, fmt.Errorf("iterate offcpu_proc: %w", err)
-	}
-	for _, k := range w.ProcKeys {
-		if err := core.proc.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear offcpu_proc[%d]: %w", k, err)
+	if !procDrained {
+		var po offcpuOffcpuProc
+		iter := core.proc.Iterate()
+		for iter.Next(&pid, &po) {
+			w.Procs[pid] = procOff{Comm: commString(po.Comm), Count: po.Count, TotalNS: po.TotalNs, MaxNS: po.MaxNs}
+			w.ProcKeys = append(w.ProcKeys, pid)
+		}
+		if err := iter.Err(); err != nil {
+			return w, fmt.Errorf("iterate offcpu_proc: %w", err)
+		}
+		for _, k := range w.ProcKeys {
+			if err := core.proc.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear offcpu_proc[%d]: %w", k, err)
+			}
 		}
 	}
 	w.Top = topOff(w.Procs, topK)
@@ -554,6 +567,7 @@ func (p *Probe) collect(now time.Time) (window, error) {
 	}
 
 	// 孤儿切出快照清扫（TTL 2×窗口；配对时已删除，剩余为真切出未切回）。
+	// 扫描（只要值）与删除（子集）都走批量；任一不可用即回退逐键路径。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return w, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -563,18 +577,38 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		cutoff = mono - uint64(orphanFactor)*uint64(p.interval.Nanoseconds())
 	}
 	var st offcpuOffcpuStart
-	sweep := core.start.Iterate()
-	for sweep.Next(&pid, &st) {
-		if cutoff > 0 && st.Ts > 0 && st.Ts < cutoff {
-			w.OrphanPIDs = append(w.OrphanPIDs, pid)
+	sweepDone, err := probes.ScanBatch(core.start, func(k uint32, v offcpuOffcpuStart) error {
+		if cutoff > 0 && v.Ts > 0 && v.Ts < cutoff {
+			w.OrphanPIDs = append(w.OrphanPIDs, k)
+		}
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("sweep offcpu_start: %w", err)
+	}
+	if !sweepDone {
+		// ScanBatch 不删条目：半途失败会让已扫到的孤儿在回退全量重扫时
+		// 重复计入，先清空再走原路径。
+		w.OrphanPIDs = w.OrphanPIDs[:0]
+		sweep := core.start.Iterate()
+		for sweep.Next(&pid, &st) {
+			if cutoff > 0 && st.Ts > 0 && st.Ts < cutoff {
+				w.OrphanPIDs = append(w.OrphanPIDs, pid)
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return w, fmt.Errorf("iterate offcpu_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return w, fmt.Errorf("iterate offcpu_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(core.start, w.OrphanPIDs)
+	if err != nil {
+		return w, fmt.Errorf("clear orphan offcpu_start: %w", err)
 	}
-	for _, k := range w.OrphanPIDs {
-		if err := core.start.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear orphan offcpu_start[%d]: %w", k, err)
+	if !delDone {
+		for _, k := range w.OrphanPIDs {
+			if err := core.start.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear orphan offcpu_start[%d]: %w", k, err)
+			}
 		}
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))
@@ -582,19 +616,18 @@ func (p *Probe) collect(now time.Time) (window, error) {
 }
 
 // readAgg 读取阻塞栈聚合并符号化；随后清空栈图（见 collect 注释）。
+// 聚合表「取值 + 整表清零」合并为一次批量查删（#52 第二轮：每批一次
+// bpf(2)）；批量不可用时回退原逐键路径（取值遍历 + collectKeys 清表）。
 func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 	var (
-		key     offcpuOffcpuAggKey
-		val     offcpuOffcpuAgg
 		entries []stackAgg
 		miss    uint64
 	)
-	iter := core.agg.Iterate()
-	for iter.Next(&key, &val) {
+	aggEntry := func(key offcpuOffcpuAggKey, val offcpuOffcpuAgg) error {
 		var ips [127]uint64
 		if err := core.stacks.Lookup(uint32(key.Stackid), &ips); err != nil {
 			miss++
-			continue
+			return nil
 		}
 		entries = append(entries, stackAgg{
 			PID:       key.Pid,
@@ -605,31 +638,56 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 			MaxNS:     val.MaxNs,
 			Stack:     foldKernelStack(p.ksyms, ips[:]),
 		})
+		return nil
 	}
-	if err := iter.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterate offcpu_agg: %w", err)
-	}
-	// 聚合表整表清零（HASH 全删；窗口内新事件下一窗口重聚）。清表只按键
-	// 扫（collectKeys），不重读 value——Iterate 每条都带一次 value 读取，
-	// 这里是纯开销（#52 窗口 CPU）。
-	keys, err := collectKeys[offcpuOffcpuAggKey](core.agg)
+	// 批量路径已删除的条目其数据已进 entries，回退只扫剩余条目——union
+	// 恰好全量，无需回滚（与 ScanBatch 的孤儿扫描不同）。
+	drained, err := probes.DrainBatch(core.agg, aggEntry)
 	if err != nil {
-		return nil, 0, fmt.Errorf("iterate offcpu_agg for clear: %w", err)
+		return nil, 0, fmt.Errorf("drain offcpu_agg: %w", err)
 	}
-	for _, ck := range keys {
-		if err := core.agg.Delete(ck); err != nil && !isNotFound(err) {
-			return nil, 0, fmt.Errorf("clear offcpu_agg: %w", err)
+	if !drained {
+		var (
+			key offcpuOffcpuAggKey
+			val offcpuOffcpuAgg
+		)
+		iter := core.agg.Iterate()
+		for iter.Next(&key, &val) {
+			if err := aggEntry(key, val); err != nil {
+				return nil, 0, err
+			}
+		}
+		if err := iter.Err(); err != nil {
+			return nil, 0, fmt.Errorf("iterate offcpu_agg: %w", err)
+		}
+		// 聚合表整表清零（HASH 全删；窗口内新事件下一窗口重聚）。清表只按
+		// 键扫（collectKeys），不重读 value——回退路径的纯开销下限。
+		keys, err := collectKeys[offcpuOffcpuAggKey](core.agg)
+		if err != nil {
+			return nil, 0, fmt.Errorf("iterate offcpu_agg for clear: %w", err)
+		}
+		for _, ck := range keys {
+			if err := core.agg.Delete(ck); err != nil && !isNotFound(err) {
+				return nil, 0, fmt.Errorf("clear offcpu_agg: %w", err)
+			}
 		}
 	}
 	// 栈图清空（在聚合读取之后，读取→清空间的新切出栈可能查不到，已计 miss）。
-	// 栈图 value 是 127×8B/条：清表按键扫避免每条 1KB 的无谓拷贝（#52）。
-	stackKeys, err := collectKeys[uint32](core.stacks)
+	// 批量查删一次 syscall 一批；不可用回退 collectKeys 逐键（value 只按键
+	// 扫，避免每条 1KB 拷贝）。
+	stacksDrained, err := probes.DrainBatch(core.stacks, func(uint32, [127]uint64) error { return nil })
 	if err != nil {
-		return nil, 0, fmt.Errorf("iterate offcpu_stacks: %w", err)
+		return nil, 0, fmt.Errorf("drain offcpu_stacks: %w", err)
 	}
-	for _, id := range stackKeys {
-		if err := core.stacks.Delete(id); err != nil && !isNotFound(err) {
-			return nil, 0, fmt.Errorf("clear offcpu_stacks[%d]: %w", id, err)
+	if !stacksDrained {
+		stackKeys, err := collectKeys[uint32](core.stacks)
+		if err != nil {
+			return nil, 0, fmt.Errorf("iterate offcpu_stacks: %w", err)
+		}
+		for _, id := range stackKeys {
+			if err := core.stacks.Delete(id); err != nil && !isNotFound(err) {
+				return nil, 0, fmt.Errorf("clear offcpu_stacks[%d]: %w", id, err)
+			}
 		}
 	}
 	return entries, miss, nil

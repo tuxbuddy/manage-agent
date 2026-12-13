@@ -444,20 +444,45 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 	if mono > uint64(p.orphanTTL.Nanoseconds()) {
 		cutoff = mono - uint64(p.orphanTTL.Nanoseconds())
 	}
+	// rq_start（8192 槽）是 blockio 最大的逐键清扫：扫描与删除优先走批量
+	// （#52 第二轮，每批一次 bpf(2)），不可用回退原逐键路径。
 	var key blockioRqKey
 	var val blockioRqStartVal
-	sweep := objs.RqStart.Iterate()
-	for sweep.Next(&key, &val) {
-		if cutoff > 0 && val.Ts < cutoff {
-			st.OrphanKeys = append(st.OrphanKeys, rqKey{Dev: key.Dev, Sector: key.Sector})
+	sweepDone, err := probes.ScanBatch(objs.RqStart, func(k blockioRqKey, v blockioRqStartVal) error {
+		if cutoff > 0 && v.Ts < cutoff {
+			st.OrphanKeys = append(st.OrphanKeys, rqKey{Dev: k.Dev, Sector: k.Sector})
+		}
+		return nil
+	})
+	if err != nil {
+		return st, fmt.Errorf("sweep rq_start: %w", err)
+	}
+	if !sweepDone {
+		// 半途失败的扫描结果与回退全量重扫会重复，先清空。
+		st.OrphanKeys = st.OrphanKeys[:0]
+		sweep := objs.RqStart.Iterate()
+		for sweep.Next(&key, &val) {
+			if cutoff > 0 && val.Ts < cutoff {
+				st.OrphanKeys = append(st.OrphanKeys, rqKey{Dev: key.Dev, Sector: key.Sector})
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return st, fmt.Errorf("iterate rq_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return st, fmt.Errorf("iterate rq_start: %w", err)
+	orphans := make([]blockioRqKey, len(st.OrphanKeys))
+	for i, k := range st.OrphanKeys {
+		orphans[i] = blockioRqKey{Dev: k.Dev, Sector: k.Sector}
 	}
-	for _, k := range st.OrphanKeys {
-		if err := objs.RqStart.Delete(blockioRqKey{Dev: k.Dev, Sector: k.Sector}); err != nil && !isKeyNotExist(err) {
-			return st, fmt.Errorf("clear orphan rq_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(objs.RqStart, orphans)
+	if err != nil {
+		return st, fmt.Errorf("clear orphan rq_start: %w", err)
+	}
+	if !delDone {
+		for _, k := range orphans {
+			if err := objs.RqStart.Delete(k); err != nil && !isKeyNotExist(err) {
+				return st, fmt.Errorf("clear orphan rq_start: %w", err)
+			}
 		}
 	}
 	st.OrphansCleaned = uint64(len(st.OrphanKeys))

@@ -361,30 +361,47 @@ func (p *Probe) collectReclaim(objs *reclaimObjects, w *window) error {
 		return fmt.Errorf("reset reclaim_counters: %w", err)
 	}
 
-	// 进程级聚合快照并清空（LRU 逐 key 删除）。
+	// 进程级聚合快照并清空：优先批量查删（#52 第二轮），不可用回退逐键。
+	// Slots 按值复制：批量回调的 value 来自复用缓冲，取切片会跨条目串值。
 	var tgid uint32
-	var ps reclaimReclaimProc
-	iter := objs.ReclaimProc.Iterate()
-	for iter.Next(&tgid, &ps) {
-		w.ReclaimProcs[tgid] = procReclaim{
-			Comm:     commString(ps.Comm),
-			TotalUS:  ps.TotalUs,
-			Count:    ps.Count,
-			Slots:    ps.Slots[:],
+	procDrained, err := probes.DrainBatch(objs.ReclaimProc, func(k uint32, ps reclaimReclaimProc) error {
+		slots := ps.Slots
+		w.ReclaimProcs[k] = procReclaim{
+			Comm:    commString(ps.Comm),
+			TotalUS: ps.TotalUs,
+			Count:   ps.Count,
+			Slots:   slots[:],
 		}
-		w.ReclaimProcKeys = append(w.ReclaimProcKeys, tgid)
+		w.ReclaimProcKeys = append(w.ReclaimProcKeys, k)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("clear reclaim_proc: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate reclaim_proc: %w", err)
-	}
-	for _, k := range w.ReclaimProcKeys {
-		if err := objs.ReclaimProc.Delete(k); err != nil && !isNotFound(err) {
-			return fmt.Errorf("clear reclaim_proc[%d]: %w", k, err)
+	if !procDrained {
+		var ps reclaimReclaimProc
+		iter := objs.ReclaimProc.Iterate()
+		for iter.Next(&tgid, &ps) {
+			w.ReclaimProcs[tgid] = procReclaim{
+				Comm:    commString(ps.Comm),
+				TotalUS: ps.TotalUs,
+				Count:   ps.Count,
+				Slots:   ps.Slots[:],
+			}
+			w.ReclaimProcKeys = append(w.ReclaimProcKeys, tgid)
+		}
+		if err := iter.Err(); err != nil {
+			return fmt.Errorf("iterate reclaim_proc: %w", err)
+		}
+		for _, k := range w.ReclaimProcKeys {
+			if err := objs.ReclaimProc.Delete(k); err != nil && !isNotFound(err) {
+				return fmt.Errorf("clear reclaim_proc[%d]: %w", k, err)
+			}
 		}
 	}
 	w.ReclaimTop = topReclaim(w.ReclaimProcs, topK)
 
-	// 孤儿 begin 快照清扫（TTL 2×窗口）。
+	// 孤儿 begin 快照清扫（TTL 2×窗口）：扫描与删除都走批量，不可用回退逐键。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -395,18 +412,37 @@ func (p *Probe) collectReclaim(objs *reclaimObjects, w *window) error {
 	}
 	var pid uint32
 	var rs reclaimReclaimStart
-	sweep := objs.ReclaimStart.Iterate()
-	for sweep.Next(&pid, &rs) {
-		if cutoff > 0 && rs.Ts < cutoff {
-			w.OrphanPIDs = append(w.OrphanPIDs, pid)
+	sweepDone, err := probes.ScanBatch(objs.ReclaimStart, func(k uint32, v reclaimReclaimStart) error {
+		if cutoff > 0 && v.Ts < cutoff {
+			w.OrphanPIDs = append(w.OrphanPIDs, k)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("sweep reclaim_start: %w", err)
+	}
+	if !sweepDone {
+		// 半途失败的扫描结果与回退全量重扫会重复，先清空。
+		w.OrphanPIDs = w.OrphanPIDs[:0]
+		sweep := objs.ReclaimStart.Iterate()
+		for sweep.Next(&pid, &rs) {
+			if cutoff > 0 && rs.Ts < cutoff {
+				w.OrphanPIDs = append(w.OrphanPIDs, pid)
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return fmt.Errorf("iterate reclaim_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return fmt.Errorf("iterate reclaim_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(objs.ReclaimStart, w.OrphanPIDs)
+	if err != nil {
+		return fmt.Errorf("clear orphan reclaim_start: %w", err)
 	}
-	for _, k := range w.OrphanPIDs {
-		if err := objs.ReclaimStart.Delete(k); err != nil && !isNotFound(err) {
-			return fmt.Errorf("clear orphan reclaim_start[%d]: %w", k, err)
+	if !delDone {
+		for _, k := range w.OrphanPIDs {
+			if err := objs.ReclaimStart.Delete(k); err != nil && !isNotFound(err) {
+				return fmt.Errorf("clear orphan reclaim_start[%d]: %w", k, err)
+			}
 		}
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))

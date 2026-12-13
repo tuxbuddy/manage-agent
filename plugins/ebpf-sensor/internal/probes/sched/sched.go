@@ -258,26 +258,38 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 		return st, fmt.Errorf("reset runq_counters: %w", err)
 	}
 
-	// 进程级聚合快照并清空（LRU map 逐 key 删除）。
+	// 进程级聚合快照并清空：优先批量查删（#52 第二轮，每批一次 bpf(2)），
+	// 批量不可用时回退原逐键 Iterate+Delete。
 	st.Procs = map[uint32]schedProcStat{}
 	var tgid uint32
-	var ps schedProcStat
-	iter := p.objs.RunqProc.Iterate()
-	for iter.Next(&tgid, &ps) {
-		st.Procs[tgid] = ps
-		st.ProcKeys = append(st.ProcKeys, tgid)
+	procDrained, err := probes.DrainBatch(p.objs.RunqProc, func(k uint32, v schedProcStat) error {
+		st.Procs[k] = v
+		st.ProcKeys = append(st.ProcKeys, k)
+		return nil
+	})
+	if err != nil {
+		return st, fmt.Errorf("clear runq_proc: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return st, fmt.Errorf("iterate runq_proc: %w", err)
-	}
-	for _, k := range st.ProcKeys {
-		if err := p.objs.RunqProc.Delete(k); err != nil && !isNotFound(err) {
-			return st, fmt.Errorf("clear runq_proc[%d]: %w", k, err)
+	if !procDrained {
+		var ps schedProcStat
+		iter := p.objs.RunqProc.Iterate()
+		for iter.Next(&tgid, &ps) {
+			st.Procs[tgid] = ps
+			st.ProcKeys = append(st.ProcKeys, tgid)
+		}
+		if err := iter.Err(); err != nil {
+			return st, fmt.Errorf("iterate runq_proc: %w", err)
+		}
+		for _, k := range st.ProcKeys {
+			if err := p.objs.RunqProc.Delete(k); err != nil && !isNotFound(err) {
+				return st, fmt.Errorf("clear runq_proc[%d]: %w", k, err)
+			}
 		}
 	}
 	st.Top = topProcs(st.Procs, topK)
 
 	// 孤儿唤醒条目清扫：超过 2×窗口未发生切换的时间戳删除并计数。
+	// 扫描与删除都走批量（不可用即回退逐键，语义一致）。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return st, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -288,18 +300,37 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 	}
 	var pid uint32
 	var rs schedRunqStart
-	sweep := p.objs.RunqStart.Iterate()
-	for sweep.Next(&pid, &rs) {
-		if cutoff > 0 && rs.Ts < cutoff {
-			st.OrphanPIDs = append(st.OrphanPIDs, pid)
+	sweepDone, err := probes.ScanBatch(p.objs.RunqStart, func(k uint32, v schedRunqStart) error {
+		if cutoff > 0 && v.Ts < cutoff {
+			st.OrphanPIDs = append(st.OrphanPIDs, k)
+		}
+		return nil
+	})
+	if err != nil {
+		return st, fmt.Errorf("sweep runq_start: %w", err)
+	}
+	if !sweepDone {
+		// 半途失败的扫描结果与回退全量重扫会重复，先清空。
+		st.OrphanPIDs = st.OrphanPIDs[:0]
+		sweep := p.objs.RunqStart.Iterate()
+		for sweep.Next(&pid, &rs) {
+			if cutoff > 0 && rs.Ts < cutoff {
+				st.OrphanPIDs = append(st.OrphanPIDs, pid)
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return st, fmt.Errorf("iterate runq_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return st, fmt.Errorf("iterate runq_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(p.objs.RunqStart, st.OrphanPIDs)
+	if err != nil {
+		return st, fmt.Errorf("clear orphan runq_start: %w", err)
 	}
-	for _, k := range st.OrphanPIDs {
-		if err := p.objs.RunqStart.Delete(k); err != nil && !isNotFound(err) {
-			return st, fmt.Errorf("clear orphan runq_start[%d]: %w", k, err)
+	if !delDone {
+		for _, k := range st.OrphanPIDs {
+			if err := p.objs.RunqStart.Delete(k); err != nil && !isNotFound(err) {
+				return st, fmt.Errorf("clear orphan runq_start[%d]: %w", k, err)
+			}
 		}
 	}
 	st.OrphansCleaned = uint64(len(st.OrphanPIDs))

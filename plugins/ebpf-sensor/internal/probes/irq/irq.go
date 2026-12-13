@@ -375,24 +375,34 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return w, fmt.Errorf("reset wake_hist: %w", err)
 	}
 
-	// 唤醒进程聚合快照清零。
+	// 唤醒进程聚合快照清零：优先批量查删（#52 第二轮），不可用回退逐键。
 	var pid uint32
-	var wp irqWakeProcStat
-	iter := objs.WakeProc.Iterate()
-	for iter.Next(&pid, &wp) {
-		w.WakeProcs[pid] = wakeProc{Comm: commString(wp.Comm), Count: wp.Count, TotalNS: wp.TotalNs, MaxNS: wp.MaxNs}
-		w.WakeKeys = append(w.WakeKeys, pid)
+	procDrained, err := probes.DrainBatch(objs.WakeProc, func(k uint32, wp irqWakeProcStat) error {
+		w.WakeProcs[k] = wakeProc{Comm: commString(wp.Comm), Count: wp.Count, TotalNS: wp.TotalNs, MaxNS: wp.MaxNs}
+		w.WakeKeys = append(w.WakeKeys, k)
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear wake_proc: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return w, fmt.Errorf("iterate wake_proc: %w", err)
-	}
-	for _, k := range w.WakeKeys {
-		if err := objs.WakeProc.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear wake_proc[%d]: %w", k, err)
+	if !procDrained {
+		var wp irqWakeProcStat
+		iter := objs.WakeProc.Iterate()
+		for iter.Next(&pid, &wp) {
+			w.WakeProcs[pid] = wakeProc{Comm: commString(wp.Comm), Count: wp.Count, TotalNS: wp.TotalNs, MaxNS: wp.MaxNs}
+			w.WakeKeys = append(w.WakeKeys, pid)
+		}
+		if err := iter.Err(); err != nil {
+			return w, fmt.Errorf("iterate wake_proc: %w", err)
+		}
+		for _, k := range w.WakeKeys {
+			if err := objs.WakeProc.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear wake_proc[%d]: %w", k, err)
+			}
 		}
 	}
 
-	// 唤醒起点孤儿清扫（TTL 2×窗口）。
+	// 唤醒起点孤儿清扫（TTL 2×窗口）：扫描与删除都走批量，不可用回退逐键。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return w, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -402,18 +412,37 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		cutoff = mono - uint64(orphanFactor)*uint64(p.interval.Nanoseconds())
 	}
 	var ws irqWakeStart
-	sweep := objs.WakeStart.Iterate()
-	for sweep.Next(&pid, &ws) {
-		if cutoff > 0 && ws.Ts < cutoff {
-			w.OrphanPIDs = append(w.OrphanPIDs, pid)
+	sweepDone, err := probes.ScanBatch(objs.WakeStart, func(k uint32, v irqWakeStart) error {
+		if cutoff > 0 && v.Ts < cutoff {
+			w.OrphanPIDs = append(w.OrphanPIDs, k)
+		}
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("sweep wake_start: %w", err)
+	}
+	if !sweepDone {
+		// 半途失败的扫描结果与回退全量重扫会重复，先清空。
+		w.OrphanPIDs = w.OrphanPIDs[:0]
+		sweep := objs.WakeStart.Iterate()
+		for sweep.Next(&pid, &ws) {
+			if cutoff > 0 && ws.Ts < cutoff {
+				w.OrphanPIDs = append(w.OrphanPIDs, pid)
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return w, fmt.Errorf("iterate wake_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return w, fmt.Errorf("iterate wake_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(objs.WakeStart, w.OrphanPIDs)
+	if err != nil {
+		return w, fmt.Errorf("clear orphan wake_start: %w", err)
 	}
-	for _, k := range w.OrphanPIDs {
-		if err := objs.WakeStart.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear orphan wake_start[%d]: %w", k, err)
+	if !delDone {
+		for _, k := range w.OrphanPIDs {
+			if err := objs.WakeStart.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear orphan wake_start[%d]: %w", k, err)
+			}
 		}
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))
@@ -439,11 +468,9 @@ func (p *Probe) collect(now time.Time) (window, error) {
 
 	// 迁移进程聚合快照清零。mig_proc 是 PERCPU_HASH：读取必须用切片逐 CPU
 	// 累加（传单个值会被 cilium/ebpf 拒绝：per-cpu value requires a slice），
-	// comm 各 CPU 一致，取首个非空即可。
+	// comm 各 CPU 一致，取首个非空即可。优先批量查删（#52 第二轮）。
 	var mid uint32
-	var perMig []irqMigStat
-	iterMig := objs.MigProc.Iterate()
-	for iterMig.Next(&mid, &perMig) {
+	migDrained, err := probes.DrainBatchPerCPU(objs.MigProc, 0, func(k uint32, perMig []irqMigStat) error {
 		var e migEntry
 		for i := range perMig {
 			e.Count += perMig[i].Count
@@ -451,21 +478,61 @@ func (p *Probe) collect(now time.Time) (window, error) {
 				e.Comm = commString(perMig[i].Comm)
 			}
 		}
-		w.Migs[mid] = e
-		w.MigKeys = append(w.MigKeys, mid)
+		w.Migs[k] = e
+		w.MigKeys = append(w.MigKeys, k)
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear mig_proc: %w", err)
 	}
-	if err := iterMig.Err(); err != nil {
-		return w, fmt.Errorf("iterate mig_proc: %w", err)
-	}
-	for _, k := range w.MigKeys {
-		if err := objs.MigProc.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear mig_proc[%d]: %w", k, err)
+	if !migDrained {
+		var perMig []irqMigStat
+		iterMig := objs.MigProc.Iterate()
+		for iterMig.Next(&mid, &perMig) {
+			var e migEntry
+			for i := range perMig {
+				e.Count += perMig[i].Count
+				if e.Comm == "" {
+					e.Comm = commString(perMig[i].Comm)
+				}
+			}
+			w.Migs[mid] = e
+			w.MigKeys = append(w.MigKeys, mid)
+		}
+		if err := iterMig.Err(); err != nil {
+			return w, fmt.Errorf("iterate mig_proc: %w", err)
+		}
+		for _, k := range w.MigKeys {
+			if err := objs.MigProc.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear mig_proc[%d]: %w", k, err)
+			}
 		}
 	}
 	return w, nil
 }
 
+// collectAggs 快照并清零 IRQ/softirq 聚合（PERCPU_HASH）。批量查删优先
+// （#52 第二轮；per-CPU 大 value 按 16 条/批限幅，控制瞬时缓冲），不可用
+// 回退原逐键路径。
 func collectAggs(m *ebpf.Map, out *map[uint32]aggStat, keys *[]uint32) error {
+	drained, err := probes.DrainBatchPerCPU(m, 16, func(id uint32, perCPU []irqIrqAgg) error {
+		st := aggStat{Slots: make([]uint64, histolog.MaxSlots)}
+		for _, a := range perCPU {
+			for i := 0; i < histolog.MaxSlots && i < len(a.Slots); i++ {
+				st.Slots[i] += a.Slots[i]
+			}
+			st.Count += a.Count
+		}
+		(*out)[id] = st
+		*keys = append(*keys, id)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("clear %s: %w", m.String(), err)
+	}
+	if drained {
+		return nil
+	}
 	var id uint32
 	var perCPU []irqIrqAgg
 	iter := m.Iterate()

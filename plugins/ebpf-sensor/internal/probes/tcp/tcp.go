@@ -212,24 +212,39 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 		return st, err
 	}
 
-	// 目的前缀桶（percpu LRU：值是每 CPU 切片）。
+	// 目的前缀桶（percpu LRU：值是每 CPU 切片）。批量查删优先
+	// （#52 第二轮），不可用回退逐键。
 	var key tcpDestKey
-	var perCPU []uint64
-	iter := objs.DestStats.Iterate()
-	for iter.Next(&key, &perCPU) {
+	destDrained, err := probes.DrainBatchPerCPU(objs.DestStats, 0, func(k tcpDestKey, perCPU []uint64) error {
 		var sum uint64
 		for _, v := range perCPU {
 			sum += v
 		}
-		st.Dests = append(st.Dests, destCount{Key: destKeyFromGenerated(key), Count: sum})
-		st.DestKeys = append(st.DestKeys, key)
+		st.Dests = append(st.Dests, destCount{Key: destKeyFromGenerated(k), Count: sum})
+		st.DestKeys = append(st.DestKeys, k)
+		return nil
+	})
+	if err != nil {
+		return st, fmt.Errorf("clear dest_stats: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return st, fmt.Errorf("iterate dest_stats: %w", err)
-	}
-	for _, k := range st.DestKeys {
-		if err := objs.DestStats.Delete(k); err != nil && !isKeyNotExist(err) {
-			return st, fmt.Errorf("clear dest_stats: %w", err)
+	if !destDrained {
+		var perCPU []uint64
+		iter := objs.DestStats.Iterate()
+		for iter.Next(&key, &perCPU) {
+			var sum uint64
+			for _, v := range perCPU {
+				sum += v
+			}
+			st.Dests = append(st.Dests, destCount{Key: destKeyFromGenerated(key), Count: sum})
+			st.DestKeys = append(st.DestKeys, key)
+		}
+		if err := iter.Err(); err != nil {
+			return st, fmt.Errorf("iterate dest_stats: %w", err)
+		}
+		for _, k := range st.DestKeys {
+			if err := objs.DestStats.Delete(k); err != nil && !isKeyNotExist(err) {
+				return st, fmt.Errorf("clear dest_stats: %w", err)
+			}
 		}
 	}
 	sort.Slice(st.Dests, func(i, j int) bool {

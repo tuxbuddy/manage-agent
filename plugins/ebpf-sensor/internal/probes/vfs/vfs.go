@@ -512,62 +512,96 @@ func (p *Probe) collect(wStart, wEnd time.Time) (window, error) {
 		return w, fmt.Errorf("reset vfs_counters: %w", err)
 	}
 
-	// 进程级聚合快照并清空（LRU 逐 key 删除）。
+	// 进程级聚合快照并清空：优先批量查删（#52 第二轮），不可用回退逐键。
 	var tgid uint32
-	var ps vfsVfsProc
-	iter := objs.VfsProc.Iterate()
-	for iter.Next(&tgid, &ps) {
+	procDrained, err := probes.DrainBatch(objs.VfsProc, func(k uint32, ps vfsVfsProc) error {
 		pa := procAgg{Comm: commString(ps.Comm)}
-		for k := 0; k < vkNum; k++ {
-			pa.Count[k], pa.TotalNS[k], pa.MaxNS[k] = ps.Count[k], ps.TotalNs[k], ps.MaxNs[k]
+		for i := 0; i < vkNum; i++ {
+			pa.Count[i], pa.TotalNS[i], pa.MaxNS[i] = ps.Count[i], ps.TotalNs[i], ps.MaxNs[i]
 		}
-		w.Procs[tgid] = pa
-		w.ProcKeys = append(w.ProcKeys, tgid)
+		w.Procs[k] = pa
+		w.ProcKeys = append(w.ProcKeys, k)
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear vfs_proc: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return w, fmt.Errorf("iterate vfs_proc: %w", err)
-	}
-	for _, k := range w.ProcKeys {
-		if err := objs.VfsProc.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear vfs_proc[%d]: %w", k, err)
+	if !procDrained {
+		var ps vfsVfsProc
+		iter := objs.VfsProc.Iterate()
+		for iter.Next(&tgid, &ps) {
+			pa := procAgg{Comm: commString(ps.Comm)}
+			for k := 0; k < vkNum; k++ {
+				pa.Count[k], pa.TotalNS[k], pa.MaxNS[k] = ps.Count[k], ps.TotalNs[k], ps.MaxNs[k]
+			}
+			w.Procs[tgid] = pa
+			w.ProcKeys = append(w.ProcKeys, tgid)
+		}
+		if err := iter.Err(); err != nil {
+			return w, fmt.Errorf("iterate vfs_proc: %w", err)
+		}
+		for _, k := range w.ProcKeys {
+			if err := objs.VfsProc.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear vfs_proc[%d]: %w", k, err)
+			}
 		}
 	}
 
 	// 慢 fsync 快照清零。
 	var sid uint32
-	var fs vfsFsyncSlow
-	iterSlow := objs.FsyncSlow.Iterate()
-	for iterSlow.Next(&sid, &fs) {
-		w.SlowFsync[sid] = namedCount{Comm: commString(fs.Comm), Value: fs.Count}
+	slowDrained, err := probes.DrainBatch(objs.FsyncSlow, func(k uint32, fs vfsFsyncSlow) error {
+		w.SlowFsync[k] = namedCount{Comm: commString(fs.Comm), Value: fs.Count}
 		w.SlowFsyncSum += fs.Count
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear fsync_slow: %w", err)
 	}
-	if err := iterSlow.Err(); err != nil {
-		return w, fmt.Errorf("iterate fsync_slow: %w", err)
-	}
-	for k := range w.SlowFsync {
-		if err := objs.FsyncSlow.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear fsync_slow[%d]: %w", k, err)
+	if !slowDrained {
+		var fs vfsFsyncSlow
+		iterSlow := objs.FsyncSlow.Iterate()
+		for iterSlow.Next(&sid, &fs) {
+			w.SlowFsync[sid] = namedCount{Comm: commString(fs.Comm), Value: fs.Count}
+			w.SlowFsyncSum += fs.Count
+		}
+		if err := iterSlow.Err(); err != nil {
+			return w, fmt.Errorf("iterate fsync_slow: %w", err)
+		}
+		for k := range w.SlowFsync {
+			if err := objs.FsyncSlow.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear fsync_slow[%d]: %w", k, err)
+			}
 		}
 	}
 
 	// 用户缺页进程级快照清零（归因记录用；总量以 vfs_counters.user_faults 为准）。
 	var pid uint32
-	var pf vfsPfProc
-	iterPF := objs.PfProc.Iterate()
-	for iterPF.Next(&pid, &pf) {
-		w.PF[pid] = namedCount{Comm: commString(pf.Comm), Value: pf.Count}
-		w.PFKeys = append(w.PFKeys, pid)
+	pfDrained, err := probes.DrainBatch(objs.PfProc, func(k uint32, pf vfsPfProc) error {
+		w.PF[k] = namedCount{Comm: commString(pf.Comm), Value: pf.Count}
+		w.PFKeys = append(w.PFKeys, k)
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("clear pf_proc: %w", err)
 	}
-	if err := iterPF.Err(); err != nil {
-		return w, fmt.Errorf("iterate pf_proc: %w", err)
-	}
-	for _, k := range w.PFKeys {
-		if err := objs.PfProc.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear pf_proc[%d]: %w", k, err)
+	if !pfDrained {
+		var pf vfsPfProc
+		iterPF := objs.PfProc.Iterate()
+		for iterPF.Next(&pid, &pf) {
+			w.PF[pid] = namedCount{Comm: commString(pf.Comm), Value: pf.Count}
+			w.PFKeys = append(w.PFKeys, pid)
+		}
+		if err := iterPF.Err(); err != nil {
+			return w, fmt.Errorf("iterate pf_proc: %w", err)
+		}
+		for _, k := range w.PFKeys {
+			if err := objs.PfProc.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear pf_proc[%d]: %w", k, err)
+			}
 		}
 	}
 
-	// 孤儿 start 快照清扫（TTL 2×窗口）。
+	// 孤儿 start 快照清扫（TTL 2×窗口）：扫描与删除都走批量，不可用回退逐键。
 	mono, err := kernelMonotonicNS()
 	if err != nil {
 		return w, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
@@ -578,18 +612,37 @@ func (p *Probe) collect(wStart, wEnd time.Time) (window, error) {
 	}
 	var sid2 uint32
 	var st vfsVfsStart
-	sweep := objs.VfsStart.Iterate()
-	for sweep.Next(&sid2, &st) {
-		if cutoff > 0 && st.Ts < cutoff {
-			w.OrphanPIDs = append(w.OrphanPIDs, sid2)
+	sweepDone, err := probes.ScanBatch(objs.VfsStart, func(k uint32, v vfsVfsStart) error {
+		if cutoff > 0 && v.Ts < cutoff {
+			w.OrphanPIDs = append(w.OrphanPIDs, k)
+		}
+		return nil
+	})
+	if err != nil {
+		return w, fmt.Errorf("sweep vfs_start: %w", err)
+	}
+	if !sweepDone {
+		// 半途失败的扫描结果与回退全量重扫会重复，先清空。
+		w.OrphanPIDs = w.OrphanPIDs[:0]
+		sweep := objs.VfsStart.Iterate()
+		for sweep.Next(&sid2, &st) {
+			if cutoff > 0 && st.Ts < cutoff {
+				w.OrphanPIDs = append(w.OrphanPIDs, sid2)
+			}
+		}
+		if err := sweep.Err(); err != nil {
+			return w, fmt.Errorf("iterate vfs_start: %w", err)
 		}
 	}
-	if err := sweep.Err(); err != nil {
-		return w, fmt.Errorf("iterate vfs_start: %w", err)
+	delDone, err := probes.DeleteBatchKeys(objs.VfsStart, w.OrphanPIDs)
+	if err != nil {
+		return w, fmt.Errorf("clear orphan vfs_start: %w", err)
 	}
-	for _, k := range w.OrphanPIDs {
-		if err := objs.VfsStart.Delete(k); err != nil && !isNotFound(err) {
-			return w, fmt.Errorf("clear orphan vfs_start[%d]: %w", k, err)
+	if !delDone {
+		for _, k := range w.OrphanPIDs {
+			if err := objs.VfsStart.Delete(k); err != nil && !isNotFound(err) {
+				return w, fmt.Errorf("clear orphan vfs_start[%d]: %w", k, err)
+			}
 		}
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))
