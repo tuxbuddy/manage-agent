@@ -240,7 +240,10 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //   - oom_events（#13）：经典 tracepoint（mark_victim，pid 单字段）+ sched fork/exit；
 //     无 BTF 硬依赖；OOM 与进程异常退出事件走 ringbuf（<5.8 内核降级 unsupported）；
 //   - reclaim_skbdrop（#22）：vmscan/skb 经典 tracepoint，无 BTF 硬依赖
-//     （BTF 仅用于 kfree_skb 设备维度增强，缺失自动降级）；纯 map 聚合输出。
+//     （BTF 仅用于 kfree_skb 设备维度增强，缺失自动降级）；纯 map 聚合输出；
+//   - vfs_pagefault（#21）：syscalls 组 tracepoint（read/write/fsync 必备，
+//     openat/openat2/fdatasync/page_fault_user 可选降级），无 BTF 依赖；
+//     纯 map 聚合输出。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -249,5 +252,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "tcp_retrans", NeedsBTF: true, NeedsProg: CheckTracepoint},
 		{Name: "oom_events", NeedsProg: CheckTracepoint, Transports: rb},
 		{Name: "reclaim_skbdrop", NeedsProg: CheckTracepoint},
+		{Name: "vfs_pagefault", NeedsProg: CheckTracepoint},
 	}
 }
