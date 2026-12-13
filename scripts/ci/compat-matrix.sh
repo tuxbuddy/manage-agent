@@ -98,10 +98,15 @@ log "pulling $IMAGE (pullability is part of the check)"
 docker pull "$IMAGE"
 
 log "running runtime smoke in $IMAGE"
+# 挂载两处：scripts/（install.sh、manage-agent.service —— 冒烟脚本要拷进
+# stage）与 scripts/ci/（compat-smoke.sh 自身）。原实现只挂 scripts/ 却执行
+# /smoke/scripts/compat-smoke.sh，而该文件在 scripts/ci/ 下 ⇒ 容器内路径错位、
+# exit 127，5 条发行版腿全红（#30 引入）。
 docker run --rm \
     -v "$ROOT/scripts:/smoke/scripts:ro" \
+    -v "$ROOT/scripts/ci:/smoke/ci:ro" \
     -v "$BIN:/smoke/bin:ro" \
     -v "$WORK:/smoke/work" \
-    "$IMAGE" bash /smoke/scripts/compat-smoke.sh
+    "$IMAGE" bash /smoke/ci/compat-smoke.sh
 
 log "PASS: $IMAGE"
