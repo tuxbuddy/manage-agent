@@ -31,6 +31,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
 	"strings"
 	"syscall"
 	"time"
@@ -59,6 +62,20 @@ import (
 const pluginVersion = "v0.2.0"
 
 func main() {
+	// #52 常驻开销门槛（rss_peak ≤ 50 MiB、cpu_steady ≤ 1%）的运行时收敛：
+	//
+	//   - GOGC=50：GC 目标从默认的 2×live 降到 1.5×live。窗口 dump 的
+	//     瞬态分配（per-CPU map 快照、JSON 编码）在默认档会把堆推到 2×live
+	//     才回收，VmRSS 跟着翻倍；1.5× 档把「堆振幅」直接压小三分之一，
+	//     GC 频率的小幅上升（每次 mark 只扫 live）在本传感器的分配速率下
+	//     可忽略（gctrace 实测 GC CPU ≈ 0%）。
+	//   - GOMEMLIMIT=32 MiB：软内存上限。正常 live（紧凑共享 ksym 表 +
+	//     探针缓冲，实测 6~16 MiB）远低于该值，不会触发持续 GC；一旦出现
+	//     异常增长，GC 与 scavenger 会加速回收并把空闲页归还内核，让 VmRSS
+	//     跟随 live 而不是 heap_sys（无上限时空闲 span 可滞留数分钟）。
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(32 << 20)
+
 	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
 	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs；all=全部），按行输出 JSON 事件")
 	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
@@ -73,13 +90,38 @@ func main() {
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
 	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
 	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
+	memstatsEvery := flag.Duration("memstats-every", 0, "每 N 秒向 stderr 输出一行 runtime.ReadMemStats 诊断（#52 归因用；0=关闭）")
+	cpuprofile := flag.String("cpuprofile", "", "把 CPU profile 写入该文件（#52 归因用；默认关闭）")
 	flag.Parse()
 
+	if *memstatsEvery > 0 {
+		go dumpMemstatsLoop(*memstatsEvery)
+	}
+	// CPU profile 的收尾必须覆盖 os.Exit 路径（runProbes 的拒绝/错误退出
+	// 会跳过 defer），因此显式保存停止函数并在 main 返回前统一调用。
+	var stopCPUProfile func()
+	if *cpuprofile != "" {
+		f, err := os.Create(*cpuprofile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "create cpuprofile: %v\n", err)
+			os.Exit(1)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintf(os.Stderr, "start cpuprofile: %v\n", err)
+			os.Exit(1)
+		}
+		stopCPUProfile = func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}
+	}
+
+	exitCode := 0
 	switch {
 	case *doctor:
 		runDoctor(*detectTimeout)
 	case *probeList != "":
-		runProbes(probeOptions{
+		exitCode = runProbes(probeOptions{
 			list:            *probeList,
 			interval:        *interval,
 			slowIO:          *slowIO,
@@ -95,7 +137,31 @@ func main() {
 		})
 	default:
 		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
-		os.Exit(2)
+		exitCode = 2
+	}
+	if stopCPUProfile != nil {
+		stopCPUProfile()
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+// dumpMemstatsLoop 每 d 秒向 stderr 输出一行 ReadMemStats 诊断（#52 常驻
+// 开销归因；与 stdout 的 JSON Lines 契约通道互不干扰）。0 间隔不启动。
+func dumpMemstatsLoop(d time.Duration) {
+	t := time.NewTicker(d)
+	defer t.Stop()
+	for range t.C {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		fmt.Fprintf(os.Stderr,
+			"MEMSTATS heap_alloc=%d heap_sys=%d heap_idle=%d heap_inuse=%d heap_released=%d "+
+				"stack_inuse=%d mspan_inuse=%d mspan_sys=%d mcache_sys=%d other_sys=%d "+
+				"gc_num=%d gc_cpu_frac=%.4f numgoroutine=%d\n",
+			ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapInuse, ms.HeapReleased,
+			ms.StackInuse, ms.MSpanInuse, ms.MSpanSys, ms.MCacheSys, ms.OtherSys,
+			ms.NumGC, ms.GCCPUFraction, runtime.NumGoroutine())
 	}
 }
 
@@ -153,7 +219,7 @@ type probeOptions struct {
 }
 
 // runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
-func runProbes(opts probeOptions) {
+func runProbes(opts probeOptions) int {
 	list := opts.list
 	interval := opts.interval
 	slowIO := opts.slowIO
@@ -168,12 +234,12 @@ func runProbes(opts probeOptions) {
 	names := parseProbeList(list)
 	if len(names) == 0 {
 		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs 或 all）\n", list)
-		os.Exit(2)
+		return 2
 	}
 	// profile 过滤范围互斥（fail closed：非法组合直接拒绝，不静默取其一）。
 	if profilePID > 0 && opts.profileCgroup != "" {
 		fmt.Fprintln(os.Stderr, "-profile-pid 与 -profile-cgroup 互斥（perf 事件无法同时按任务与 cgroup 过滤）")
-		os.Exit(2)
+		return 2
 	}
 
 	det := features.NewDetector()
@@ -192,7 +258,7 @@ func runProbes(opts probeOptions) {
 	if opts.policyFile != "" {
 		if err := gateLocalPolicy(opts.policyFile, em, names); err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
-			os.Exit(3)
+			return 3
 		}
 	}
 
@@ -233,7 +299,7 @@ func runProbes(opts probeOptions) {
 			"phase":  "skipped",
 			"reason": "probe lease unavailable: " + reason,
 		})
-		return
+		return 0 // 租约冲突属结构化拒绝记录，沿用原退出码 0
 	}
 	_ = em.EmitSensorRecord("lease.status", map[string]any{
 		"phase":      "acquired",
@@ -321,14 +387,15 @@ func runProbes(opts probeOptions) {
 	}
 	if len(run) == 0 {
 		fmt.Fprintln(os.Stderr, "没有可运行的探针（本构建可能尚未编译进该探针）")
-		os.Exit(2)
+		return 2
 	}
 
 	runOpts := probes.Options{Interval: interval, TTL: ttl, Budget: budget.New(mapBudget)}
 	if err := probes.Run(ctx, run, rep, runOpts, em); err != nil {
 		fmt.Fprintf(os.Stderr, "probe run: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // errString 错误转字符串（nil → 空串），用于结构化记录。
