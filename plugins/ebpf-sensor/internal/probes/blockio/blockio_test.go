@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 type fakeEmitter struct {
 	histogram []histRow
 	records   []map[string]any
+	artifacts []artifactRow
 }
 
 type histRow struct {
@@ -24,6 +26,14 @@ type histRow struct {
 	histJSON []byte
 	labels   map[string]any
 	extra    map[string]any
+}
+
+type artifactRow struct {
+	kind         string
+	value        float64
+	opts         bpfevent.EventOptions
+	artifactName string
+	artifact     map[string]any
 }
 
 func (f *fakeEmitter) EmitEvent(kind string, value float64, opts bpfevent.EventOptions) error {
@@ -36,6 +46,9 @@ func (f *fakeEmitter) EmitHistogramBatch(kind string, histogramJSON []byte, opts
 }
 
 func (f *fakeEmitter) EmitEventArtifactBatch(kind string, value float64, opts bpfevent.EventOptions, artifactName string, artifact map[string]any) error {
+	f.artifacts = append(f.artifacts, artifactRow{
+		kind: kind, value: value, opts: opts, artifactName: artifactName, artifact: artifact,
+	})
 	return nil
 }
 
@@ -115,8 +128,8 @@ func TestAggregateDev(t *testing.T) {
 		return a
 	}
 	perCPU := []blockioDevAgg{
-		{Slots: slots(map[int]uint64{3: 4}), RdIos: 2, RdBytes: 8192},
-		{Slots: slots(map[int]uint64{3: 1, 20: 1}), WrIos: 3, WrBytes: 12288},
+		{Slots: slots(map[int]uint64{3: 4}), RdIos: 2, RdBytes: 8192, Errors: 2, RdErrs: 2},
+		{Slots: slots(map[int]uint64{3: 1, 20: 1}), WrIos: 3, WrBytes: 12288, Errors: 1, WrErrs: 1},
 	}
 	got := aggregateDev(perCPU)
 	if got.Slots[3] != 5 || got.Slots[20] != 1 {
@@ -124,6 +137,10 @@ func TestAggregateDev(t *testing.T) {
 	}
 	if got.RdIos != 2 || got.RdBytes != 8192 || got.WrIos != 3 || got.WrBytes != 12288 {
 		t.Fatalf("吞吐聚合错误: %+v", got)
+	}
+	// #44：错误计数跨 CPU 汇总（读/写方向分列）。
+	if got.Errors != 3 || got.RdErrs != 2 || got.WrErrs != 1 {
+		t.Fatalf("错误聚合错误: errors=%d rd=%d wr=%d", got.Errors, got.RdErrs, got.WrErrs)
 	}
 }
 
@@ -472,5 +489,211 @@ func TestEmitWindowPairingDegraded(t *testing.T) {
 	// 降级事件仍须通过契约校验（quality/reason 是 labels，合法）。
 	if err := bpfevent.ValidateHistogram(row.histJSON); err != nil {
 		t.Fatalf("降级直方图未过契约校验: %v", err)
+	}
+}
+
+// ---- #44 blockio.error 坏盘预警（事件契约 / 扇区桶 / 限速 / hot_bucket） ----
+
+// errWindow 构造带错误的窗口快照：dev=254:1，3 次错误（读2写1），
+// 同一 1MiB 桶（bucket=1280 → 扇区 2621440 起）3 次 + 另一桶 1 次。
+func errWindow(end time.Time) windowStats {
+	dev := uint32((254 << 20) | 1)
+	return windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs: []devAgg{{
+			Dev: dev,
+			Agg: DevStats{Errors: 4, RdErrs: 3, WrErrs: 1},
+		}},
+		DevKeys:  []uint32{dev},
+		Counters: blockioBlkCounters{Issues: 10, Completes: 10, Errors: 4},
+		ErrBuckets: map[bucketKey]uint64{
+			{Dev: dev, Bucket: 1280}: 3,
+			{Dev: dev, Bucket: 2048}: 1,
+		},
+		ErrSamples: []ErrSample{
+			{TsNS: 1, Sector: 2621440, Dev: dev, Error: 5, Dir: "read", Comm: "fio"},
+		},
+	}
+}
+
+// TestEmitErrorEventContract 校验 blockio.error 事件与 blockio.errors
+// 产物行：契约校验通过、按设备聚合标签齐全、桶 top-N 与明细采样进产物。
+func TestEmitErrorEventContract(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := errWindow(end)
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+
+	if len(fe.artifacts) != 1 {
+		t.Fatalf("应发射 1 条 blockio.error 批次，got %d", len(fe.artifacts))
+	}
+	row := fe.artifacts[0]
+	if row.kind != KindError || row.artifactName != "blockio.errors" {
+		t.Fatalf("kind/artifactName = %s/%s", row.kind, row.artifactName)
+	}
+	if row.value != 4 {
+		t.Fatalf("value 应为窗口错误数 4，got %v", row.value)
+	}
+	// 事件必须通过共享契约校验（blockio.error 在命名表内，unit=count）。
+	event, err := bpfevent.NewEventNow(row.kind, row.value, row.opts)
+	if err != nil {
+		t.Fatalf("构造 blockio.error 事件失败: %v", err)
+	}
+	if err := bpfevent.ValidateEventMap(event); err != nil {
+		t.Fatalf("事件未过契约校验: %v", err)
+	}
+	if event["unit"] != "count" {
+		t.Fatalf("unit 应为 count，got %v", event["unit"])
+	}
+	labels := row.opts.Labels
+	for _, k := range []string{"dev", "dev_name", "errors", "rd_errs", "wr_errs", "window_start", "window_end", "quality"} {
+		if _, ok := labels[k]; !ok {
+			t.Fatalf("labels 缺少 %s: %v", k, labels)
+		}
+	}
+	if labels["dev"] != "254:1" || labels["errors"] != uint64(4) ||
+		labels["rd_errs"] != uint64(3) || labels["wr_errs"] != uint64(1) {
+		t.Fatalf("按设备聚合标签错误: %v", labels)
+	}
+	// 产物行：top-N 桶（含扇区区段与累计）+ 明细采样。
+	if row.artifact["dev"] != "254:1" {
+		t.Fatalf("产物 dev 错误: %v", row.artifact)
+	}
+	buckets, ok := row.artifact["buckets"].([]map[string]any)
+	if !ok || len(buckets) != 2 {
+		t.Fatalf("buckets 应为 2 条 top-N，got %v", row.artifact["buckets"])
+	}
+	if buckets[0]["bucket"] != uint32(1280) || buckets[0]["count"] != uint64(3) {
+		t.Fatalf("top-1 桶应为 1280×3: %v", buckets[0])
+	}
+	if buckets[0]["start_sector"] != uint64(1280)<<errBucketShift {
+		t.Fatalf("start_sector 应为 bucket<<%d: %v", errBucketShift, buckets[0])
+	}
+	samples, ok := row.artifact["samples"].([]map[string]any)
+	if !ok || len(samples) != 1 {
+		t.Fatalf("samples 应 1 条，got %v", row.artifact["samples"])
+	}
+	if samples[0]["comm"] != "fio" || samples[0]["error"] != int32(5) || samples[0]["dir"] != "read" {
+		t.Fatalf("采样明细错误: %v", samples[0])
+	}
+	// 无历史累计（首窗口 3 次 < 阈值 4）时不应有 hot_bucket。
+	if _, ok := labels["hot_bucket"]; ok {
+		t.Fatalf("未达阈值不应有 hot_bucket: %v", labels)
+	}
+	// stats 记录带上本窗口发射计数。
+	var stats map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "blockio.stats" {
+			stats = r
+		}
+	}
+	if stats == nil || stats["error_events_emitted"] != 1 || stats["error_events_dropped"] != 0 {
+		t.Fatalf("stats 应带 error_events_emitted=1: %+v", stats)
+	}
+}
+
+// TestEmitErrorEventNoErrorsQuiet：无错误窗口不发射 blockio.error。
+func TestEmitErrorEventNoErrorsQuiet(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs:        []devAgg{{Dev: (254 << 20) | 1, Agg: DevStats{RdIos: 5, RdBytes: 4096}}},
+		DevKeys:     []uint32{(254 << 20) |  1},
+		Counters:    blockioBlkCounters{Issues: 5, Completes: 5},
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	if len(fe.artifacts) != 0 {
+		t.Fatalf("无错误不应发射 blockio.error，got %d", len(fe.artifacts))
+	}
+}
+
+// TestErrTokenBucketRateLimit：令牌桶容量 5、每秒回填 1——突发打空后
+// 抑制，随时间回填恢复（与 blockio.slow 同款防风暴语义）。
+func TestErrTokenBucketRateLimit(t *testing.T) {
+	p := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "a")
+	base := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	dev := uint32((254 << 20) | 1)
+
+	// 新设备首发：直接放行并扣 1（余 4）。
+	for i := 0; i < 5; i++ {
+		if !p.takeErrToken(dev, base) {
+			t.Fatalf("第 %d 枚令牌应放行", i)
+		}
+	}
+	// 打空后同刻再取应抑制。
+	if p.takeErrToken(dev, base) {
+		t.Fatal("令牌耗尽应抑制")
+	}
+	// 3 秒后回填 3 枚。
+	now := base.Add(3 * time.Second)
+	got := 0
+	for i := 0; i < 3; i++ {
+		if p.takeErrToken(dev, now) {
+			got++
+		}
+	}
+	if got != 3 {
+		t.Fatalf("3 秒应回填 3 枚，got %d", got)
+	}
+	// 回填封顶 5：长时间后一次最多取 5。
+	later := base.Add(time.Hour)
+	got = 0
+	for i := 0; i < 8; i++ {
+		if p.takeErrToken(dev, later) {
+			got++
+		}
+	}
+	if got != errTokenCap {
+		t.Fatalf("回填封顶 %d，got %d", errTokenCap, got)
+	}
+}
+
+// TestHotBucketRangeAndCumBounds：累计 ≥ 阈值才出 hot_bucket 区段标签；
+// 每设备桶数与设备数双上限淘汰保证有界。
+func TestHotBucketRangeAndCumBounds(t *testing.T) {
+	p := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "a")
+	dev := uint32((254 << 20) | 1)
+
+	// 单窗口 3 次 < 阈值 4 → 无标签。
+	p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: 1280}: 3})
+	if got := p.hotBucketRange(dev); got != "" {
+		t.Fatalf("未达阈值不应有 hot_bucket，got %q", got)
+	}
+	// 再来 1 次 → 累计 4 达阈值，标签为该桶扇区区段。
+	p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: 1280}: 1})
+	want := strconv.FormatUint(1280<<errBucketShift, 10) + "-" +
+		strconv.FormatUint(1280<<errBucketShift+2047, 10)
+	if got := p.hotBucketRange(dev); got != want {
+		t.Fatalf("hot_bucket = %q, want %q", got, want)
+	}
+
+	// 每设备桶数上限：灌入超过 errCumBucketsPerDev 个桶，表必须有界且
+	// 高频桶存活（淘汰计数最低者）。
+	for b := uint32(0); b < errCumBucketsPerDev+50; b++ {
+		p.addErrCum(dev, map[bucketKey]uint64{{Dev: dev, Bucket: b}: 1})
+	}
+	if n := len(p.errCum[dev]); n > errCumBucketsPerDev {
+		t.Fatalf("每设备桶数应 ≤%d，got %d", errCumBucketsPerDev, n)
+	}
+	if p.errCum[dev][1280] == 0 {
+		t.Fatal("高频桶不应被逐出")
+	}
+
+	// 设备数上限：灌入超过 errCumMaxDev 台设备后必须有界。
+	for d := uint32(1); d <= errCumMaxDev+10; d++ {
+		p.addErrCum(d, map[bucketKey]uint64{{Dev: d, Bucket: 0}: 1})
+	}
+	if n := len(p.errCum); n > errCumMaxDev {
+		t.Fatalf("设备数应 ≤%d，got %d", errCumMaxDev, n)
 	}
 }

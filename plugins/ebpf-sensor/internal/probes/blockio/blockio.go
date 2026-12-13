@@ -18,6 +18,17 @@
 //   - ringbuf 不可用（内核 <5.8）→ 探针 unsupported（perfbuf 回退预留为 P1）；
 //   - 窗口内 key_collisions > 0 → 直方图 quality=degraded（见上）。
 //
+// 错误与坏盘预警（#44，契约 kind blockio.error，unit=count）：
+//   - 按设备聚合 {dev, dev_name, errors, rd_errs, wr_errs, window}，每设备
+//     每窗口至多一条事件——错误是"出现即告警"的罕见信号，不按窗口归一化
+//     （与延迟直方图语义不同）；每设备令牌桶限速（容量 5、每秒回填 1，
+//     与 blockio.slow 同款）防事件风暴，被抑制的条数在 blockio.stats 可观测；
+//   - 错误完成按 1MiB 扇区桶聚合（BPF 侧 err_buckets），用户态窗口求和出
+//     top-N 作为 blockio.errors 产物行；同一 LBA 区间反复出错（累计 ≥ 阈值）
+//     时事件带 hot_bucket 区段标签——盘体劣化的确定性信号；
+//   - 明细采样 {sector, error, dir, comm}：BPF 侧每 CPU 16 槽有界环
+//     （prandom 选槽覆盖），用户态按窗口过滤后附在产物行（≤16 条）。
+//
 // 资源回收：rq_start（(dev,sector) → issue 快照）由完成路径删除 + 用户态
 // 孤儿清扫（TTL 默认 5min）；Close 卸载全部 link/program/map。
 package blockio
@@ -54,6 +65,9 @@ const Name = "blockio_latency"
 // Kind 是本探针产出事件的共享契约 kind（单位微秒）。
 const Kind = "blockio.latency"
 
+// KindError 是 #44 坏盘预警事件的共享契约 kind（单位 count，出现即告警）。
+const KindError = "blockio.error"
+
 // qualityDegraded 是 Evidence 契约的降级质量标记：数据可用但配对为近似
 // （见包注释 #46 撞键语义），必须与 degraded_reason 同时呈现。
 const qualityDegraded = "degraded"
@@ -62,6 +76,31 @@ const (
 	defaultInterval        = 15 * time.Second
 	defaultSlowThresholdUS = 100000 // 100ms
 	defaultOrphanTTL       = 5 * time.Minute
+)
+
+const (
+	// errBucketShift 是 #44 错误扇区桶粒度：sector >> 11 = 1MiB 桶
+	// （512B 扇区 × 2048），与 C 侧 err_bucket_key.bucket 一致。
+	errBucketShift = 11
+	// errBucketTopN 是 blockio.errors 产物行携带的 top-N 桶数。
+	errBucketTopN = 8
+	// errSampleSlots / errSampleCap 对应 BPF 侧每 CPU 16 槽采样环：
+	// 槽数固定，上报条数再按窗口封顶（总 ≤16，防产物行膨胀）。
+	errSampleSlots = 16
+	errSampleCap   = 16
+	// errTokenCap / errTokenRefill 是 blockio.error 每设备令牌桶
+	// （与 blockio.slow 同款参数：容量 5、每秒回填 1）。
+	errTokenCap    = 5
+	errTokenRefill = time.Second
+	// errTokenMaxDev 是令牌桶表的设备数上限（设备号变更时淘汰最旧）。
+	errTokenMaxDev = 256
+	// hotBucketThreshold 是 hot_bucket 标签阈值：同一 1MiB 桶累计出错
+	// 达到该值即认定为反复出错的坏区（单窗口偶然一次不告警）。
+	hotBucketThreshold = 4
+	// errCumBounds限制累计桶表规模：每设备桶数与设备数双上限，
+	// 淘汰计数最低的桶/最旧的设备，保证长期运行内存有界。
+	errCumBucketsPerDev = 128
+	errCumMaxDev        = 128
 )
 
 // Probe 是块设备 IO 延迟探针。
@@ -75,6 +114,11 @@ type Probe struct {
 
 	devNames   map[uint32]string
 	devNamesMu sync.Mutex
+
+	// #44：blockio.error 每设备令牌桶与错误扇区累计桶表（仅 emitWindow
+	// 单 goroutine 访问，无需加锁；测试直接调用 emitWindow 同样单线程）。
+	errTokens map[uint32]*errTokenBucket
+	errCum    map[uint32]map[uint32]uint64
 
 	mu         sync.Mutex
 	objs       *blockioObjects
@@ -98,6 +142,8 @@ func New(em probes.Emitter, interval, slowThreshold time.Duration, agentID strin
 		orphanTTL:     defaultOrphanTTL,
 		agentID:       agentID,
 		devNames:      map[uint32]string{},
+		errTokens:     map[uint32]*errTokenBucket{},
+		errCum:        map[uint32]map[uint32]uint64{},
 	}
 }
 
@@ -336,6 +382,64 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 	if err != nil {
 		return st, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
 	}
+
+	// #44：错误扇区桶（percpu hash：窗口求和后清零，累计态在用户态维护）。
+	st.ErrBuckets = map[bucketKey]uint64{}
+	var bkey blockioErrBucketKey
+	var bperCPU []uint64
+	var bucketKeys []blockioErrBucketKey
+	bIter := objs.ErrBuckets.Iterate()
+	for bIter.Next(&bkey, &bperCPU) {
+		var sum uint64
+		for _, n := range bperCPU {
+			sum += n
+		}
+		st.ErrBuckets[bucketKey{Dev: bkey.Dev, Bucket: bkey.Bucket}] = sum
+		bucketKeys = append(bucketKeys, bkey)
+	}
+	if err := bIter.Err(); err != nil {
+		return st, fmt.Errorf("iterate err_buckets: %w", err)
+	}
+	for _, k := range bucketKeys {
+		if err := objs.ErrBuckets.Delete(k); err != nil && !isKeyNotExist(err) {
+			return st, fmt.Errorf("clear err_buckets[%d:%d]: %w", k.Dev, k.Bucket, err)
+		}
+	}
+
+	// #44：错误明细采样（每 CPU 16 槽）——按窗口起点（单调时）过滤，
+	// 总数封顶 errSampleCap；st.WindowStart 是墙上时，这里用单调时差近似
+	// 窗口起点（15~60s 窗口内 NTP 跳变的影响可忽略，且宁可多取不丢）。
+	startMono := uint64(0)
+	if mono > uint64(p.interval.Nanoseconds()) {
+		startMono = mono - uint64(p.interval.Nanoseconds())
+	}
+	for k := uint32(0); k < errSampleSlots && len(st.ErrSamples) < errSampleCap; k++ {
+		var samples []blockioErrSample
+		if err := objs.ErrSamples.Lookup(k, &samples); err != nil {
+			return st, fmt.Errorf("lookup err_samples[%d]: %w", k, err)
+		}
+		for _, s := range samples {
+			if s.TsNs == 0 || s.TsNs < startMono {
+				continue
+			}
+			if len(st.ErrSamples) >= errSampleCap {
+				break
+			}
+			dir := "read"
+			if s.Dir == 1 {
+				dir = "write"
+			}
+			cb := make([]byte, len(s.Comm))
+			for i, v := range s.Comm {
+				cb[i] = byte(v)
+			}
+			st.ErrSamples = append(st.ErrSamples, ErrSample{
+				TsNS: s.TsNs, Sector: s.Sector, Dev: s.Dev,
+				Error: s.Error, Dir: dir, Comm: commFromBytes(cb),
+			})
+		}
+	}
+
 	cutoff := uint64(0)
 	if mono > uint64(p.orphanTTL.Nanoseconds()) {
 		cutoff = mono - uint64(p.orphanTTL.Nanoseconds())
@@ -373,23 +477,30 @@ func (p *Probe) emitWindow(st windowStats) error {
 		totalBytes += d.Agg.RdBytes + d.Agg.WrBytes
 	}
 
+	// #44：blockio.error 事件（出现即告警，不按窗口归一化）——每设备
+	// 每窗口至多一条，令牌桶限速防风暴；被抑制的条数进 stats 可观测。
+	errEmitted, errDropped := p.emitErrorEvents(st, windowS)
+
 	_ = p.em.EmitSensorRecord("blockio.stats", map[string]any{
-		"probe":              Name,
-		"window_start":       st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
-		"window_end":         st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
-		"window_s":           windowS,
-		"iops":               float64(totalIO) / windowS,
-		"throughput_bps":     float64(totalBytes) / windowS,
-		"issues":             st.Counters.Issues,
-		"completes":          st.Counters.Completes,
-		"completes_no_start": st.Counters.CompletesNoStart,
-		"key_collisions":     st.Counters.KeyCollisions,
-		"rq_full":            st.Counters.RqFull,
-		"errors":             st.Counters.Errors,
-		"slow_emitted":       st.Counters.SlowEmitted,
-		"slow_dropped":       st.Counters.SlowDropped,
-		"orphans_cleaned":    st.OrphansCleaned,
-		"transport":          string(features.TransportRingbuf),
+		"probe":                Name,
+		"window_start":         st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
+		"window_end":           st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
+		"window_s":             windowS,
+		"iops":                 float64(totalIO) / windowS,
+		"throughput_bps":       float64(totalBytes) / windowS,
+		"issues":               st.Counters.Issues,
+		"completes":            st.Counters.Completes,
+		"completes_no_start":   st.Counters.CompletesNoStart,
+		"key_collisions":       st.Counters.KeyCollisions,
+		"rq_full":              st.Counters.RqFull,
+		"errors":               st.Counters.Errors,
+		"err_bucket_dropped":   st.Counters.ErrBucketDropped,
+		"slow_emitted":         st.Counters.SlowEmitted,
+		"slow_dropped":         st.Counters.SlowDropped,
+		"orphans_cleaned":      st.OrphansCleaned,
+		"error_events_emitted": errEmitted,
+		"error_events_dropped": errDropped,
+		"transport":            string(features.TransportRingbuf),
 	})
 
 	// #46：窗口内出现同扇区并发在途撞键 → 该窗口直方图整体显式降级。
@@ -440,6 +551,200 @@ func (p *Probe) emitWindow(st windowStats) error {
 
 // ---- 数据与帮助（纯逻辑，供单测） ----
 
+// errTokenBucket 是 blockio.error 每设备令牌桶（与 blockio.slow 同款：
+// 容量 errTokenCap、每秒回填 1）。
+type errTokenBucket struct {
+	tokens int
+	last   time.Time
+}
+
+// takeErrToken 取一枚发射令牌；表满时淘汰最旧设备（设备号变更防泄漏）。
+func (p *Probe) takeErrToken(dev uint32, now time.Time) bool {
+	b, ok := p.errTokens[dev]
+	if !ok {
+		if len(p.errTokens) >= errTokenMaxDev {
+			for k := range p.errTokens {
+				delete(p.errTokens, k)
+				break
+			}
+		}
+		p.errTokens[dev] = &errTokenBucket{tokens: errTokenCap - 1, last: now}
+		return true
+	}
+	if now.After(b.last) {
+		refill := int(now.Sub(b.last) / errTokenRefill)
+		if refill > 0 {
+			b.tokens += refill
+			if b.tokens > errTokenCap {
+				b.tokens = errTokenCap
+			}
+			b.last = now
+		}
+	}
+	if b.tokens <= 0 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// addErrCum 把本窗口桶计数并入累计表（每设备桶数/设备数双上限，
+// 淘汰计数最低的桶与最旧的设备——长期运行内存有界，宁可丢历史低频桶）。
+func (p *Probe) addErrCum(dev uint32, window map[bucketKey]uint64) {
+	m, ok := p.errCum[dev]
+	if !ok {
+		if len(p.errCum) >= errCumMaxDev {
+			for k := range p.errCum {
+				delete(p.errCum, k)
+				break
+			}
+		}
+		m = map[uint32]uint64{}
+		p.errCum[dev] = m
+	}
+	for k, n := range window {
+		if k.Dev != dev {
+			continue
+		}
+		if _, exists := m[k.Bucket]; !exists && len(m) >= errCumBucketsPerDev {
+			evictLowest(m)
+		}
+		m[k.Bucket] += n
+	}
+}
+
+// evictLowest 淘汰计数最低的桶（并列取桶号最小者，行为确定）。
+func evictLowest(m map[uint32]uint64) {
+	var lowBucket uint32
+	var lowCount uint64
+	first := true
+	for b, n := range m {
+		if first || n < lowCount || (n == lowCount && b < lowBucket) {
+			lowBucket, lowCount, first = b, n, false
+		}
+	}
+	if !first {
+		delete(m, lowBucket)
+	}
+}
+
+// hotBucketRange 返回设备累计出错最多的桶；其累计次数 ≥ hotBucketThreshold
+// 时返回 "起始扇区-结束扇区" 区段标签（同一 LBA 区间反复出错=坏区信号），
+// 否则返回空串。
+func (p *Probe) hotBucketRange(dev uint32) string {
+	m := p.errCum[dev]
+	var hot uint32
+	var best uint64
+	first := true
+	for b, n := range m {
+		if first || n > best || (n == best && b < hot) {
+			hot, best, first = b, n, false
+		}
+	}
+	if first || best < hotBucketThreshold {
+		return ""
+	}
+	start := uint64(hot) << errBucketShift
+	end := start + (uint64(1)<<errBucketShift - 1)
+	return strconv.FormatUint(start, 10) + "-" + strconv.FormatUint(end, 10)
+}
+
+// bucketTopN 返回该设备本窗口出错最多的 top-N 桶（按窗口计数降序，
+// 并列按桶号升序），附带扇区区段与累计计数。
+func bucketTopN(st windowStats, dev uint32, cum map[uint32]uint64) []map[string]any {
+	type entry struct {
+		bucket uint32
+		count  uint64
+	}
+	var es []entry
+	for k, n := range st.ErrBuckets {
+		if k.Dev == dev && n > 0 {
+			es = append(es, entry{bucket: k.Bucket, count: n})
+		}
+	}
+	sort.Slice(es, func(i, j int) bool {
+		if es[i].count != es[j].count {
+			return es[i].count > es[j].count
+		}
+		return es[i].bucket < es[j].bucket
+	})
+	if len(es) > errBucketTopN {
+		es = es[:errBucketTopN]
+	}
+	out := make([]map[string]any, 0, len(es))
+	for _, e := range es {
+		start := uint64(e.bucket) << errBucketShift
+		out = append(out, map[string]any{
+			"bucket":       e.bucket,
+			"start_sector": start,
+			"end_sector":   start + (uint64(1)<<errBucketShift - 1),
+			"count":        e.count,
+			"cumulative":   cum[e.bucket],
+		})
+	}
+	return out
+}
+
+// emitErrorEvents 发射本窗口的 blockio.error 事件（每设备至多一条）与
+// blockio.errors 产物行（top-N 扇区桶 + 有界明细采样），返回
+// (发射数, 令牌桶抑制数)。
+func (p *Probe) emitErrorEvents(st windowStats, windowS float64) (emitted, dropped int) {
+	for _, d := range st.Devs {
+		if d.Agg.Errors == 0 {
+			continue
+		}
+		if !p.takeErrToken(d.Dev, st.WindowEnd) {
+			dropped++
+			continue
+		}
+		p.addErrCum(d.Dev, st.ErrBuckets)
+		devStr := formatDev(d.Dev)
+		labels := map[string]any{
+			"quality":      features.QualityValid,
+			"agent_id":     p.agentID,
+			"dev":          devStr,
+			"dev_name":     p.deviceName(d.Dev),
+			"errors":       d.Agg.Errors,
+			"rd_errs":      d.Agg.RdErrs,
+			"wr_errs":      d.Agg.WrErrs,
+			"window_start": st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
+			"window_end":   st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
+			"window_s":     windowS,
+		}
+		if hot := p.hotBucketRange(d.Dev); hot != "" {
+			labels["hot_bucket"] = hot
+		}
+		var samples []map[string]any
+		for _, s := range st.ErrSamples {
+			if s.Dev != d.Dev {
+				continue
+			}
+			samples = append(samples, map[string]any{
+				"sector": s.Sector,
+				"error":  s.Error,
+				"dir":    s.Dir,
+				"comm":   s.Comm,
+			})
+		}
+		artifact := map[string]any{
+			"dev":                devStr,
+			"dev_name":           p.deviceName(d.Dev),
+			"buckets":            bucketTopN(st, d.Dev, p.errCum[d.Dev]),
+			"samples":            samples,
+			"err_bucket_dropped": st.Counters.ErrBucketDropped,
+		}
+		if err := p.em.EmitEventArtifactBatch(KindError, float64(d.Agg.Errors),
+			bpfevent.EventOptions{Labels: labels}, "blockio.errors", artifact); err != nil {
+			_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+				"probe": Name, "phase": "emit-error-event", "reason": err.Error(),
+			})
+			continue
+		}
+		emitted++
+	}
+	return emitted, dropped
+}
+
 // SlowIOEvent 是慢 IO 事件的用户态形态（与 C 侧 blk_slow_io_event 对应）。
 type SlowIOEvent struct {
 	TsNS      uint64
@@ -488,6 +793,25 @@ type DevStats struct {
 	RdBytes uint64
 	WrIos   uint64
 	WrBytes uint64
+	Errors  uint64 // #44：窗口内 error != 0 的完成数
+	RdErrs  uint64
+	WrErrs  uint64
+}
+
+// ErrSample 是 #44 错误明细采样的用户态形态（与 C 侧 err_sample 对应）。
+type ErrSample struct {
+	TsNS   uint64
+	Sector uint64
+	Dev    uint32
+	Error  int32 // errno（如 5=EIO）
+	Dir    string
+	Comm   string
+}
+
+// bucketKey 是错误扇区桶键（dev + 1MiB 桶号）。
+type bucketKey struct {
+	Dev    uint32
+	Bucket uint32
 }
 
 // windowStats 是一个采集窗口的快照。
@@ -498,6 +822,8 @@ type windowStats struct {
 	Counters               blockioBlkCounters
 	OrphanKeys             []rqKey
 	OrphansCleaned         uint64
+	ErrBuckets             map[bucketKey]uint64 // #44：窗口内每桶错误数
+	ErrSamples             []ErrSample          // #44：窗口内明细采样（≤16）
 }
 
 // rqKey 是 (dev, sector) 配对键的形态。
@@ -518,6 +844,9 @@ func aggregateDev(perCPU []blockioDevAgg) DevStats {
 		out.RdBytes += c.RdBytes
 		out.WrIos += c.WrIos
 		out.WrBytes += c.WrBytes
+		out.Errors += c.Errors
+		out.RdErrs += c.RdErrs
+		out.WrErrs += c.WrErrs
 	}
 	return out
 }
@@ -534,6 +863,7 @@ func aggregateCounters(perCPU []blockioBlkCounters) blockioBlkCounters {
 		out.SlowDropped += c.SlowDropped
 		out.Errors += c.Errors
 		out.KeyCollisions += c.KeyCollisions
+		out.ErrBucketDropped += c.ErrBucketDropped
 	}
 	return out
 }

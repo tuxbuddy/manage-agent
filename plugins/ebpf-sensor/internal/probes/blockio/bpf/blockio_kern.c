@@ -30,6 +30,15 @@
  * ringbuf/perfbuf 上报；按设备做令牌桶限速（容量 5、每秒回填 1），
  * 磁盘卡死时事件风暴被抑制且丢弃计数可观测。
  *
+ * 错误与坏盘预警（#44）：
+ *   - error != 0 的完成先于配对快照处理——错误计数不依赖 issue 快照
+ *     （部分完成/伙伴丢失时错误仍是坏盘信号，绝不能丢），按设备聚合
+ *     dev_agg.{errors,rd_errs,wr_errs}（per-CPU，窗口由用户态清零）；
+ *   - 错误完成按 1MiB 桶聚合（sector >> 11）进 err_buckets：同一 LBA
+ *     区间反复出错 = 盘体劣化的确定性信号，用户态窗口求和出 top-N；
+ *   - 错误明细有界采样：每 CPU 16 槽 err_samples（prandom 选槽覆盖，
+ *     不增长），用户态按窗口时间过滤后上报（sector/error/dir/comm）。
+ *
  * 设备方向：rwbs 首字符 'W'/'D' 记为写方向，其余（R/A/S…）记为读方向；
  * 与 bcc biostat 的判法一致。
  */
@@ -104,14 +113,37 @@ struct {
 	__type(value, struct rq_start_val);
 } rq_start SEC(".maps");
 
-/* 每设备（major:minor）每 CPU 聚合。 */
+/* 每设备（major:minor）每 CPU 聚合。errors/rd_errs/wr_errs 是 #44 的
+ * 按设备错误聚合（error != 0 的完成，含无 issue 快照的完成）。 */
 struct dev_agg {
 	__u64 slots[SENSOR_MAX_SLOTS];
 	__u64 rd_ios;
 	__u64 rd_bytes;
 	__u64 wr_ios;
 	__u64 wr_bytes;
+	__u64 errors;
+	__u64 rd_errs;
+	__u64 wr_errs;
 };
+
+/* 错误扇区桶键：(dev, 1MiB 桶号)——桶号 = sector >> 11。
+ * 4PB 盘内桶号不回绕（2^32 × 2^11 扇区 = 2^52 字节）。 */
+struct err_bucket_key {
+	__u32 dev;
+	__u32 bucket;
+};
+
+/* 每 CPU 16 槽错误明细采样（prandom 选槽覆盖：有界、不增长）。 */
+struct err_sample {
+	__u64 ts_ns;
+	__u64 sector;
+	__u32 dev;
+	__s32 error;
+	__u8 dir; /* 1=写方向（含 discard） */
+	char comm[16]; /* 有 issue 快照时取发起方 comm，否则取当前任务 */
+};
+
+#define SENSOR_ERR_SAMPLES 16
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
@@ -133,6 +165,23 @@ struct {
 	__type(value, struct slow_token);
 } slow_token SEC(".maps");
 
+/* 错误扇区桶：PERCPU_HASH，窗口内由用户态求和后清零；上限 1024，
+ * 满时计 err_bucket_dropped（显式可观测，绝不静默丢）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct err_bucket_key);
+	__type(value, __u64);
+} err_buckets SEC(".maps");
+
+/* 错误明细采样环：PERCPU_ARRAY 16 槽，prandom 选槽覆盖（#44 有界采样）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, SENSOR_ERR_SAMPLES);
+	__type(key, __u32);
+	__type(value, struct err_sample);
+} err_samples SEC(".maps");
+
 /* 每 CPU 计数器。 */
 struct blk_counters {
 	__u64 issues;
@@ -143,6 +192,7 @@ struct blk_counters {
 	__u64 slow_dropped;       /* 令牌桶限速丢弃的慢 IO 事件 */
 	__u64 errors;             /* error != 0 的完成 */
 	__u64 key_collisions;     /* 同 (dev,sector) 并发在途 issue（#46：撞键=显式降级信号） */
+	__u64 err_bucket_dropped; /* err_buckets 满导致的桶计数丢失（#44） */
 };
 
 struct {
@@ -249,6 +299,50 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 		.sector = ctx->sector,
 	};
 	struct rq_start_val *v = bpf_map_lookup_elem(&rq_start, &key);
+
+	/* #44：错误完成先于配对快照处理——错误是坏盘信号，不依赖 issue
+	 * 快照是否存在（部分完成/伙伴丢失的错误同样要计入）。 */
+	if (ctx->error != 0) {
+		if (c)
+			c->errors++;
+		__u8 err_dir = dir_of(ctx->rwbs);
+		struct dev_agg *de = dev_agg_of(ctx->dev);
+		if (de) {
+			de->errors++;
+			if (err_dir)
+				de->wr_errs++;
+			else
+				de->rd_errs++;
+		}
+		/* 1MiB 桶聚合：同一 LBA 区间反复出错 = 盘体劣化信号。 */
+		struct err_bucket_key bk = {
+			.dev = ctx->dev,
+			.bucket = (__u32)(ctx->sector >> 11),
+		};
+		__u64 *bc = bpf_map_lookup_elem(&err_buckets, &bk);
+		if (bc) {
+			(*bc)++;
+		} else {
+			__u64 one = 1;
+			if (bpf_map_update_elem(&err_buckets, &bk, &one, BPF_ANY) != 0 && c)
+				c->err_bucket_dropped++;
+		}
+		/* 有界采样明细（每 CPU 16 槽，prandom 选槽覆盖）。 */
+		__u32 sslot = bpf_get_prandom_u32() & (SENSOR_ERR_SAMPLES - 1);
+		struct err_sample *s = bpf_map_lookup_elem(&err_samples, &sslot);
+		if (s) {
+			s->ts_ns = bpf_ktime_get_ns();
+			s->sector = ctx->sector;
+			s->dev = ctx->dev;
+			s->error = ctx->error;
+			s->dir = err_dir;
+			if (v)
+				__builtin_memcpy(s->comm, v->comm, sizeof(s->comm));
+			else
+				bpf_get_current_comm(s->comm, sizeof(s->comm));
+		}
+	}
+
 	if (!v) {
 		/* 部分完成的后续轮 / 伙伴被先到的 complete 消费（见头注释）。 */
 		if (c)
@@ -263,8 +357,6 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 	__u32 tgid = v->tgid;
 	char comm[16];
 	__builtin_memcpy(comm, v->comm, sizeof(comm));
-	if (ctx->error != 0 && c)
-		c->errors++;
 	bpf_map_delete_elem(&rq_start, &key);
 
 	/* 延迟直方图 + 吞吐聚合（按设备）。 */

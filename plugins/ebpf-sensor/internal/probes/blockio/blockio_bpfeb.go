@@ -23,6 +23,7 @@ type blockioBlkCounters struct {
 	SlowDropped      uint64
 	Errors           uint64
 	KeyCollisions    uint64
+	ErrBucketDropped uint64
 }
 
 type blockioDevAgg struct {
@@ -32,6 +33,26 @@ type blockioDevAgg struct {
 	RdBytes uint64
 	WrIos   uint64
 	WrBytes uint64
+	Errors  uint64
+	RdErrs  uint64
+	WrErrs  uint64
+}
+
+type blockioErrBucketKey struct {
+	_      structs.HostLayout
+	Dev    uint32
+	Bucket uint32
+}
+
+type blockioErrSample struct {
+	_      structs.HostLayout
+	TsNs   uint64
+	Sector uint64
+	Dev    uint32
+	Error  int32
+	Dir    uint8
+	Comm   [16]int8
+	_      [7]byte
 }
 
 type blockioRqKey struct {
@@ -67,6 +88,8 @@ const (
 	blockioMapBlkConfig          = "blk_config"
 	blockioMapBlkCounters        = "blk_counters"
 	blockioMapDevStats           = "dev_stats"
+	blockioMapErrBuckets         = "err_buckets"
+	blockioMapErrSamples         = "err_samples"
 	blockioMapEventsMap          = "events_map"
 	blockioMapRqStart            = "rq_start"
 	blockioMapSlowToken          = "slow_token"
@@ -127,6 +150,8 @@ type blockioMapSpecs struct {
 	BlkConfig   *ebpf.MapSpec `ebpf:"blk_config"`
 	BlkCounters *ebpf.MapSpec `ebpf:"blk_counters"`
 	DevStats    *ebpf.MapSpec `ebpf:"dev_stats"`
+	ErrBuckets  *ebpf.MapSpec `ebpf:"err_buckets"`
+	ErrSamples  *ebpf.MapSpec `ebpf:"err_samples"`
 	EventsMap   *ebpf.MapSpec `ebpf:"events_map"`
 	RqStart     *ebpf.MapSpec `ebpf:"rq_start"`
 	SlowToken   *ebpf.MapSpec `ebpf:"slow_token"`
@@ -161,6 +186,8 @@ type blockioMaps struct {
 	BlkConfig   *ebpf.Map `ebpf:"blk_config"`
 	BlkCounters *ebpf.Map `ebpf:"blk_counters"`
 	DevStats    *ebpf.Map `ebpf:"dev_stats"`
+	ErrBuckets  *ebpf.Map `ebpf:"err_buckets"`
+	ErrSamples  *ebpf.Map `ebpf:"err_samples"`
 	EventsMap   *ebpf.Map `ebpf:"events_map"`
 	RqStart     *ebpf.Map `ebpf:"rq_start"`
 	SlowToken   *ebpf.Map `ebpf:"slow_token"`
@@ -171,6 +198,8 @@ func (m *blockioMaps) Close() error {
 		m.BlkConfig,
 		m.BlkCounters,
 		m.DevStats,
+		m.ErrBuckets,
+		m.ErrSamples,
 		m.EventsMap,
 		m.RqStart,
 		m.SlowToken,
