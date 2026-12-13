@@ -14,7 +14,7 @@ import (
 )
 
 // perfSampler 是 StackSink 的生产实现：每 CPU 一个 cpu-clock perf_event
-//（PERF_SAMPLE_IP|TID|CALLCHAIN|CPU），mmap 环缓冲 + poll 排空。
+// （PERF_SAMPLE_IP|TID|CALLCHAIN|CPU），mmap 环缓冲 + poll 排空。
 // Close 关闭全部 fd 与映射（perf_event 无内核持久对象，fd 关闭即完全卸载）。
 //
 // 控制页经 unix.PerfEventMmapPage 视图访问（Data_head @1024 内核写 /
@@ -23,6 +23,8 @@ type perfSampler struct {
 	mu        sync.Mutex
 	freq      int
 	pid       int
+	cgroupDir string   // cgroup 过滤目录（空 = 按 pid/全机）
+	cgroupF   *os.File // cgroup 目录 fd 持有者（PERF_FLAG_PID_CGROUP）
 	fds       []int
 	rings     []*perfRing
 	samples   chan Sample
@@ -34,10 +36,10 @@ type perfSampler struct {
 }
 
 type perfRing struct {
-	base   []byte                    // 映射起始（含控制页）
-	page   *unix.PerfEventMmapPage   // 控制页视图
-	data   []byte                    // 数据区（自页边界起）
-	myTail uint64                    // 本进程读位置（单 poll goroutine 独占）
+	base   []byte                  // 映射起始（含控制页）
+	page   *unix.PerfEventMmapPage // 控制页视图
+	data   []byte                  // 数据区（自页边界起）
+	myTail uint64                  // 本进程读位置（单 poll goroutine 独占）
 }
 
 const (
@@ -45,8 +47,14 @@ const (
 	perfSampleCapNR = 64 // 单样本调用链帧数上限（防畸形超长样本）
 )
 
-// newPerfSampler 打开全机（pid=-1）或指定 pid 的每 CPU cpu-clock 采样事件。
-func newPerfSampler(freq, pid int) (StackSink, error) {
+// newPerfSampler 打开每 CPU cpu-clock 采样事件，三种范围（互斥语义见 profile.go）：
+//   - pid=-1 且 cgroup 为空：全机；
+//   - pid>0：指定任务；
+//   - cgroup 非空：cgroup 子树（perf_event_open 以 PERF_FLAG_PID_CGROUP 打开，
+//     cgroup 目录 fd 经 pid 参数传入——man perf_event_open 明确要求目录 fd；
+//     cgroupfs 不可用/路径非法 → 结构化 "cgroup filter unsupported" 错误，
+//     不回退全机采样（绝不静默扩大采集范围）。
+func newPerfSampler(freq, pid int, cgroup string) (StackSink, error) {
 	if freq <= 0 {
 		freq = MaxFreq
 	}
@@ -60,21 +68,43 @@ func newPerfSampler(freq, pid int) (StackSink, error) {
 		samples: make(chan Sample, sampleBufferCap),
 		done:    make(chan struct{}),
 	}
+	if cgroup != "" {
+		dir, err := resolveCgroupDir(cgroup)
+		if err != nil {
+			return nil, err
+		}
+		f, err := os.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("cgroup filter unsupported: open %s: %w", dir, err)
+		}
+		s.cgroupDir = dir
+		s.cgroupF = f
+	}
 	sampleType := unix.PERF_SAMPLE_IP | unix.PERF_SAMPLE_TID | unix.PERF_SAMPLE_CALLCHAIN | unix.PERF_SAMPLE_CPU
 
 	for cpu := 0; cpu < ncpu; cpu++ {
 		attr := unix.PerfEventAttr{
-			Type:         uint32(unix.PERF_TYPE_SOFTWARE),
-			Config:       uint64(unix.PERF_COUNT_SW_CPU_CLOCK),
-			Sample:       uint64(freq), // PerfBitFreq 置位时为频率（Hz）
-			Sample_type:  uint64(sampleType),
-			Bits:         unix.PerfBitDisabled | unix.PerfBitFreq,
-			Wakeup:       256, // wakeup_events：攒 256 条唤醒一次
-			Size:         uint32(unsafe.Sizeof(unix.PerfEventAttr{})),
+			Type:        uint32(unix.PERF_TYPE_SOFTWARE),
+			Config:      uint64(unix.PERF_COUNT_SW_CPU_CLOCK),
+			Sample:      uint64(freq), // PerfBitFreq 置位时为频率（Hz）
+			Sample_type: uint64(sampleType),
+			Bits:        unix.PerfBitDisabled | unix.PerfBitFreq,
+			Wakeup:      256, // wakeup_events：攒 256 条唤醒一次
+			Size:        uint32(unsafe.Sizeof(unix.PerfEventAttr{})),
 		}
-		fd, err := unix.PerfEventOpen(&attr, pid, cpu, -1, 0)
+		var fd int
+		var err error
+		if s.cgroupF != nil {
+			// PERF_FLAG_PID_CGROUP：cgroup 目录 fd 顶替 pid 参数，仅采该子树。
+			fd, err = unix.PerfEventOpen(&attr, int(s.cgroupF.Fd()), cpu, -1, unix.PERF_FLAG_PID_CGROUP)
+		} else {
+			fd, err = unix.PerfEventOpen(&attr, pid, cpu, -1, 0)
+		}
 		if err != nil {
 			s.Close()
+			if s.cgroupDir != "" {
+				return nil, fmt.Errorf("perf_event_open(cgroup=%s, cpu=%d, freq=%d): %w", s.cgroupDir, cpu, freq, err)
+			}
 			return nil, fmt.Errorf("perf_event_open(cpu=%d, freq=%d): %w", cpu, freq, err)
 		}
 		s.fds = append(s.fds, fd)
@@ -265,6 +295,12 @@ func (s *perfSampler) Close() error {
 			}
 		}
 		s.rings = nil
+		if s.cgroupF != nil {
+			if err := s.cgroupF.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			s.cgroupF = nil
+		}
 	})
 	return firstErr
 }
