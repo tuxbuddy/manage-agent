@@ -120,7 +120,7 @@ func New(em probes.Emitter, interval time.Duration, freq int, duration time.Dura
 		pid:      pid,
 		cgroup:   strings.TrimSpace(cgroup),
 		agentID:  agentID,
-		ksyms:    ksym.New(),
+		ksyms:    ksym.Shared(),
 	}
 }
 

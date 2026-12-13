@@ -129,7 +129,7 @@ func New(em probes.Emitter, interval, threshold time.Duration, agentID string) *
 	if threshold <= 0 {
 		threshold = defaultThreshold
 	}
-	return &Probe{em: em, interval: interval, threshold: threshold, agentID: agentID, ksyms: ksym.New()}
+	return &Probe{em: em, interval: interval, threshold: threshold, agentID: agentID, ksyms: ksym.Shared()}
 }
 
 // SetContainerEnricher 注入 CRI 富化器（#15；Start 前调用）。
@@ -609,16 +609,11 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 	if err := iter.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate offcpu_agg: %w", err)
 	}
-	// 聚合表整表清零（HASH 全删；窗口内新事件下一窗口重聚）。
-	var (
-		k offcpuOffcpuAggKey
-	)
-	del := core.agg.Iterate()
-	keys := make([]offcpuOffcpuAggKey, 0, 128)
-	for del.Next(&k, &val) {
-		keys = append(keys, k)
-	}
-	if err := del.Err(); err != nil {
+	// 聚合表整表清零（HASH 全删；窗口内新事件下一窗口重聚）。清表只按键
+	// 扫（collectKeys），不重读 value——Iterate 每条都带一次 value 读取，
+	// 这里是纯开销（#52 窗口 CPU）。
+	keys, err := collectKeys[offcpuOffcpuAggKey](core.agg)
+	if err != nil {
 		return nil, 0, fmt.Errorf("iterate offcpu_agg for clear: %w", err)
 	}
 	for _, ck := range keys {
@@ -627,14 +622,9 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 		}
 	}
 	// 栈图清空（在聚合读取之后，读取→清空间的新切出栈可能查不到，已计 miss）。
-	var sk uint32
-	var sv [127]uint64
-	stackKeys := make([]uint32, 0, 128)
-	sc := core.stacks.Iterate()
-	for sc.Next(&sk, &sv) {
-		stackKeys = append(stackKeys, sk)
-	}
-	if err := sc.Err(); err != nil {
+	// 栈图 value 是 127×8B/条：清表按键扫避免每条 1KB 的无谓拷贝（#52）。
+	stackKeys, err := collectKeys[uint32](core.stacks)
+	if err != nil {
 		return nil, 0, fmt.Errorf("iterate offcpu_stacks: %w", err)
 	}
 	for _, id := range stackKeys {
@@ -643,6 +633,35 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 		}
 	}
 	return entries, miss, nil
+}
+
+// collectKeys 遍历 map 的全部键但不读取 value（BPF_MAP_GET_NEXT_KEY 逐键
+// 走一遍；空表首键即 ErrKeyNotExist）。仅供「清表只要键」的窗口路径使用：
+// 语义与 Iterate 收集键完全一致，省掉每条一次的 value 读取与拷贝。
+func collectKeys[K any](m *ebpf.Map) ([]K, error) {
+	var (
+		keys  []K
+		cur   K
+		first = true
+	)
+	for {
+		var next K
+		var err error
+		if first {
+			err = m.NextKey(nil, &next)
+			first = false
+		} else {
+			err = m.NextKey(cur, &next)
+		}
+		if isNotFound(err) {
+			return keys, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, next)
+		cur = next
+	}
 }
 
 // ---- 发射（仅本地记录；bpf-event/v1 尚无 offcpu kind，见包注释） ----
@@ -777,6 +796,11 @@ func commString(b [16]int8) string {
 }
 
 func isNotFound(err error) bool {
+	// nil 不是「键不存在」：按键扫表的路径会把成功（nil）直接传进来，
+	// 这里必须先挡掉，否则 err.Error() 空指针解引用（#52 实测踩中）。
+	if err == nil {
+		return false
+	}
 	return err == ebpf.ErrKeyNotExist || strings.Contains(err.Error(), "key does not exist")
 }
 

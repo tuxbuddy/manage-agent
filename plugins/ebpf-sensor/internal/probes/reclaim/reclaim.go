@@ -95,7 +95,7 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 	if interval <= 0 {
 		interval = defaultInterval
 	}
-	return &Probe{em: em, interval: interval, agentID: agentID, ksyms: ksym.New(), ifnames: newIfindexResolver("")}
+	return &Probe{em: em, interval: interval, agentID: agentID, ksyms: ksym.Shared(), ifnames: newIfindexResolver("")}
 }
 
 // Name 实现 probes.Probe。
