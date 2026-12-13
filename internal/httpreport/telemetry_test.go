@@ -446,7 +446,7 @@ func TestPluginReporter_SpoolStatsRegistered(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
 	reporter := NewPluginReporter(context.Background(), nil, func() uint64 { return 7 }, logx.Nop(),
 		TelemetryOptions{
-			SpoolDir:   dir,
+			SpoolDir:    dir,
 			SpoolLimits: TelemetrySpoolLimits{MaxBytes: 4096, MaxEntries: 100, RetainSec: 60},
 		})
 	t.Cleanup(func() { heartbeat.UnregisterStats(heartbeat.MechanismTelemetrySpool) })

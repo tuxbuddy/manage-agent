@@ -103,6 +103,23 @@ spool_write_failed}`。
 水位告警是**事前**信号：达到 `persistence.watermark_percent` 即置位并打
 warn 日志，而不是等真丢数据才报。
 
+### 边缘离线自治（issue #43）
+
+拉取式：仅 scrape 时读 `edge.SnapshotSource()` 快照；**未接线时系列整体
+缺席**（用缺席表达功能未启用）。同一份数据随心跳 `edge` 块上报控制面。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `edge_offline` | gauge | – | 是否离线（1=离线，传输失败连击判定） |
+| `edge_offline_since_timestamp_seconds` | gauge | – | 当前离线窗口起点 Unix 时间戳；在线为 0 |
+| `edge_offline_windows_total` | counter | – | 累计离线窗口数 |
+| `edge_local_plan_runs_total` | counter | `plan`, `result` | 离线窗口内本地计划执行数 |
+| `edge_replayed_total` | counter | – | 恢复后补发条数（与 `telemetry_replayed_total` 同源） |
+
+`result ∈ {ok, denied, error}`；`plan` 是配置声明的计划名（有界）。
+离线判定语义：**收到 HTTP 响应即为可达**（401/业务错误不算离线），
+只有传输层失败（连接拒绝/超时）才累计连击——避免把「被拒」误判成「失联」。
+
 ### 结果 Outbox
 
 | 指标 | 类型 | 标签 | 说明 |

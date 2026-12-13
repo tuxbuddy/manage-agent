@@ -180,16 +180,16 @@ func TestHeartbeat_CarriesPersistenceStats(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	var stats []struct {
-		Mechanism    string           `json:"mechanism"`
-		LimitEntries int64            `json:"limit_entries"`
-		LimitBytes   int64            `json:"limit_bytes"`
-		UsedEntries  int64            `json:"used_entries"`
-		UsedBytes    int64            `json:"used_bytes"`
-		DroppedTotal int64            `json:"dropped_total"`
-		EvictedTotal int64            `json:"evicted_total"`
-		Degraded     bool             `json:"degraded"`
-		Watermark    bool             `json:"watermark"`
-		RetainSec    int64            `json:"retain_sec"`
+		Mechanism     string           `json:"mechanism"`
+		LimitEntries  int64            `json:"limit_entries"`
+		LimitBytes    int64            `json:"limit_bytes"`
+		UsedEntries   int64            `json:"used_entries"`
+		UsedBytes     int64            `json:"used_bytes"`
+		DroppedTotal  int64            `json:"dropped_total"`
+		EvictedTotal  int64            `json:"evicted_total"`
+		Degraded      bool             `json:"degraded"`
+		Watermark     bool             `json:"watermark"`
+		RetainSec     int64            `json:"retain_sec"`
 		DroppedByType map[string]int64 `json:"dropped_by_type"`
 	}
 	if err := json.Unmarshal(raw, &stats); err != nil {

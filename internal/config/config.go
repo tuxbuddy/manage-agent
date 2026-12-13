@@ -22,6 +22,7 @@ type Config struct {
 	SelfUpdate        SelfUpdateConfig   `yaml:"self_update" json:"self_update"`
 	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
 	Persistence       PersistenceConfig  `yaml:"persistence" json:"persistence"`
+	Edge              EdgeConfig         `yaml:"edge" json:"edge"`
 }
 
 // PersistenceConfig 集中声明节点侧三套本地持久化/排队机制的容量、保留期与
@@ -75,6 +76,9 @@ type TelemetrySpoolConfig struct {
 	MaxEntries int `yaml:"max_entries" json:"max_entries"`
 	// RetainSec 保留期（秒）；0 = 不按时间淘汰（缺省，历史行为）。
 	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
+	// ReplayRatePerSec 恢复后 spool 补发限速（条/秒，manage-agent#43），
+	// 避免长断线恢复瞬间的补发突发打爆控制面；<=0 = 不限速。缺省 20。
+	ReplayRatePerSec int `yaml:"replay_rate_per_sec" json:"replay_rate_per_sec"`
 }
 
 // TelemetrySpoolMaxMB 解析 telemetry spool 容量上限（MB）：本节字段优先，
@@ -97,6 +101,47 @@ func (c *Config) TelemetrySpoolMaxMB() int64 {
 // 直接用，避免各自移位出错）。
 func (c *Config) TelemetrySpoolMaxBytes() int64 {
 	return c.TelemetrySpoolMaxMB() << 20
+}
+
+// EdgeConfig 是边缘节点离线自治（manage-agent#43）。
+//
+// 离线探测（edge.Tracker）在 HTTP 控制面模式下始终启用：心跳/轮询失败
+// 连击即记录离线窗口，起止随心跳 edge 块与 manage_agent_edge_* 指标上报
+// ——纯观测、零动作开销。Enabled 只闸「本地计划」执行：断线期间按本地
+// 策略跑只读采集/诊断并落遥测 spool，恢复后限速补发。
+type EdgeConfig struct {
+	// Enabled 本地计划总开关；缺省 false（离线探测不受此开关影响）。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// OfflineFailureThreshold 连续失败多少次判定离线；<=0 取缺省 3。
+	// 实际判定延迟 = 阈值 × 最快探测周期（心跳 60s；命令轮询 5s 若开启）。
+	OfflineFailureThreshold int `yaml:"offline_failure_threshold" json:"offline_failure_threshold"`
+	// LocalPlans 是本地只读计划列表。json omitempty 与 DenyCommands 同款：
+	// 消除 nil/空切片在 CanonicalVersion 往返（Materialize → Parse）时的
+	// null vs [] 漂移，保证 #28 声明式对账的版本稳定。
+	LocalPlans []LocalPlanConfig `yaml:"local_plans" json:"local_plans,omitempty"`
+}
+
+// LocalPlanConfig 是一条本地计划（节点侧声明，可经 #28 配置下发）。
+// 计划只在离线窗口内执行，且只允许只读动作：kind 必须命中只读白名单，
+// command 还要过本地策略 CheckCommand，plugin 要过 CheckAction("plugin_action")。
+type LocalPlanConfig struct {
+	// Name 计划名（观测标签与心跳计数键，进程内应唯一）。
+	Name string `yaml:"name" json:"name"`
+	// Kind 计划类型：collect_metric（采集）或 diag_snapshot（诊断快照）。
+	// 其他值一律拒绝——离线窗口只跑只读动作（与 #29 的拒绝语义一致）。
+	Kind string `yaml:"kind" json:"kind"`
+	// IntervalSec 执行周期（秒）；<=0 的计划视为非法并跳过。
+	IntervalSec int `yaml:"interval_sec" json:"interval_sec"`
+	// Enabled 单计划开关；缺省 false。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// Command 只读 shell 命令（与 Plugin/内置采集三选一）。执行前过本地
+	// 策略 CheckCommand，输出截断后按 kind 对应的数据类型落遥测 spool。
+	Command string `yaml:"command" json:"command,omitempty"`
+	// Plugin 驱动已有插件立即跑一轮（与 Command 二选一）；插件数据走既有
+	// socket → 遥测管道 → spool 链路，离线时自然落盘。
+	Plugin string `yaml:"plugin" json:"plugin,omitempty"`
+	// TimeoutSec 单次执行超时（秒）；<=0 取缺省 30。
+	TimeoutSec int `yaml:"timeout_sec" json:"timeout_sec"`
 }
 
 // MetricsConfig 控制 agent 本地指标面（Prometheus 拉取式 /metrics）。
@@ -443,11 +488,17 @@ func DefaultConfig() *Config {
 			},
 			TelemetrySpool: TelemetrySpoolConfig{
 				// MaxMB=0 → 回落 control_plane.telemetry_spool_max_mb → 256MB。
-				MaxMB:      0,
-				MaxEntries: 0,
-				RetainSec:  0,
+				MaxMB:            0,
+				MaxEntries:       0,
+				RetainSec:        0,
+				ReplayRatePerSec: 20, // #43 恢复补发限速，防突发
 			},
 			WatermarkPercent: 80,
+		},
+		Edge: EdgeConfig{
+			// 本地计划默认关闭：离线自治需显式声明才启用。
+			Enabled:                 false,
+			OfflineFailureThreshold: 3,
 		},
 	}
 }

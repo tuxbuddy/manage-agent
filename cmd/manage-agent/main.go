@@ -210,7 +210,13 @@ func run() error {
 		}
 		controlPlane := cfg.ControlPlane
 		controlPlane.PluginsConfDir = cfg.PluginsConfDir
-		return httpreport.Run(quit, controlPlane, cfg, cfg.DataDir, version.Version, log, pluginManager, polEngine)
+		// 以真正的 nil 接口传递（而非 typed-nil *Manager）：消费方的
+		// `plugins == nil` 守卫才能生效，避免对 nil 调用 RunNow/Snapshot panic。
+		var pluginCtrl httpreport.PluginController
+		if pluginManager != nil {
+			pluginCtrl = pluginManager
+		}
+		return httpreport.Run(quit, controlPlane, cfg, cfg.DataDir, version.Version, log, pluginCtrl, polEngine)
 	}
 
 	// 连接到网关。

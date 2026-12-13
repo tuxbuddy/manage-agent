@@ -49,22 +49,22 @@ type TelemetrySpoolLimits struct {
 }
 
 type telemetrySpool struct {
-	dir      string // 根目录；events 与 artifacts 各占一个子目录
-	maxBytes int64
-	maxEntries int
-	retain   time.Duration
+	dir              string // 根目录；events 与 artifacts 各占一个子目录
+	maxBytes         int64
+	maxEntries       int
+	retain           time.Duration
 	watermarkPercent int
-	log      logx.Logger
+	log              logx.Logger
 
-	mu       sync.Mutex
-	bytes    int64 // 当前占用（含初始化扫描 + 运行期增减）
-	entries  int64 // 当前文件数
-	evicted  int64 // 累计淘汰（容量/保留期）
+	mu            sync.Mutex
+	bytes         int64            // 当前占用（含初始化扫描 + 运行期增减）
+	entries       int64            // 当前文件数
+	evicted       int64            // 累计淘汰（容量/保留期）
 	evictedByTier map[string]int64 // 按层级细分（events/artifacts）
-	watermark bool
-	warned   bool
-	initOnce sync.Once
-	initErr  error
+	watermark     bool
+	warned        bool
+	initOnce      sync.Once
+	initErr       error
 }
 
 // newTelemetrySpool 打开（或创建）spool 目录；MaxBytes<=0 取默认 256MB。

@@ -54,14 +54,14 @@ type ReportSpool struct {
 
 	// 用量与丢弃计数（mu 保护）。entries/bytes 由首次扫描恢复，之后随
 	// Persist/淘汰/Replay 删除增减，与磁盘实际内容保持一致。
-	entries    int64
-	bytes      int64
-	dropped    int64
-	evicted    int64
-	watermark  bool // 当前是否处于水位告警态
-	warned     bool // 水位 warn 已打过（跨越一次只打一次，回落再打）
-	initOnce   sync.Once
-	initErr    error
+	entries   int64
+	bytes     int64
+	dropped   int64
+	evicted   int64
+	watermark bool // 当前是否处于水位告警态
+	warned    bool // 水位 warn 已打过（跨越一次只打一次，回落再打）
+	initOnce  sync.Once
+	initErr   error
 }
 
 // SpoolLimits 是 ReportSpool 的容量、保留期与水位配置。
@@ -86,15 +86,15 @@ const (
 
 // SpoolStats 是 ReportSpool 的观测快照（心跳 persistence_stats / 指标共用）。
 type SpoolStats struct {
-	LimitEntries    int64
-	LimitBytes      int64
-	UsedEntries     int64
-	UsedBytes       int64
-	DroppedTotal    int64
-	EvictedTotal    int64
-	Degraded        bool
-	Watermark       bool
-	RetainSec       int64
+	LimitEntries int64
+	LimitBytes   int64
+	UsedEntries  int64
+	UsedBytes    int64
+	DroppedTotal int64
+	EvictedTotal int64
+	Degraded     bool
+	Watermark    bool
+	RetainSec    int64
 }
 
 func (l SpoolLimits) withDefaults() SpoolLimits {

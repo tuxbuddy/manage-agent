@@ -70,9 +70,9 @@ const (
 )
 
 var (
-	statsMu     sync.RWMutex
-	statsByName = map[string]func() MechanismStats{}
-	blocksMu    sync.RWMutex
+	statsMu      sync.RWMutex
+	statsByName  = map[string]func() MechanismStats{}
+	blocksMu     sync.RWMutex
 	blocksByName = map[string]func() any{}
 )
 

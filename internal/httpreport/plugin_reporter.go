@@ -2,6 +2,8 @@ package httpreport
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +48,11 @@ type TelemetryOptions struct {
 	UploadDeadline time.Duration
 	// UploadAttempts 是预算内的尝试次数；<=0 取默认 3。
 	UploadAttempts int
+	// ReplayRatePerSec 是恢复后 spool 补发限速（条/秒，#43）；
+	// <=0 = 不限速（历史行为，逐条连发——直接构造本选项的测试保持原语义）；
+	// 生产接线传 persistence.telemetry_spool.replay_rate_per_sec（缺省 20），
+	// 避免长断线恢复瞬间的补发突发打爆控制面。
+	ReplayRatePerSec int
 }
 
 // pendingReport 是队列中的一条插件数据。
@@ -98,6 +105,12 @@ type PluginReporter struct {
 	artifactsUploadFailures atomic.Int64
 	uploadLatencyNanos      atomic.Int64
 	uploadLatencyCount      atomic.Int64
+
+	// replayRate 是补发限速（条/秒，#43）；0 = 不限速。
+	replayRate int
+	// replayInterval 是补发 tick 周期：构造时捕获 telemetryReplayInterval，
+	// 避免 replayLoop goroutine 与测试对包级变量的写产生数据竞争。
+	replayInterval time.Duration
 
 	// #42 观测：spool 配置（用于上报 limit）与降级态。
 	// degraded=true 表示配置了 SpoolDir 但目录不可创建、退化为纯内存
@@ -172,6 +185,8 @@ func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint6
 		uploadDeadline: deadline,
 		uploadAttempts: attempts,
 		spoolLimits:    limits,
+		replayRate:     opts.ReplayRatePerSec,
+		replayInterval: telemetryReplayInterval,
 	}
 	if opts.SpoolDir != "" {
 		spool, err := newTelemetrySpool(opts.SpoolDir, limits, log)
@@ -343,9 +358,20 @@ func (r *PluginReporter) uploadOne(ctx context.Context, tier telemetryTier, item
 
 // replayLoop 周期性补发 spool 积压：events 优先于 artifacts，层内按
 // 落盘顺序（FIFO，原始时间戳不丢失）。控制面恢复后积压被消化。
+//
+// 限速（#43）：replayRate>0 时用令牌桶约束每秒补发条数——长断线恢复
+// 后不再瞬间打爆控制面；rate<=0 保持历史行为（当轮全部补完）。
 func (r *PluginReporter) replayLoop(ctx context.Context) {
-	ticker := time.NewTicker(telemetryReplayInterval)
+	interval := r.replayInterval
+	if interval <= 0 {
+		interval = telemetryReplayInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var bucket *tokenBucket
+	if r.replayRate > 0 {
+		bucket = newTokenBucket(r.replayRate)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -354,10 +380,18 @@ func (r *PluginReporter) replayLoop(ctx context.Context) {
 			if r.agentID() == 0 {
 				continue
 			}
-			// 控制面恢复后尽快消化积压：每轮把可补发的载荷全部补完
-			// （events 优先于 artifacts），失败即停，下个周期重试。
+			// 控制面恢复后消化积压：events 优先于 artifacts，某层失败
+			// 即停该层、下层继续，全部失败则下个周期重试；限速时令牌
+			// 耗尽即结束本轮（下个 ticker 周期继续，不阻塞退出响应）。
+		tiers:
 			for _, tier := range []telemetryTier{tierEvents, tierArtifacts} {
-				for r.replayOne(tier) {
+				for {
+					if bucket != nil && !bucket.Allow() {
+						break tiers // 本周期额度用完
+					}
+					if !r.replayOne(tier) {
+						break // 该层无可补发/失败，换下一层
+					}
 					if ctx.Err() != nil {
 						return
 					}
@@ -365,6 +399,56 @@ func (r *PluginReporter) replayLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// tokenBucket 是补发限速的简单令牌桶（#43）：容量 = rate（突发上限
+// 1 秒的量），每秒补充 rate 个令牌。now 可注入用于测试。
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64 // 每秒补充令牌数
+	burst  float64 // 桶容量
+	tokens float64
+	last   time.Time
+	now    func() time.Time
+}
+
+// newTokenBucket 构造每秒 rate 条的令牌桶（burst = rate，即最多积攒
+// 1 秒的突发额度）。
+func newTokenBucket(rate int) *tokenBucket {
+	if rate <= 0 {
+		rate = 1
+	}
+	r := float64(rate)
+	return &tokenBucket{
+		rate:   r,
+		burst:  r,
+		tokens: r, // 起始满桶：恢复瞬间允许 1 秒量的突发，其余限速
+		last:   time.Now(),
+		now:    time.Now,
+	}
+}
+
+// Allow 取一个令牌；桶空返回 false。
+func (b *tokenBucket) Allow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	if b.last.IsZero() {
+		b.last = now
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
 }
 
 // replayOne 补发一条最旧的积压载荷；成功（含删除 spool 文件）返回 true，
@@ -395,6 +479,21 @@ func (r *PluginReporter) replayOne(tier telemetryTier) bool {
 	}
 	r.countReplay(tier)
 	return true
+}
+
+// SpoolLocalPlan 把离线本地计划的结果载荷直接落盘 events 层 spool
+// （#43）：计划只在离线窗口执行，上传必然失败，因此绕过内存队列直落
+// 磁盘，恢复后随既有限速补发链路上报。载荷需已是 zlib+PluginData 形态
+// （由接线方构造，与 classify/decode 口径一致）。spool 不可用（未配置
+// 或降级）时返回 error，调用方把该次计划执行计为 error。
+func (r *PluginReporter) SpoolLocalPlan(payload []byte, taskID uint64) error {
+	if r.spool == nil {
+		return errors.New("telemetry spool unavailable (not configured or degraded)")
+	}
+	// 不并入既有 spooled{reason=queue_overflow/upload_failed} 计数——
+	// 那两个 reason 语义明确；本地计划落盘由 edge_local_plan_runs_total
+	// 与 spool backlog 指标观测，避免污染既有口径。
+	return r.spool.push(tierEvents, payload, taskID)
 }
 
 // spoolPush 落盘一条载荷并计数；失败返回 false（调用方按丢弃处理）。

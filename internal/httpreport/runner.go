@@ -1,6 +1,8 @@
 package httpreport
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,10 +13,16 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/edge"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
@@ -73,6 +81,17 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	if err != nil {
 		return err
 	}
+
+	// 离线探测（#43）：所有控制面请求的可达性信号汇聚到 tracker。
+	// 传输失败连击达到阈值即开离线窗口；收到响应（含 401/业务错误）
+	// 即视为可达。纯观测，不受 edge.enabled 影响。
+	var edgeCfg config.EdgeConfig
+	if appCfg != nil {
+		edgeCfg = appCfg.Edge
+	}
+	tracker := edge.NewTracker(edgeCfg.OfflineFailureThreshold)
+	client.SetReachabilityHook(tracker.Record)
+
 	identity, err := CollectIdentity(version)
 	if err != nil {
 		return fmt.Errorf("collect identity: %w", err)
@@ -291,10 +310,51 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered("auth failure") }, cfg, interval, log)
 	}()
 
-	pluginServer := startPluginSocket(runCtx, cfg, appCfg, client, ids.id, dataDir, log)
+	pluginServer, pluginReporter := startPluginSocket(runCtx, cfg, appCfg, client, ids.id, dataDir, log)
 	if pluginServer != nil {
 		defer pluginServer.Stop()
 	}
+
+	// 本地计划调度（#43）：edge.enabled 时在离线窗口内执行只读计划，
+	// 结果直落遥测 spool（SpoolLocalPlan），恢复后随限速补发链路上报。
+	var edgeRunner *edge.Runner
+	if edgeCfg.Enabled && pluginReporter != nil {
+		sink := buildPlanSink(pluginReporter)
+		var runPlug edge.PluginRunner
+		if plugins != nil {
+			runPlug = plugins.RunNow
+		}
+		edgeRunner = edge.NewRunnerFromConfig(edgeCfg, tracker, pol, sink, runPlug, log)
+		if plans := edgeRunner.DeclaredPlans(); len(plans) > 0 {
+			go edgeRunner.Run(runCtx)
+			log.Info("edge local plans enabled",
+				"plans", len(plans), "offline_threshold", edgeCfg.OfflineFailureThreshold)
+		}
+	}
+	// 心跳 edge 块 + /metrics 快照源：离线窗口起止、本地计划执行数、
+	// 补发条数——控制面与 Prometheus 同一份口径。
+	heartbeat.RegisterBlock("edge", func() any {
+		st := tracker.Status()
+		st.LocalPlanRunsTotal = edgeRunner.RunsTotal()
+		if pluginReporter != nil {
+			st.ReplayedTotal = pluginReporter.Stats().Replayed[string(tierEvents)] +
+				pluginReporter.Stats().Replayed[string(tierArtifacts)]
+		}
+		return st
+	})
+	edge.SetSnapshotSource(func() edge.Snapshot {
+		st := tracker.Status()
+		var runs []edge.PlanRunStat
+		if edgeRunner != nil {
+			st.LocalPlanRunsTotal = edgeRunner.RunsTotal()
+			runs = edgeRunner.PlanRunStats()
+		}
+		if pluginReporter != nil {
+			st.ReplayedTotal = pluginReporter.Stats().Replayed[string(tierEvents)] +
+				pluginReporter.Stats().Replayed[string(tierArtifacts)]
+		}
+		return edge.Snapshot{Status: st, PlanRuns: runs}
+	})
 	if cfg.EnableOps {
 		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol, reportOutbox)
 		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
@@ -469,7 +529,7 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 // spool 容量/保留期/水位与补发限速取 persistence 节（#42/#43）。
 func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, appCfg *config.Config,
 	client *Client, agentID func() uint64, dataDir string, log logx.Logger,
-) *dc.Server {
+) (*dc.Server, *PluginReporter) {
 	socket := strings.TrimSpace(cfg.PluginSocket)
 	if socket == "" {
 		socket = "/opt/manage-agent/var/chan.sock"
@@ -477,7 +537,7 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, appCf
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
 		log.Warn("plugin socket directory unavailable; plugin data will not be reported",
 			"socket", socket, logx.ErrKey, err)
-		return nil
+		return nil, nil
 	}
 	spoolDir := strings.TrimSpace(cfg.TelemetrySpoolDir)
 	if spoolDir == "" {
@@ -514,10 +574,10 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, appCf
 	if err := server.Start(); err != nil {
 		log.Warn("plugin socket start failed; plugin data will not be reported",
 			"socket", socket, logx.ErrKey, err)
-		return nil
+		return nil, reporter
 	}
 	log.Info("plugin data socket started", "socket", socket, "spool_dir", spoolDir)
-	return server
+	return server, reporter
 }
 
 // preparePaths 为已持久化的证书/CA 补上默认路径（<data_dir>）。
@@ -593,4 +653,54 @@ func isAuthError(err error) bool {
 	return strings.Contains(message, "invalid agent token") ||
 		strings.Contains(message, "agent token required") ||
 		strings.Contains(message, "401")
+}
+
+// buildPlanSink 把 edge 本地计划结果转成遥测载荷并直落 spool（#43）。
+//
+// 载荷形态与 classify/decode 口径一致：zlib(PluginData)，DataType 按
+// 计划 kind 映射——collect_metric → TMMetrics（metrics 数据类型）、
+// diag_snapshot → TMLogs（events 数据类型）；存储统一走 events 层
+// （唯一具备磁盘 + 补发的层级，metrics 层是内存队列不落盘），恢复后
+// 随限速补发链路上报，原始时间戳随载荷保留。
+func buildPlanSink(reporter *PluginReporter) edge.Sink {
+	return func(result edge.PlanResult) error {
+		dt := agent.DataType_TMLogsType
+		if result.Kind == "collect_metric" {
+			dt = agent.DataType_TMMetricsType
+		}
+		body, err := json.Marshal(result)
+		if err != nil {
+			return fmt.Errorf("marshal plan result: %w", err)
+		}
+		pd := &agent.PluginData{
+			Name:     "edge-local-plan:" + result.Plan,
+			Version:  "1",
+			DataType: dt,
+			Data:     [][]byte{body},
+		}
+		raw, err := proto.Marshal(pd)
+		if err != nil {
+			return fmt.Errorf("marshal PluginData: %w", err)
+		}
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			return fmt.Errorf("compress: %w", err)
+		}
+		if err := zw.Close(); err != nil {
+			return fmt.Errorf("compress close: %w", err)
+		}
+		// taskID 仅用于 spool 文件名可读性：取计划名哈希。
+		return reporter.SpoolLocalPlan(buf.Bytes(), fnv32(result.Plan))
+	}
+}
+
+// fnv32 稳定哈希（文件名用，非安全用途）。
+func fnv32(s string) uint64 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return uint64(h)
 }

@@ -35,16 +35,16 @@ type PendingEntry struct {
 //     日志并在心跳 persistence_stats / manage_agent_persistence_watermark
 //     置位，回落后再跨越可再次告警。
 type PendingQueue struct {
-	mu      sync.Mutex
-	max     int
-	retain  time.Duration // 0 = 不按时间淘汰
+	mu               sync.Mutex
+	max              int
+	retain           time.Duration // 0 = 不按时间淘汰
 	watermarkPercent int
-	log     logx.Logger // 可为 nil（无日志）
-	order   *list.List               // 最旧在 Front，最新在 Back
-	index   map[uint64]*list.Element // seq_id -> 链表元素
-	dropOld uint64                   // 驱逐（腾位）计数 → evicted_total
-	drop    uint64                   // 显式放弃/超期计数 → dropped_total
-	warned  bool                     // 水位 warn 已打过
+	log              logx.Logger              // 可为 nil（无日志）
+	order            *list.List               // 最旧在 Front，最新在 Back
+	index            map[uint64]*list.Element // seq_id -> 链表元素
+	dropOld          uint64                   // 驱逐（腾位）计数 → evicted_total
+	drop             uint64                   // 显式放弃/超期计数 → dropped_total
+	warned           bool                     // 水位 warn 已打过
 }
 
 // PendingQueueLimits 是队列的容量、保留期与水位配置（#42）。

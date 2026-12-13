@@ -102,7 +102,31 @@ persistence:
     max_mb: 0                    # 0 = 沿用 control_plane.telemetry_spool_max_mb（缺省 256MB）
     max_entries: 0               # 0 = 不限条数（仅按字节配额）
     retain_sec: 0                # 0 = 不按时间淘汰
+    replay_rate_per_sec: 20      # 恢复后补发限速（条/秒，issue #43）；防长断线恢复瞬间打爆控制面
   watermark_percent: 80          # 水位告警阈值（%）
+
+# 边缘节点离线自治（issue #43）。
+# 离线探测（edge.Tracker）在 HTTP 控制面模式下始终启用：心跳/轮询传输
+# 失败连击达到阈值即记录离线窗口，起止随心跳 edge 块与
+# manage_agent_edge_* 指标上报——纯观测、零动作开销。
+# enabled 只闸「本地计划」：断线期间按本地策略执行只读采集/诊断并落
+# 遥测 spool（events 层），恢复后走 persistence.telemetry_spool 的限速
+# 补发链路。计划只允许只读动作（collect_metric / diag_snapshot），
+# command 还要过本地策略 CheckCommand 与只读前缀白名单——变更类动作
+# 一律 DENIED_BY_LOCAL_POLICY 拒绝（与 issue #29 语义一致）。
+edge:
+  enabled: false                 # 本地计划总开关（离线探测不受此开关影响）
+  offline_failure_threshold: 3   # 连续失败 N 次判定离线
+  local_plans: []
+  # 本地计划示例（只在离线窗口执行）：
+  # local_plans:
+  #   - name: host-metrics
+  #     kind: collect_metric      # collect_metric | diag_snapshot（只读白名单）
+  #     interval_sec: 300         # 执行周期（秒）
+  #     enabled: true
+  #     # command: "df -h"        # 只读命令（与 plugin 二选一；过策略+前缀白名单）
+  #     # plugin: "os-monitor"    # 驱动已有插件（数据走既有遥测管道落 spool）
+  #     # timeout_sec: 30
 
 # HTTP 控制面模式（manage-service 直连，不建立 TCP 帧连接）
 control_plane:

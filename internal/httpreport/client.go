@@ -38,6 +38,9 @@ type Client struct {
 	// goroutine 并发读它，直接读写 string 头是数据竞争。
 	tokenMu    sync.RWMutex
 	agentToken string
+
+	// reach 是控制面可达性回调（#43 离线探测）。
+	reach reachability
 }
 
 // NewClient 按配置构造客户端；支持 CA 校验、客户端证书（mTLS）与跳过校验。
@@ -102,6 +105,31 @@ func (c *Client) SetAgentToken(token string) {
 	c.tokenMu.Lock()
 	c.agentToken = strings.TrimSpace(token)
 	c.tokenMu.Unlock()
+}
+
+// reachMu 保护 reachHook：重注册会换令牌，心跳/轮询 goroutine 并发读。
+type reachability struct {
+	mu   sync.RWMutex
+	hook func(reachable bool)
+}
+
+// SetReachabilityHook 注册控制面可达性回调（#43 离线探测）。
+// 判定语义：收到 HTTP 响应 = 可达（401/业务错误不算离线），
+// 传输层错误（连接拒绝/超时/DNS）= 不可达。nil 解除回调。
+func (c *Client) SetReachabilityHook(fn func(reachable bool)) {
+	c.reach.mu.Lock()
+	c.reach.hook = fn
+	c.reach.mu.Unlock()
+}
+
+// recordReach 上报一次可达性观测（内部单点，所有控制面请求经过）。
+func (c *Client) recordReach(reachable bool) {
+	c.reach.mu.RLock()
+	fn := c.reach.hook
+	c.reach.mu.RUnlock()
+	if fn != nil {
+		fn(reachable)
+	}
 }
 
 func (c *Client) agentTokenValue() string {
@@ -289,8 +317,10 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.recordReach(false)
 		return err
 	}
+	c.recordReach(true)
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -351,8 +381,12 @@ func (c *Client) call(ctx context.Context, method, path string, body any, header
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// 传输层失败 = 控制面不可达（#43 离线探测的失败侧信号）。
+		c.recordReach(false)
 		return err
 	}
+	// 收到响应即视为可达：401/业务错误是「连得上但被拒」，不算离线。
+	c.recordReach(true)
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {

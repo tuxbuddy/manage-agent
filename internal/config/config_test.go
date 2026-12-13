@@ -285,3 +285,72 @@ persistence:
 		t.Fatalf("round-trip lost fields: %+v", cfg2.Persistence)
 	}
 }
+
+// TestDefaultConfig_Edge 验证 #43 edge 节缺省：本地计划关闭、离线阈值 3、
+// 补发限速 20 条/秒（persistence.telemetry_spool）。
+func TestDefaultConfig_Edge(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Edge.Enabled {
+		t.Error("Edge.Enabled should default to false")
+	}
+	if cfg.Edge.OfflineFailureThreshold != 3 {
+		t.Errorf("OfflineFailureThreshold = %d, want 3", cfg.Edge.OfflineFailureThreshold)
+	}
+	if len(cfg.Edge.LocalPlans) != 0 {
+		t.Errorf("LocalPlans = %v, want empty", cfg.Edge.LocalPlans)
+	}
+	if cfg.Persistence.TelemetrySpool.ReplayRatePerSec != 20 {
+		t.Errorf("ReplayRatePerSec = %d, want 20", cfg.Persistence.TelemetrySpool.ReplayRatePerSec)
+	}
+}
+
+// TestLoadConfig_Edge 验证 YAML edge 节的解析（本地计划字段齐全）。
+func TestLoadConfig_Edge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := `
+gateway_addrs: ["127.0.0.1:8989"]
+edge:
+  enabled: true
+  offline_failure_threshold: 5
+  local_plans:
+    - name: host-metrics
+      kind: collect_metric
+      interval_sec: 300
+      enabled: true
+    - name: diag
+      kind: diag_snapshot
+      interval_sec: 900
+      enabled: false
+      command: "df -h"
+      timeout_sec: 15
+persistence:
+  telemetry_spool:
+    replay_rate_per_sec: 5
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Edge.Enabled || cfg.Edge.OfflineFailureThreshold != 5 {
+		t.Fatalf("edge = %+v", cfg.Edge)
+	}
+	if len(cfg.Edge.LocalPlans) != 2 {
+		t.Fatalf("plans = %d, want 2", len(cfg.Edge.LocalPlans))
+	}
+	p0 := cfg.Edge.LocalPlans[0]
+	if p0.Name != "host-metrics" || p0.Kind != "collect_metric" ||
+		p0.IntervalSec != 300 || !p0.Enabled {
+		t.Fatalf("plan[0] = %+v", p0)
+	}
+	p1 := cfg.Edge.LocalPlans[1]
+	if p1.Enabled || p1.Command != "df -h" || p1.TimeoutSec != 15 {
+		t.Fatalf("plan[1] = %+v", p1)
+	}
+	if cfg.Persistence.TelemetrySpool.ReplayRatePerSec != 5 {
+		t.Fatalf("replay_rate_per_sec = %d, want 5", cfg.Persistence.TelemetrySpool.ReplayRatePerSec)
+	}
+}
