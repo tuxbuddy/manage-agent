@@ -229,7 +229,7 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 	return out
 }
 
-// DefaultRequirements 返回 #1 RFC 第一阶段（P0）四个探针的能力需求。
+// DefaultRequirements 返回 P0 四探针（#10–#13）与 P1 探针的能力需求。
 //
 //   - sched_runqlat（#10）：经典 tracepoint + 手工 ctx 结构，无 BTF 依赖；
 //     纯 map 聚合输出，不需要事件通道；
@@ -238,7 +238,9 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //   - tcp_retrans（#12）：tp_btf + struct sock CO-RE，需要 BTF（内核 ≥5.5）；
 //     纯 map 聚合输出，不需要事件通道；
 //   - oom_events（#13）：经典 tracepoint（mark_victim，pid 单字段）+ sched fork/exit；
-//     无 BTF 硬依赖；OOM 与进程异常退出事件走 ringbuf（<5.8 内核降级 unsupported）。
+//     无 BTF 硬依赖；OOM 与进程异常退出事件走 ringbuf（<5.8 内核降级 unsupported）；
+//   - reclaim_skbdrop（#22）：vmscan/skb 经典 tracepoint，无 BTF 硬依赖
+//     （BTF 仅用于 kfree_skb 设备维度增强，缺失自动降级）；纯 map 聚合输出。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -246,5 +248,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "blockio_latency", NeedsProg: CheckTracepoint, Transports: rb},
 		{Name: "tcp_retrans", NeedsBTF: true, NeedsProg: CheckTracepoint},
 		{Name: "oom_events", NeedsProg: CheckTracepoint, Transports: rb},
+		{Name: "reclaim_skbdrop", NeedsProg: CheckTracepoint},
 	}
 }
