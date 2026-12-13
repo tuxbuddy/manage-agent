@@ -45,6 +45,9 @@ timeout: 99999                # daemon 忽略 timeout（不会被 7200 上限截
 - `restart_count`：崩溃自动重启累计次数；
 - `status`：daemon 未运行时为 `idle`（等待显式启动）/ `backoff`（退避中，
   将自动重启）/ `crashloop`（已熔断，需人工介入）；运行中仍为 `running`。
+- 状态优先级：`running` > `disabled`（运维声明的期望态，优先于历史退出码，
+  禁用插件恒为 `disabled`）> daemon 守护态 > `failed`（仅启用中且不受守护
+  的插件按最近一次非零退出码判定）。
 - `last_message` / `last_exit_code`：最近一次退出的原因与码（崩溃原因可观测）。
 
 ## 与既有语义的边界
