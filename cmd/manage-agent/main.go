@@ -161,6 +161,12 @@ func run() error {
 	}()
 	startSelfUpdate(selfUpdateCtx, cfg, *configPath, applier, log)
 
+	// 控制面任务升级通道的启动对账（manage-agent#4 收尾）：二进制被替换但
+	// 升级未被确认时（升级后的首次启动不跑升级任务就到不了 upgrader 的
+	// recoverOnce），启动期先结清 pending：确认新版本 / 恢复回滚点 / 留审计。
+	// HTTP 运维通道的对账见 internal/httpreport（runOpsLoop），两者幂等。
+	reconcileTaskUpgradePending(cfg, log)
+
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {
