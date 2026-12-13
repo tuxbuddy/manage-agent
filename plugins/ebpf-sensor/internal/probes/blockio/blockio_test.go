@@ -35,6 +35,10 @@ func (f *fakeEmitter) EmitHistogramBatch(kind string, histogramJSON []byte, opts
 	return nil
 }
 
+func (f *fakeEmitter) EmitEventArtifactBatch(kind string, value float64, opts bpfevent.EventOptions, artifactName string, artifact map[string]any) error {
+	return nil
+}
+
 func (f *fakeEmitter) EmitSensorRecord(name string, fields map[string]any) error {
 	rec := map[string]any{"record": name}
 	for k, v := range fields {

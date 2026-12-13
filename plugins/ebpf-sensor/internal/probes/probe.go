@@ -25,6 +25,7 @@ import (
 type Emitter interface {
 	EmitEvent(kind string, value float64, opts bpfevent.EventOptions) error
 	EmitHistogramBatch(kind string, histogramJSON []byte, opts bpfevent.EventOptions, extraArtifact map[string]any) error
+	EmitEventArtifactBatch(kind string, value float64, opts bpfevent.EventOptions, artifactName string, artifact map[string]any) error
 	EmitSensorRecord(name string, fields map[string]any) error
 }
 

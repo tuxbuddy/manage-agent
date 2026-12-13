@@ -164,6 +164,53 @@ func (e *Emitter) EmitSensorRecord(name string, fields map[string]any) error {
 	return e.writeLine(rec)
 }
 
+// EmitEventArtifactBatch 原子写出「契约事件 + 产物记录」批次，用于 value 为
+// 非直方图量（如计数）但需要携带直方图/明细产物的事件（如 net.tcp_retrans
+// 的建连/RTT 直方图与 reset 五元组快照）。
+// opts.ArtifactRef 为空时自动生成；产物行带 record=artifactName 且共享
+// 事件的 artifact_ref。事件未通过契约校验时不落线。
+func (e *Emitter) EmitEventArtifactBatch(kind string, value float64, opts EventOptions, artifactName string, artifact map[string]any) error {
+	if opts.Source == "" {
+		opts.Source = e.src
+	}
+	if opts.ResourceID == "" {
+		opts.ResourceID = e.rid
+	}
+	event, err := bpfevent.NewEventNow(kind, value, opts)
+	if err != nil {
+		return fmt.Errorf("emit: build %s event: %w", kind, err)
+	}
+	ref, _ := event["artifact_ref"].(string)
+	if ref == "" {
+		ref = newArtifactRef(kind)
+		event["artifact_ref"] = ref
+	}
+	eventBuf, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("emit: marshal %s event: %w", kind, err)
+	}
+	art := make(map[string]any, len(artifact)+3)
+	for k, v := range artifact {
+		art[k] = v
+	}
+	art["record"] = artifactName
+	art["artifact_ref"] = ref
+	art["observed_at"] = event["observed_at"]
+	artBuf, err := json.Marshal(art)
+	if err != nil {
+		return fmt.Errorf("emit: marshal %s artifact: %w", kind, err)
+	}
+	batch := make([]byte, 0, len(eventBuf)+len(artBuf)+2)
+	batch = append(batch, eventBuf...)
+	batch = append(batch, '\n')
+	batch = append(batch, artBuf...)
+	batch = append(batch, '\n')
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, err = e.w.Write(batch)
+	return err
+}
+
 // newArtifactRef 生成稳定的产物引用标识（kind-UTC 秒-纳秒后缀，保证窗口内唯一）。
 func newArtifactRef(kind string) string {
 	return fmt.Sprintf("%s-%s", kind, bpfevent.NowRFC3339UTC()) + fmt.Sprintf("-%d", counter.Add(1))

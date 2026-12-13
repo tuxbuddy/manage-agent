@@ -32,6 +32,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/sched"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/tcp"
 )
 
 // pluginVersion 是插件版本（与 ebpf_sensor.yml 保持一致）。
@@ -124,6 +125,8 @@ func runProbes(list string, interval, slowIO, ttl time.Duration) {
 			run = append(run, sched.New(em, interval, probes.HostnameResourceID()))
 		case "blockio":
 			run = append(run, blockio.New(em, interval, slowIO, probes.HostnameResourceID()))
+		case "tcp":
+			run = append(run, tcp.New(em, interval, probes.HostnameResourceID()))
 		default:
 			// 其余探针随后续提交接入。
 		}

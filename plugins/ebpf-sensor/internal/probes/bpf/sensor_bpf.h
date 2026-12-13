@@ -40,6 +40,7 @@ typedef __u32 __wsum;
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_endian.h>
+#include <bpf/bpf_tracing.h>
 
 #ifndef TASK_COMM_LEN
 #define TASK_COMM_LEN 16
@@ -70,6 +71,9 @@ typedef __u32 __wsum;
 #endif
 #ifndef BPF_MAP_TYPE_LRU_HASH
 #define BPF_MAP_TYPE_LRU_HASH 9
+#endif
+#ifndef BPF_MAP_TYPE_PERCPU_LRU_HASH
+#define BPF_MAP_TYPE_PERCPU_LRU_HASH 10
 #endif
 #ifndef BPF_MAP_TYPE_RINGBUF
 #define BPF_MAP_TYPE_RINGBUF 27
