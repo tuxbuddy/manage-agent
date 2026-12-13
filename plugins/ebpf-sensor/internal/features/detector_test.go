@@ -183,8 +183,8 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 		{
 			name:   "modern kernel: ringbuf for event probes, none for aggregation-only",
 			mutate: func(c []Check) []Check { return c }, btfOK: true,
-			wantEn: []bool{true, true, true, true, true, true},
-			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf, "", ""},
+			wantEn: []bool{true, true, true, true, true, true, true},
+			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", ""},
 		},
 		{
 			name: "kernel without ringbuf disables only the event probes",
@@ -194,16 +194,16 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:     true,
-			wantEn:    []bool{true, false, true, false, true, true},
-			wantTr:    []Transport{"", "", "", "", "", ""},
+			wantEn:    []bool{true, false, true, false, true, true, true},
+			wantTr:    []Transport{"", "", "", "", "", "", ""},
 			wantSub:   "no usable event transport",
 			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 		{
 			name:   "missing BTF disables only the CO-RE probe",
 			mutate: func(c []Check) []Check { return c }, btfOK: false,
-			wantEn:    []bool{true, true, false, true, true, true},
-			wantTr:    []Transport{"", TransportRingbuf, "", TransportRingbuf, "", ""},
+			wantEn:    []bool{true, true, false, true, true, true, true},
+			wantTr:    []Transport{"", TransportRingbuf, "", TransportRingbuf, "", "", ""},
 			wantSub:   CheckBTF,
 			wantProbe: []string{"tcp_retrans"},
 		},
@@ -217,7 +217,7 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:   true,
-			wantEn:  []bool{false, false, false, false, false, false},
+			wantEn:  []bool{false, false, false, false, false, false, false},
 			wantSub: "seccomp",
 		},
 		{
@@ -228,7 +228,7 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:   true,
-			wantEn:  []bool{false, false, false, false, false, false},
+			wantEn:  []bool{false, false, false, false, false, false, false},
 			wantSub: CheckTracepoint,
 		},
 		{
@@ -239,13 +239,13 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 				return c
 			},
 			btfOK:     true,
-			wantEn:    []bool{true, false, true, false, true, true},
-			wantTr:    []Transport{"", "", "", "", "", ""},
+			wantEn:    []bool{true, false, true, false, true, true, true},
+			wantTr:    []Transport{"", "", "", "", "", "", ""},
 			wantSub:   "no usable event transport",
 			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 	}
-	probes := []string{"sched_runqlat", "blockio_latency", "tcp_retrans", "oom_events", "reclaim_skbdrop", "vfs_pagefault"}
+	probes := []string{"sched_runqlat", "blockio_latency", "tcp_retrans", "oom_events", "reclaim_skbdrop", "vfs_pagefault", "irq_wakeup"}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := Report{Checks: tc.mutate(fullBPFChecks())}
