@@ -67,6 +67,12 @@ SHIM
 chmod +x /smoke-shim/systemctl
 export PATH="/smoke-shim:$PATH"
 
+# 最小镜像（rockylinux / openeuler / opencloudos）连 /etc/systemd/system 都没有，
+# install.sh 会把 service 单元 cp 进去（set -e 即红）；ubuntu/debian 自带该目录，
+# 所以此前只有这三条腿红。容器内没有 systemd，目录同样显式补齐，让 cp 落到
+# 被 shim 接管的路径——不改 install.sh（真机上 systemd 必然存在）。
+mkdir -p /etc/systemd/system
+
 log "running install.sh"
 bash "$SCRIPTS/install.sh" > "$WORK/install.log" 2>&1 || {
     fail "install.sh failed:
