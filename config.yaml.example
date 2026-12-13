@@ -114,6 +114,13 @@ control_plane:
   ops_poll_interval_sec: 10
   ops_apply_root: "/"
   allow_upgrade: false
+  # 升级包签名校验（issue #4）。配置公钥文件即强制：upgrade 任务必须携带
+  # 能通过 keyring 校验的 ed25519 签名（key_id 未知/已吊销/签名不匹配一律
+  # 拒绝，sha256 也必填），否则节点保持当前版本并回执审计事件。
+  # 公钥支持轮换（替换文件即生效，无需重启）与吊销（每行一个 key_id）。
+  upgrade_keys_file: ""
+  upgrade_revoked_keys_file: ""
+  upgrade_require_signature: false   # true = 未配置公钥时也拒绝无签名任务（fail closed）
   allow_restart: false
   allow_package_install: false
   allow_plugin_management: false

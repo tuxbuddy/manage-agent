@@ -20,11 +20,12 @@ import (
 
 	"github.com/oekit/logx"
 
-	"github.com/tuxbuddy/manage-agent/internal/policy"
-	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
-	"gopkg.in/yaml.v3"
-
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
+	"gopkg.in/yaml.v3"
 )
 
 type configPushPayload struct {
@@ -41,6 +42,12 @@ type upgradePayload struct {
 	URL        string `json:"url"`
 	SHA256     string `json:"sha256"`
 	Version    string `json:"version"`
+	// Signature / KeyID 是 issue #4 的签名契约：控制面用 ed25519 私钥对
+	// upgrade.CanonicalUpgradePayload 的确定性序列化签名。缺省时按
+	// 「未签名」处理；节点配置了公钥集合（或 upgrade_require_signature）
+	// 即强制要求并校验。
+	Signature string `json:"signature,omitempty"`
+	KeyID     string `json:"key_id,omitempty"`
 }
 
 type runArtifactPayload struct {
@@ -445,6 +452,10 @@ func executeConfigFetch(ctx context.Context, cfg config.ControlPlaneConfig,
 	return OpsReport{Status: "success", Message: "config fetched", Result: result}, false
 }
 
+// executeUpgrade 是 HTTP 运维通道的升级链路（issue #4 之后）：
+// 签名校验（配置了公钥即强制）→ sha256 强制核对 → 幂等检查 → 备份
+// 回滚点 → 原子替换 → 失败自动恢复 → 落 pending 与审计事件。
+// 与任务通道（internal/upgrade）共用同一套签名原文与 pending 契约。
 func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
 	task OpsTask, client *Client, agentID uint64, log logx.Logger,
 ) (OpsReport, bool) {
@@ -455,6 +466,49 @@ func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
 		return failed("invalid upgrade payload: " + err.Error())
 	}
+	current, err := os.Executable()
+	if err != nil {
+		return failed("locate current executable: " + err.Error())
+	}
+	return runUpgradeChain(ctx, cfg, dataDir, current, task, payload, client, agentID, log)
+}
+
+// runUpgradeChain 是 executeUpgrade 的可测内核：current 由调用方注入
+// （测试指向临时文件，生产为 os.Executable()）。
+func runUpgradeChain(ctx context.Context, cfg config.ControlPlaneConfig, current, dataDir string,
+	task OpsTask, payload upgradePayload, client *Client, agentID uint64, log logx.Logger,
+) (OpsReport, bool) {
+	if strings.TrimSpace(payload.SHA256) == "" {
+		// 与 selfupdate 同一纪律：sha256 为空意味着「不校验」，而校验可
+		// 绕过的升级通道没有存在价值——空摘要直接拒绝。
+		return failed("upgrade payload requires sha256")
+	}
+	// --- 签名校验：公钥集合可用即强制，缺材料/不受信任/不匹配一律拒绝 ---
+	keyring, krErr := loadUpgradeKeyring(cfg)
+	if krErr != nil {
+		return failed("load upgrade signing keys: " + krErr.Error())
+	}
+	strict := cfg.UpgradeRequireSignature || keyring != nil
+	if strict && (strings.TrimSpace(payload.Signature) == "" || strings.TrimSpace(payload.KeyID) == "") {
+		return failed("upgrade task must carry signature/key_id (enforced by node keyring)")
+	}
+	if payload.Signature != "" || payload.KeyID != "" {
+		signed := upgrade.CanonicalUpgradePayload{
+			ArtifactID:    strconv.FormatUint(payload.ArtifactID, 10),
+			TargetVersion: payload.Version,
+			SHA256:        strings.ToLower(strings.TrimSpace(payload.SHA256)),
+		}
+		if err := upgrade.VerifyUpgradeSignature(signed, payload.Signature, payload.KeyID, keyring); err != nil {
+			log.Warn("upgrade signature rejected", "target_id", task.TargetID,
+				"key_id", payload.KeyID, logx.ErrKey, err)
+			return failed("upgrade signature rejected: " + err.Error())
+		}
+	}
+	// --- 幂等：同一版本重复下发是 no-op ---
+	if err := selfupdate.VerifySHA256File(current, payload.SHA256); err == nil {
+		result, _ := json.Marshal(map[string]any{"version": payload.Version, "already_latest": true})
+		return OpsReport{Status: "success", Message: "already at target version", Result: result}, false
+	}
 	artifactDir := artifactDirectory(cfg, dataDir)
 	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
 		return failed("create artifact dir: " + err.Error())
@@ -463,23 +517,89 @@ func executeUpgrade(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 	if err := downloadTaskArtifact(ctx, client, agentID, payload.ArtifactID, payload.URL, tmp); err != nil {
 		return failed("download upgrade artifact: " + err.Error())
 	}
-	if err := verifySHA256(tmp, payload.SHA256); err != nil {
-		return failed(err.Error())
+	defer os.Remove(tmp)
+	if err := selfupdate.VerifySHA256File(tmp, payload.SHA256); err != nil {
+		return failed("verify upgrade artifact: " + err.Error())
 	}
-	current, err := os.Executable()
-	if err != nil {
-		return failed("locate current executable: " + err.Error())
-	}
+	// --- 备份回滚点：没有回滚点的升级不允许进行 ---
+	stateDir := filepath.Join(dataDir, "upgrade")
 	next := current + ".new"
+	rollbackPath := current + upgrade.RollbackSuffix
+	swapper := &selfupdate.Swapper{ExecPath: current, PrevPath: rollbackPath}
+	if err := swapper.Backup(); err != nil {
+		return failed("backup rollback point: " + err.Error())
+	}
+	rollbackMD5, _ := upgrade.FileMD5(rollbackPath)
 	if err := copyFile(tmp, next, 0o755); err != nil {
 		return failed("stage new binary: " + err.Error())
 	}
-	if err := os.Rename(next, current); err != nil {
+	// 阶段文件复核一次 sha256，排除拷贝环节的位翻转。
+	if err := selfupdate.VerifySHA256File(next, payload.SHA256); err != nil {
+		_ = os.Remove(next)
+		return failed("verify staged binary: " + err.Error())
+	}
+	if err := swapper.Replace(next); err != nil {
+		_ = os.Remove(next)
 		return failed("replace binary: " + err.Error())
 	}
-	log.Info("agent upgraded", "version", payload.Version)
-	result, _ := json.Marshal(map[string]any{"version": payload.Version, "restart": true})
+	// 替换后复核；不符则当场回滚，节点不停留在中间状态。
+	if err := selfupdate.VerifySHA256File(current, payload.SHA256); err != nil {
+		detail := "post-replace verification failed: " + err.Error()
+		if rbErr := swapper.Rollback(); rbErr != nil {
+			detail += "; rollback failed: " + rbErr.Error()
+			log.Error("upgrade rollback failed", "target_id", task.TargetID, logx.ErrKey, rbErr)
+		} else {
+			detail += "; rolled back to previous version"
+		}
+		appendUpgradeJournal(log, stateDir, selfupdate.EventRolledBack, payload, detail)
+		return failed(detail)
+	}
+	// --- 落 pending + 审计：进程重启后由 runOpsLoop 启动对账确认 ---
+	if err := upgrade.SavePending(stateDir, &upgrade.PendingUpgrade{
+		TaskID:       strconv.FormatUint(task.TargetID, 10),
+		ArtifactID:   strconv.FormatUint(payload.ArtifactID, 10),
+		ToVersion:    payload.Version,
+		SHA256:       strings.ToLower(strings.TrimSpace(payload.SHA256)),
+		RollbackPath: rollbackPath,
+		RollbackMD5:  rollbackMD5,
+		ReplacedAt:   time.Now().Unix(),
+		State:        upgrade.PendingStatePending,
+	}); err != nil {
+		log.Warn("save upgrade pending failed", logx.ErrKey, err)
+	}
+	appendUpgradeJournal(log, stateDir, selfupdate.EventReplaced, payload,
+		fmt.Sprintf("rollback point %s (md5 %s)", rollbackPath, rollbackMD5))
+	log.Info("agent upgraded", "version", payload.Version, "rollback_point", rollbackPath)
+	result, _ := json.Marshal(map[string]any{
+		"version": payload.Version, "restart": true, "rollback_point": rollbackPath,
+	})
 	return OpsReport{Status: "success", Message: "upgraded", Result: result}, true
+}
+
+// loadUpgradeKeyring 按 HTTP 通道配置构造公钥集合；未配置时返回 nil
+// （不强制签名校验，除非 upgrade_require_signature）。
+func loadUpgradeKeyring(cfg config.ControlPlaneConfig) (*selfupdate.Keyring, error) {
+	path := strings.TrimSpace(cfg.UpgradeKeysFile)
+	if path == "" {
+		return nil, nil
+	}
+	store := &selfupdate.KeyringStore{Path: path, RevokedPath: strings.TrimSpace(cfg.UpgradeRevokedKeysFile)}
+	return store.Get()
+}
+
+// appendUpgradeJournal 追加一条 HTTP 通道升级审计事件；失败只记日志
+// （审计尽力而为，不能阻塞升级主链路）。
+func appendUpgradeJournal(log logx.Logger, stateDir, event string, payload upgradePayload, detail string) {
+	j := &selfupdate.Journal{Path: filepath.Join(stateDir, upgrade.JournalFilename)}
+	if err := j.Append(selfupdate.Event{
+		Event:     event,
+		ToVersion: payload.Version,
+		SHA256:    strings.ToLower(strings.TrimSpace(payload.SHA256)),
+		KeyID:     payload.KeyID,
+		Detail:    detail,
+	}); err != nil && log != nil {
+		log.Warn("append upgrade journal failed", "event", event, logx.ErrKey, err)
+	}
 }
 
 // isGzipTarFile 判断文件头是否为 gzip 魔数（0x1f 0x8b）：

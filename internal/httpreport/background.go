@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
 // exitProcess 便于测试替换。
@@ -22,6 +24,20 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 	pol *policy.Engine, ob *outbox.Store,
 ) {
+	// 升级对账（issue #4）：进程启动后先结清上次升级留下的 pending
+	// 记录（确认新版本存活 / 恢复回滚点），再开始领任务。
+	if res, err := upgrade.ReconcilePending(upgrade.ReconcileConfig{
+		StateDir: filepath.Join(dataDir, "upgrade"),
+		Log:      log,
+	}); err != nil {
+		log.Warn("upgrade pending reconcile failed", logx.ErrKey, err)
+	} else if res.Pending != nil {
+		log.Info("upgrade pending reconciled",
+			"reason", res.Reason,
+			"rolled_back", res.RolledBack,
+			"confirmed", res.Confirmed,
+			"to_version", res.Pending.ToVersion)
+	}
 	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
 	if interval < 3*time.Second {
 		interval = 10 * time.Second

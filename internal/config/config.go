@@ -104,6 +104,15 @@ type ControlPlaneConfig struct {
 	OpsApplyRoot string `yaml:"ops_apply_root" json:"ops_apply_root,omitempty"`
 	// AllowUpgrade 允许 upgrade 动作（替换当前二进制并退出，由 systemd 拉起）。
 	AllowUpgrade bool `yaml:"allow_upgrade" json:"allow_upgrade,omitempty"`
+	// UpgradeKeysFile 是升级包签名校验的受信任公钥集合（ed25519 PEM，
+	// 可含多把公钥，支持轮换）；UpgradeRevokedKeysFile 是吊销列表
+	// （每行一个 key_id，# 开头为注释）。配置即强制：升级任务必须携带
+	// 通过 keyring 校验的 ed25519 签名，否则拒绝（issue #4）。
+	UpgradeKeysFile        string `yaml:"upgrade_keys_file" json:"upgrade_keys_file,omitempty"`
+	UpgradeRevokedKeysFile string `yaml:"upgrade_revoked_keys_file" json:"upgrade_revoked_keys_file,omitempty"`
+	// UpgradeRequireSignature 为 true 时，即使尚未配置公钥文件也拒绝
+	// 无签名的升级动作（fail closed）；缺省 false = 仅在公钥可用时强制。
+	UpgradeRequireSignature bool `yaml:"upgrade_require_signature" json:"upgrade_require_signature,omitempty"`
 	// AllowRestart 允许 restart 动作（退出进程，由 supervisor 拉起）。
 	AllowRestart bool `yaml:"allow_restart" json:"allow_restart,omitempty"`
 	// AllowPackageInstall 允许 package_install 动作（dnf/apt）。

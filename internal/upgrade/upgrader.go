@@ -10,20 +10,35 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
 )
 
 // UpgradeAction 是 proto/task/action.proto 中 UpgradeAction 的内存映射。
 // 字段名与 proto 完全对应，使得未来切换为 proto.Marshal / Unmarshal
 // 仅需一行代码改动。
+//
+// SHA256 / Size / Signature / KeyID 是 issue #4 的增量契约字段：控制面
+// 未经 proto 变更即可通过任务 JSON 附带（router 用 json.Unmarshal 解码，
+// 旧载荷缺省时为零值，行为向后兼容）。签名原文见 CanonicalUpgradePayload。
 type UpgradeAction struct {
 	ArtifactID    string `json:"artifact_id"`
 	TargetVersion string `json:"target_version"`
 	MD5           string `json:"md5"`
 	ArtifactURL   string `json:"artifact_url,omitempty"`
+	// SHA256 是制品的 sha256（hexdigest）。签名校验启用时必填并强制核对；
+	// 未启用时携带即核对。
+	SHA256 string `json:"sha256,omitempty"`
+	// Size 是制品期望字节数；>0 时下载后强制核对。
+	Size      int64  `json:"size,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	KeyID     string `json:"key_id,omitempty"`
 }
 
 // 在通过 Reporter 上传的 JSON 结果中携带的 status 字符串。它们是服务间
@@ -43,6 +58,14 @@ const (
 	// Detail 携带 "DENIED_BY_LOCAL_POLICY: <原因>: <详情>"。新增枚举，
 	// 不改动既有取值；task-manager 侧未识别该 reason 时按错误处理即可。
 	ReasonDeniedByPolicy = "denied_by_local_policy"
+
+	// 以下为 issue #4 新增枚举：只增不改，task-manager 侧未识别时按错误处理。
+	// ReasonSignatureMissing 表示节点配置了强制签名校验但动作未携带签名材料。
+	ReasonSignatureMissing = "signature_missing"
+	// ReasonSignatureInvalid 表示 key_id 不受信任/已吊销，或签名与载荷不匹配。
+	ReasonSignatureInvalid = "signature_invalid"
+	// ReasonSHA256Mismatch 表示制品 sha256 与动作声明不一致。
+	ReasonSHA256Mismatch = "sha256_mismatch"
 
 	// exitGracePeriod 是升级成功后调用 ExitFunc 前的确定性等待时间。
 	// 用于给 reporter 刷写缓冲留出窗口（见 issue IK2CN1）。
@@ -106,6 +129,20 @@ type Config struct {
 	// ExitFunc 在二进制成功替换后被调用；随后由 supervisor 重启进程。
 	// 测试注入一个 no-op。
 	ExitFunc func(code int)
+
+	// --- issue #4：签名校验与回滚 ---
+
+	// KeysFile 是受信任的 ed25519 公钥集合（PEM，可含多把公钥）；
+	// RevokedKeysFile 是吊销列表（每行一个 key_id）。两者为空时探测
+	// 二进制同目录的 upgrade-keys.pem；仍不存在则退回 MD5/SHA256 完整性
+	// 校验（无签名），并在每次升级时留下 WARN 审计日志。
+	KeysFile        string
+	RevokedKeysFile string
+	// RequireSignature 为 true 时，没有公钥集合也拒绝无签名动作
+	// （fail closed）；为 false 时仅在公钥集合可用时强制校验。
+	RequireSignature bool
+	// StateDir 保存 pending 状态与审计事件流水；为空时取二进制所在目录。
+	StateDir string
 }
 
 // Upgrader 执行升级五步流程（CheckVersion → Download → Verify →
@@ -116,6 +153,11 @@ type Upgrader struct {
 	reporter Reporter
 	log      logx.Logger
 	cfg      Config
+
+	// keyring 在首次 Execute 时惰性加载（ExecPath 解析后才知道默认探测路径）。
+	keyring *selfupdate.KeyringStore
+	// recoverOnce 保证 pending 对账在每个 Upgrader 实例上只跑一次。
+	recoverOnce sync.Once
 
 	inFlight atomic.Bool
 	// executablePathFn 供测试在不修改 Config 结构的前提下打桩 os.Executable。
@@ -147,6 +189,10 @@ func NewUpgrader(client ArtifactClient, reporter Reporter, cfg Config, log logx.
 // Execute 为单个 UpgradeAction 执行升级流程。可以从 action router
 // 派生的 goroutine 中调用。并发的 Execute 调用会以 ReasonInProgress
 // 被拒绝。
+//
+// 流程（issue #4 之后）：对账上次升级 → 签名校验（公钥集合可用即强制）
+// → CheckVersion → Download → Verify（md5 + sha256 + size）→ 备份回滚点
+// → Replace → 失败自动恢复 → 落 pending 与审计 → Report + Exit。
 func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAction) error {
 	if !u.inFlight.CompareAndSwap(false, true) {
 		u.report(ctx, taskID, Report{
@@ -174,6 +220,43 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 			Detail: "resolve executable: " + err.Error(),
 		})
 		return err
+	}
+
+	// ---------------- 0. 对账上次升级 ----------------
+	u.recoverOnce.Do(func() {
+		res, rerr := ReconcilePending(ReconcileConfig{
+			ExecPath: execPath,
+			StateDir: u.stateDir(execPath),
+			Log:      u.log,
+		})
+		if rerr != nil {
+			u.log.Warn("upgrade pending reconcile failed", logx.ErrKey, rerr)
+			return
+		}
+		if res.Pending != nil {
+			u.log.Info("upgrade pending reconciled",
+				"reason", res.Reason,
+				"rolled_back", res.RolledBack,
+				"confirmed", res.Confirmed)
+		}
+	})
+	if err := u.loadKeyring(execPath); err != nil {
+		return u.reportErr(ctx, taskID, ReasonInternal, "load upgrade keys: "+err.Error())
+	}
+
+	// ---------------- 0b. 签名校验 ----------------
+	// 公钥集合可用（显式配置或默认路径存在）即强制：缺材料 / key 不受信任 /
+	// 签名不匹配一律拒绝，节点版本不变，并留下审计回执。
+	if u.signatureRequired() && !action.SignedAction() {
+		return u.reportErr(ctx, taskID, ReasonSignatureMissing,
+			"upgrade action must carry signature/key_id (enforced by node keyring)")
+	}
+	if action.SignedAction() {
+		if err := u.verifyActionSignature(action); err != nil {
+			u.log.Warn("upgrade signature rejected",
+				"task_id", taskID, "key_id", action.KeyID, logx.ErrKey, err)
+			return u.reportErr(ctx, taskID, ReasonSignatureInvalid, err.Error())
+		}
 	}
 
 	// ---------------- 1. CheckVersion ----------------
@@ -228,24 +311,91 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 		return u.reportErr(ctx, taskID, ReasonMD5Mismatch,
 			fmt.Sprintf("expected %s, got %s", action.MD5, got))
 	}
+	// sha256：携带即核对；签名校验启用时必填（签名原文包含 sha256，
+	// 缺失会削弱签名意义）。MD5 仅作传输完整性兜底，密码学完整性以
+	// sha256 + ed25519 签名为准。
+	wantSHA := strings.ToLower(strings.TrimSpace(action.SHA256))
+	if wantSHA == "" && u.signatureRequired() {
+		_ = os.Remove(tmpPath)
+		return u.reportErr(ctx, taskID, ReasonSignatureMissing,
+			"sha256 is required for signed upgrades")
+	}
+	if wantSHA != "" {
+		if err := selfupdate.VerifySHA256File(tmpPath, wantSHA); err != nil {
+			_ = os.Remove(tmpPath)
+			return u.reportErr(ctx, taskID, ReasonSHA256Mismatch, err.Error())
+		}
+	}
+	if action.Size > 0 {
+		if st, stErr := os.Stat(tmpPath); stErr != nil {
+			_ = os.Remove(tmpPath)
+			return u.reportErr(ctx, taskID, ReasonInternal, "stat temp: "+stErr.Error())
+		} else if st.Size() != action.Size {
+			_ = os.Remove(tmpPath)
+			return u.reportErr(ctx, taskID, ReasonSHA256Mismatch,
+				fmt.Sprintf("size mismatch: got %d want %d", st.Size(), action.Size))
+		}
+	}
 
-	// ---------------- 4. Replace ----------------
+	// ---------------- 4. 备份回滚点 + Replace ----------------
+	// 没有回滚点的升级不允许进行：备份失败直接拒绝，当前版本不受影响。
+	rollbackPath := execPath + RollbackSuffix
+	rollbackMD5, bkErr := backupRollbackPoint(execPath, rollbackPath)
+	if bkErr != nil {
+		_ = os.Remove(tmpPath)
+		return u.reportErr(ctx, taskID, ReasonReplaceFailed, "backup rollback point: "+bkErr.Error())
+	}
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		_ = os.Remove(tmpPath)
 		return u.reportErr(ctx, taskID, ReasonReplaceFailed, "chmod: "+err.Error())
 	}
-	if err := os.Rename(tmpPath, execPath); err != nil {
+	sw := &selfupdate.Swapper{ExecPath: execPath, PrevPath: rollbackPath}
+	if err := sw.Replace(tmpPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return u.reportErr(ctx, taskID, ReasonReplaceFailed, "rename: "+err.Error())
+		return u.reportErr(ctx, taskID, ReasonReplaceFailed, "replace: "+err.Error())
+	}
+	// 替换后复核磁盘上的二进制确实是目标版本；不符则当场回滚，
+	// 节点不停留在中间状态。
+	nowMD5, postErr := fileMD5(execPath)
+	if postErr != nil || nowMD5 != action.MD5 {
+		detail := fmt.Sprintf("post-replace md5 mismatch: got %s want %s (err=%v)", nowMD5, action.MD5, postErr)
+		if rbErr := rollbackNow(execPath, rollbackPath, rollbackMD5); rbErr != nil {
+			detail += "; rollback failed: " + rbErr.Error()
+			u.log.Error("upgrade rollback failed", "task_id", taskID, logx.ErrKey, rbErr)
+		} else {
+			detail += "; rolled back to previous version"
+		}
+		u.journalEvent(execPath, selfupdate.EventRolledBack, action, detail)
+		return u.reportErr(ctx, taskID, ReasonReplaceFailed, detail)
 	}
 
-	// ---------------- 5. Report + Exit ----------------
-	now := time.Now().Unix()
+	// ---------------- 5. 落 pending + 审计 ----------------
+	stateDir := u.stateDir(execPath)
+	pending := &PendingUpgrade{
+		TaskID:       taskID,
+		ArtifactID:   action.ArtifactID,
+		ToVersion:    action.TargetVersion,
+		MD5:          action.MD5,
+		SHA256:       wantSHA,
+		RollbackPath: rollbackPath,
+		RollbackMD5:  rollbackMD5,
+		ReplacedAt:   nowUnix(),
+		State:        PendingStatePending,
+	}
+	if err := SavePending(stateDir, pending); err != nil {
+		// pending 落盘失败只影响「下次启动的对账」，不影响本次已验证的
+		// 替换结果；记审计后继续。
+		u.log.Warn("save upgrade pending failed", logx.ErrKey, err)
+	}
+	u.journalEvent(execPath, selfupdate.EventReplaced, action,
+		fmt.Sprintf("rollback point %s (md5 %s)", rollbackPath, rollbackMD5))
+
+	// ---------------- 6. Report + Exit ----------------
 	if rerr := u.report(ctx, taskID, Report{
 		Status:     StatusOK,
 		Version:    action.TargetVersion,
 		MD5:        action.MD5,
-		ReplacedAt: now,
+		ReplacedAt: pending.ReplacedAt,
 	}); rerr != nil {
 		// 报告失败仅记录日志，不会回滚替换——supervisor 反正会重启
 		// 我们，下一次心跳/任务也能体现新版本。
@@ -255,7 +405,8 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 	u.log.Info("agent binary replaced; exiting for supervisor restart",
 		"path", execPath,
 		"version", action.TargetVersion,
-		"md5", action.MD5)
+		"md5", action.MD5,
+		"rollback_point", rollbackPath)
 	// 给 reporter 确定性时间冲刷缓冲后再退出。
 	// 原实现在 goroutine 中立即调用 ExitFunc（默认 os.Exit），os.Exit 会终止所有
 	// goroutine 且不保证 defer 执行，reporter 缓冲实际来不及刷写（见 issue IK2CN1）。
@@ -263,6 +414,48 @@ func (u *Upgrader) Execute(ctx context.Context, taskID string, action UpgradeAct
 	// 确定推迟 exitGracePeriod，给 reporter 刷写缓冲留出窗口。
 	time.AfterFunc(exitGracePeriod, func() { u.cfg.ExitFunc(0) })
 	return nil
+}
+
+// stateDir 返回 pending 与审计流水的目录：显式配置优先，缺省为二进制
+// 所在目录（与 TempSuffix 的落盘位置一致，不新增可写目录假设）。
+func (u *Upgrader) stateDir(execPath string) string {
+	if u.cfg.StateDir != "" {
+		return u.cfg.StateDir
+	}
+	return filepath.Dir(execPath)
+}
+
+// loadKeyring 在 ExecPath 解析后惰性加载公钥集合提供方。
+func (u *Upgrader) loadKeyring(execPath string) error {
+	if u.keyring != nil {
+		return nil
+	}
+	ks, err := loadKeyring(u.cfg.KeysFile, u.cfg.RevokedKeysFile, filepath.Dir(execPath))
+	if err != nil {
+		return err
+	}
+	u.keyring = ks
+	if ks == nil && !u.cfg.RequireSignature {
+		u.log.Warn("no upgrade signing keys configured; signature verification unavailable (md5/sha256 integrity only)",
+			"expected_keys", filepath.Join(filepath.Dir(execPath), DefaultKeysFilename))
+	}
+	return nil
+}
+
+// journalEvent 追加一条升级审计事件；失败只记日志（审计尽力而为，
+// 不能阻塞升级主链路）。
+func (u *Upgrader) journalEvent(execPath, event string, action UpgradeAction, detail string) {
+	j := &selfupdate.Journal{Path: filepath.Join(u.stateDir(execPath), JournalFilename)}
+	if err := j.Append(selfupdate.Event{
+		Event:       event,
+		FromVersion: "",
+		ToVersion:   action.TargetVersion,
+		SHA256:      strings.ToLower(strings.TrimSpace(action.SHA256)),
+		KeyID:       action.KeyID,
+		Detail:      detail,
+	}); err != nil {
+		u.log.Warn("append upgrade journal event failed", "event", event, logx.ErrKey, err)
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -309,6 +502,12 @@ func fileMD5(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// FileMD5 是 fileMD5 的导出形态，供 HTTP 运维通道（internal/httpreport）
+// 复用同一摘要实现核对回滚点。
+func FileMD5(path string) (string, error) {
+	return fileMD5(path)
 }
 
 // -----------------------------------------------------------------------------
