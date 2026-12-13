@@ -6,9 +6,17 @@
 // map 下发可配）时经 ringbuf 上报限速慢 IO 事件（每设备令牌桶，容量 5、
 // 每秒回填 1）。
 //
+// 配对正确性（#46）：tracepoint 载荷不含 request 身份，键为 (dev, sector)。
+// 同扇区并发在途/重试重发走 keep-earliest（保留最早 issue 快照）并计
+// key_collisions；窗口内出现撞键时该窗口直方图事件标 quality=degraded +
+// degraded_reason（伙伴归属不确定，绝不静默出错数据），撞键快照消费出的
+// 慢 IO 事件同样逐条标 degraded。部分完成/拆分的后续轮计入
+// completes_no_start（每条 issue 至多一个直方图样本），详见 C 侧头注释。
+//
 // 降级路径：
 //   - 内核无 BPF syscall / tracepoint → 探针 unsupported（结构化原因）；
-//   - ringbuf 不可用（内核 <5.8）→ 探针 unsupported（perfbuf 回退预留为 P1）。
+//   - ringbuf 不可用（内核 <5.8）→ 探针 unsupported（perfbuf 回退预留为 P1）；
+//   - 窗口内 key_collisions > 0 → 直方图 quality=degraded（见上）。
 //
 // 资源回收：rq_start（(dev,sector) → issue 快照）由完成路径删除 + 用户态
 // 孤儿清扫（TTL 默认 5min）；Close 卸载全部 link/program/map。
@@ -45,6 +53,10 @@ const Name = "blockio_latency"
 
 // Kind 是本探针产出事件的共享契约 kind（单位微秒）。
 const Kind = "blockio.latency"
+
+// qualityDegraded 是 Evidence 契约的降级质量标记：数据可用但配对为近似
+// （见包注释 #46 撞键语义），必须与 degraded_reason 同时呈现。
+const qualityDegraded = "degraded"
 
 const (
 	defaultInterval        = 15 * time.Second
@@ -226,7 +238,14 @@ func (p *Probe) drainEvents(ctx context.Context) {
 		if evt.Dir == 1 {
 			dir = "write"
 		}
-		_ = p.em.EmitSensorRecord("blockio.slow", map[string]any{
+		// #46：撞键快照消费的慢 IO 事件逐条显式降级（伙伴归属不确定）。
+		quality := features.QualityValid
+		var reason string
+		if evt.Contended != 0 {
+			quality = qualityDegraded
+			reason = "同扇区并发在途配对冲突：请求身份不可区分，该延迟配对为近似"
+		}
+		fields := map[string]any{
 			"probe":       Name,
 			"dev":         formatDev(evt.Dev),
 			"dev_name":    p.deviceName(evt.Dev),
@@ -236,8 +255,12 @@ func (p *Probe) drainEvents(ctx context.Context) {
 			"pid":         evt.Tgid,
 			"comm":        evt.Comm,
 			"observed_at": bpfevent.NowRFC3339UTC(),
-			"quality":     features.QualityValid,
-		})
+			"quality":     quality,
+		}
+		if reason != "" {
+			fields["degraded_reason"] = reason
+		}
+		_ = p.em.EmitSensorRecord("blockio.slow", fields)
 	}
 }
 
@@ -360,6 +383,7 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"issues":             st.Counters.Issues,
 		"completes":          st.Counters.Completes,
 		"completes_no_start": st.Counters.CompletesNoStart,
+		"key_collisions":     st.Counters.KeyCollisions,
 		"rq_full":            st.Counters.RqFull,
 		"errors":             st.Counters.Errors,
 		"slow_emitted":       st.Counters.SlowEmitted,
@@ -367,6 +391,16 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"orphans_cleaned":    st.OrphansCleaned,
 		"transport":          string(features.TransportRingbuf),
 	})
+
+	// #46：窗口内出现同扇区并发在途撞键 → 该窗口直方图整体显式降级。
+	quality := features.QualityValid
+	degradedReason := ""
+	if st.Counters.KeyCollisions > 0 {
+		quality = qualityDegraded
+		degradedReason = fmt.Sprintf(
+			"同扇区并发在途配对冲突 %d 次：tracepoint 无请求身份，按 (dev,sector) 最先 issue 优先配对，伙伴归属不确定",
+			st.Counters.KeyCollisions)
+	}
 
 	for _, d := range st.Devs {
 		if histolog.Total(d.Agg.Slots) == 0 {
@@ -378,7 +412,7 @@ func (p *Probe) emitWindow(st windowStats) error {
 		}
 		devStr := formatDev(d.Dev)
 		labels := map[string]any{
-			"quality":      features.QualityValid,
+			"quality":      quality,
 			"agent_id":     p.agentID,
 			"dev":          devStr,
 			"dev_name":     p.deviceName(d.Dev),
@@ -390,6 +424,9 @@ func (p *Probe) emitWindow(st windowStats) error {
 			"wr_ios":       d.Agg.WrIos,
 			"rd_bytes":     d.Agg.RdBytes,
 			"wr_bytes":     d.Agg.WrBytes,
+		}
+		if degradedReason != "" {
+			labels["degraded_reason"] = degradedReason
 		}
 		extra := map[string]any{
 			"throughput_bps": float64(d.Agg.RdBytes+d.Agg.WrBytes) / windowS,
@@ -405,17 +442,18 @@ func (p *Probe) emitWindow(st windowStats) error {
 
 // SlowIOEvent 是慢 IO 事件的用户态形态（与 C 侧 blk_slow_io_event 对应）。
 type SlowIOEvent struct {
-	TsNS    uint64
-	Dev     uint32
-	Bytes   uint32
-	DeltaUS uint32
-	Tgid    uint32
-	Dir     uint8 // 1=写
-	Comm    string
+	TsNS      uint64
+	Dev       uint32
+	Bytes     uint32
+	DeltaUS   uint32
+	Tgid      uint32
+	Dir       uint8 // 1=写
+	Contended uint8 // 1=撞键快照消费（伙伴归属不确定 → quality=degraded）
+	Comm      string
 }
 
 // slowIOEventSize 必须与 C 侧 struct blk_slow_io_event 一致
-// （ts 8 + dev 4 + bytes 4 + delta_us 4 + tgid 4 + dir 1 + comm 16 → 对齐 48）。
+// （ts 8 + dev 4 + bytes 4 + delta_us 4 + tgid 4 + dir 1 + contended 1 + comm 16 → 对齐 48）。
 const slowIOEventSize = 48
 
 // decodeSlowIO 从事件通道原始样本解码慢 IO 事件（host 字节序、固定偏移）。
@@ -432,7 +470,8 @@ func decodeSlowIO(raw []byte) (SlowIOEvent, error) {
 	out.DeltaUS = bo.Uint32(raw[16:20])
 	out.Tgid = bo.Uint32(raw[20:24])
 	out.Dir = raw[24]
-	out.Comm = commFromBytes(raw[25:41])
+	out.Contended = raw[25]
+	out.Comm = commFromBytes(raw[26:42])
 	return out, nil
 }
 
@@ -494,6 +533,7 @@ func aggregateCounters(perCPU []blockioBlkCounters) blockioBlkCounters {
 		out.SlowEmitted += c.SlowEmitted
 		out.SlowDropped += c.SlowDropped
 		out.Errors += c.Errors
+		out.KeyCollisions += c.KeyCollisions
 	}
 	return out
 }

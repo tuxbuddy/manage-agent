@@ -22,6 +22,7 @@ type blockioBlkCounters struct {
 	SlowEmitted      uint64
 	SlowDropped      uint64
 	Errors           uint64
+	KeyCollisions    uint64
 }
 
 type blockioDevAgg struct {
@@ -41,14 +42,15 @@ type blockioRqKey struct {
 }
 
 type blockioRqStartVal struct {
-	_     structs.HostLayout
-	Ts    uint64
-	Dev   uint32
-	Bytes uint32
-	Dir   uint8
-	_     [3]byte
-	Tgid  uint32
-	Comm  [16]int8
+	_         structs.HostLayout
+	Ts        uint64
+	Dev       uint32
+	Bytes     uint32
+	Dir       uint8
+	Contended uint8
+	_         [2]byte
+	Tgid      uint32
+	Comm      [16]int8
 }
 
 type blockioSlowToken struct {
