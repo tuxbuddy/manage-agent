@@ -7,7 +7,7 @@ require (
 	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
 )
 
-require google.golang.org/protobuf v1.36.11 // indirect
+require google.golang.org/protobuf v1.36.12 // indirect
 
 replace (
 	github.com/tuxbuddy/manage-agent/plugins/protocol => ../protocol

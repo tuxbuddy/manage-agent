@@ -16,6 +16,15 @@ import (
 // 与 design.md D5 "execution timeout default 300s" 一致。
 const defaultExecTimeout = 300 * time.Second
 
+// execRequestedTimeout 返回本任务实际会使用的执行超时（含默认值回退），
+// 供节点本地策略在执行前裁决。
+func execRequestedTimeout(timeoutS int32) time.Duration {
+	if timeoutS <= 0 {
+		return defaultExecTimeout
+	}
+	return time.Duration(timeoutS) * time.Second
+}
+
 // sigTermGrace 是收到 timeout / cancel 后 SIGTERM 到 SIGKILL 之间的
 // 宽限时间。spec.md 固定为 5s。
 const sigTermGrace = 5 * time.Second

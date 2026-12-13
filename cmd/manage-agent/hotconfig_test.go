@@ -8,6 +8,7 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 
@@ -40,7 +41,7 @@ func TestRegisterHotConfigFields(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			a, rt, cleaner := newHotTestApplier(t)
-			registerHotConfigFields(a, logx.Nop(), rt, cleaner)
+			registerHotConfigFields(a, logx.Nop(), rt, cleaner, nil)
 
 			res := a.Apply([]byte(c.yaml))
 			if res.Status != config.ApplyStatusApplied {
@@ -58,7 +59,7 @@ func TestRegisterHotConfigFields(t *testing.T) {
 // 一律落到「待重启」清单，而不是被悄悄当成已生效。
 func TestRegisterHotConfigFields_UnregisteredNeedsRestart(t *testing.T) {
 	a, rt, cleaner := newHotTestApplier(t)
-	registerHotConfigFields(a, logx.Nop(), rt, cleaner)
+	registerHotConfigFields(a, logx.Nop(), rt, cleaner, nil)
 
 	res := a.Apply([]byte("gateway_addrs:\n  - 10.0.0.1:8989\n"))
 	if res.Status != config.ApplyStatusPendingRestart {
@@ -72,7 +73,7 @@ func TestRegisterHotConfigFields_UnregisteredNeedsRestart(t *testing.T) {
 // TestRegisterHotConfigFields_AppliesRuntimeValues 确认热生效真的改到了运行态。
 func TestRegisterHotConfigFields_AppliesRuntimeValues(t *testing.T) {
 	a, rt, cleaner := newHotTestApplier(t)
-	registerHotConfigFields(a, logx.Nop(), rt, cleaner)
+	registerHotConfigFields(a, logx.Nop(), rt, cleaner, nil)
 
 	res := a.Apply([]byte("heartbeat_interval_sec: 7\ntaskrunner:\n  workdir_ttl_sec: 120\n  workdir_cleanup_interval_sec: 60\n"))
 	if res.Status != config.ApplyStatusApplied {
@@ -87,5 +88,48 @@ func TestRegisterHotConfigFields_AppliesRuntimeValues(t *testing.T) {
 	}
 	if got := cleaner.Interval(); got != 60*time.Second {
 		t.Fatalf("workdir interval = %v, want 60s", got)
+	}
+}
+
+// TestRegisterHotConfigFields_PolicyHotReload 验证 policy.* 字段热生效：
+// 合法策略即时生效，非法策略被整次拒绝并保留旧策略（issue #29 fail closed）。
+func TestRegisterHotConfigFields_PolicyHotReload(t *testing.T) {
+	a, rt, cleaner := newHotTestApplier(t)
+	pol := policy.New(config.PolicyConfig{Enable: false}, logx.Nop())
+	registerHotConfigFields(a, logx.Nop(), rt, cleaner, pol)
+
+	// 初始放行一切。
+	if d := pol.CheckCommand("shutdown -h now"); !d.Allowed {
+		t.Fatalf("baseline must allow: %+v", d)
+	}
+
+	// 合法策略热生效。
+	res := a.Apply([]byte("policy:\n  enable: true\n  deny_commands:\n    - \"shutdown*\"\n"))
+	if res.Status != config.ApplyStatusApplied {
+		t.Fatalf("status = %s (pending=%v reason=%q)", res.Status, res.PendingRestartFields, res.Reason)
+	}
+	if d := pol.CheckCommand("shutdown -h now"); d.Allowed || d.Reason != policy.ReasonCommandDenied {
+		t.Fatalf("hot policy not enforced: %+v", d)
+	}
+	if d := pol.CheckCommand("df -h"); !d.Allowed {
+		t.Fatalf("unrelated command denied: %+v", d)
+	}
+
+	// 非法策略：整次下发 REJECTED，旧策略保持生效。
+	res = a.Apply([]byte("policy:\n  enable: true\n  deny_commands:\n    - \"[broken\"\n"))
+	if res.Status != config.ApplyStatusRejected {
+		t.Fatalf("status = %s, want REJECTED", res.Status)
+	}
+	if d := pol.CheckCommand("shutdown -h now"); d.Allowed || d.Reason != policy.ReasonCommandDenied {
+		t.Fatalf("previous policy not retained after rejected push: %+v", d)
+	}
+
+	// 关闭策略的合法下发生效。
+	res = a.Apply([]byte("policy:\n  enable: false\n"))
+	if res.Status != config.ApplyStatusApplied {
+		t.Fatalf("status = %s, want APPLIED", res.Status)
+	}
+	if d := pol.CheckCommand("shutdown -h now"); !d.Allowed {
+		t.Fatalf("policy disable not honored: %+v", d)
 	}
 }

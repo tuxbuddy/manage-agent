@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 // DownloadFunc 是 runner 所需的"拉取 artifact 字节流"抽象。生产环境
@@ -27,6 +29,9 @@ type Config struct {
 	Download   DownloadFunc
 	Reporter   Reporter
 	WorkDirTTL time.Duration
+	// Policy 是节点本地策略引擎（manage-agent#29）；nil = 不裁决。
+	// run_artifact 在下载/解压/执行前先过超时上限裁决。
+	Policy *policy.Engine
 }
 
 // Runner 封装 run_artifact 四步线性流程。
@@ -62,6 +67,13 @@ func (r *Runner) Execute(ctx context.Context, taskID string, act RunArtifactActi
 	}
 	if act.ArtifactMD5 == "" {
 		return r.fail(ctx, taskID, ErrDownload, "artifact_md5 is required", 0, nil)
+	}
+	// 节点本地策略（manage-agent#29）：在下载/解压/执行之前先裁决超时上限。
+	// 拒绝以 DENIED / E_POLICY_DENIED 终态回执，与 FAILED 区分。
+	if d := r.cfg.Policy.CheckTimeout(execRequestedTimeout(act.TimeoutS)); !d.Allowed {
+		r.log.Warn("run_artifact denied by local policy",
+			"task_id", taskID, "reason", d.Reason)
+		return r.fail(ctx, taskID, ErrPolicyDenied, d.Message(), 0, nil)
 	}
 
 	taskRoot := filepath.Join(r.cfg.TasksDir, sanitizeTaskID(taskID))
@@ -189,6 +201,9 @@ func (r *Runner) fail(ctx context.Context, taskID, code, msg string,
 	}
 	if code == ErrCanceled {
 		rpt.Status = StatusCanceled
+	}
+	if code == ErrPolicyDenied {
+		rpt.Status = StatusDenied
 	}
 	applyOutput(&rpt, output)
 	_ = r.cfg.Reporter.ReportTaskStatus(ctx, taskID, r.cfg.AgentID, rpt)
