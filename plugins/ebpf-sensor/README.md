@@ -6,11 +6,14 @@
 
 ## 当前进度
 
-- [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策（ringbuf 不可用时自动回退 perf_buffer）。
-- [x] **#10 CPU 调度延迟探针（sched_runqlat）**：`sched_wakeup` / `sched_wakeup_new` + `sched_switch` 在内核侧聚合 run queue 延迟 log2 直方图，进程级 Top-K（LRU 上限）、上下文切换速率（自愿/被抢占）、CPU 迁移计数；`sched_wakeup_new` / `sched_migrate_task` 缺失时自动降级；无 BTF 依赖（经典 tracepoint + 手工 ctx 结构），老内核可运行。详见 `internal/probes/sched/`。
+- [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策。
+- [x] **#10 CPU 调度延迟探针（sched_runqlat）**：`sched_wakeup(+new)` + `sched_switch` 内核侧 log2 直方图聚合、进程级 Top-K（LRU）、上下文切换速率（自愿/被抢占）、CPU 迁移；无 BTF 依赖（经典 tracepoint + 手工 ctx 结构，4.x+ 可运行）；`sched_wakeup_new` / `sched_migrate_task` 缺失自动降级；runq_start 孤儿 TTL 清扫。
+- [x] **#11 块设备 IO 探针（blockio.latency）**：`block_rq_issue/complete` 经典 tracepoint（4.19–6.6 布局一致，无 BTF 依赖）；(dev,sector) 配对 + 孤儿 TTL 清扫；每设备延迟直方图与读/写吞吐；慢 IO 事件（默认 100ms 阈值可配，每设备令牌桶限速）；配对丢失/rq_full/丢弃计数可观测。
+- [x] **#12 TCP 网络探针（net.tcp_retrans）**：tp_btf + CO-RE（BTF，内核 ≥5.5）；重传计数 + 目的网段前缀桶（v4 /24、v6 /48，LRU 1024）；建连延迟/超时（SYN_SENT→ESTABLISHED）；RTT 采样内核 `srtt_us`；RST 五元组快照（LRU 64 + 去重限速）；不读取任何 payload。
+- [x] **#13 OOM 与进程生命周期探针（memory.oom）**：`oom/mark_victim`（经典，4.19+）逐条上报 OOM（value=1，pid/触发者/cgroup 标签，victim 元数据经 /proc 短 TTL 缓存补全并如实标注）；`tp_btf/sched_process_exit` 异常退出（信号/退出码）逐条上报、正常退出仅计数（BTF 缺失自动降级为仅计数）；fork 仅聚合计数降噪。
 - [ ] #7 常驻 Daemon 插件生命周期
 - [ ] #8 遥测管道分级与批量上报
-- [ ] #11–#13 首批 P0 探针其余三项
+- [ ] #14/#20 BPF 资源预算、探针 TTL 完整实现与 probe.lease（TTL 看门狗雏形已随 Runner 落地）
 
 ## 事件输出（bpf-event/v1 契约）
 
