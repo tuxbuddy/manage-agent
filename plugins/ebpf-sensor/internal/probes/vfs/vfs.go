@@ -25,7 +25,10 @@
 //
 // 事件输出：每窗口按维度发射 vfs.* 直方图批次（value=p99 桶上界近似）与
 // memory.major_fault 计数事件（value=窗口 pgmajfault 差值），
-// 另有 vfs.stats / page_faults 本地记录（配对/清扫/降级计数）。
+// 另有 vfs.stats / page_faults 本地记录（配对/清扫/降级计数）。窗口按
+// [上次读取, 本次读取] 首尾相接推进（差值链与标签同源），停止时先冲刷
+// 末窗再拆资源；vfs.stats 携带 vmstat_base（Start 基线）供对账把分母
+// 对齐到探针存活期（V0→Start 段是传感器自身冷启动，探针尚不存在）。
 package vfs
 
 //go:generate bash ../../../bpf-generate.sh vfs bpf/vfs_kern.c
@@ -58,10 +61,10 @@ const Name = "vfs_pagefault"
 
 // 聚合维度（与 C 侧 VK_* 严格一致）与契约 kind（单位微秒）。
 const (
-	KindRead  = "vfs.read"
-	KindWrite = "vfs.write"
-	KindOpen  = "vfs.open"
-	KindFsync = "vfs.fsync"
+	KindRead   = "vfs.read"
+	KindWrite  = "vfs.write"
+	KindOpen   = "vfs.open"
+	KindFsync  = "vfs.fsync"
 	KindMajFlt = "memory.major_fault"
 )
 
@@ -76,11 +79,11 @@ const (
 var kindNames = [vkNum]string{vkRead: KindRead, vkWrite: KindWrite, vkOpen: KindOpen, vkFsync: KindFsync}
 
 const (
-	defaultInterval        = 15 * time.Second
-	defaultSlowFsync       = 100 * time.Millisecond
-	defaultSlowFsyncUS     = 100000
-	topK                   = 5
-	orphanFactor           = 2
+	defaultInterval    = 15 * time.Second
+	defaultSlowFsync   = 100 * time.Millisecond
+	defaultSlowFsyncUS = 100000
+	topK               = 5
+	orphanFactor       = 2
 )
 
 // Probe 是 VFS/页缓存探针。
@@ -97,13 +100,23 @@ type Probe struct {
 
 	readVMStat func() (uint64, error)
 	lastVMStat uint64
-	cri        *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
+	// vmstatBase：Start 时（或首个成功读取补立）的 pgmajfault 基线值——
+	// 窗口对账的锚点，随 vfs.stats.vmstat_base 暴露给对账脚本，使分母
+	// 精确对齐探针存活期（剔除 V0→Start 段传感器自身冷启动 major）。
+	vmstatBase   uint64
+	vmstatBaseOK bool
+	cri          *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
 	objs     *vfsObjects
 	degraded []string
 	closed   bool
+	// stopCh 由 Close 关闭，驱动 run 循环退出并做末窗 flush；
+	// runDone 在 run 循环（含末窗 flush）退出时关闭，Close 先等它再拆资源，
+	// 保证末窗数据落盘与 BPF 拆除不并发。
+	stopCh  chan struct{}
+	runDone chan struct{}
 }
 
 // New 构造探针；slowFsync 为慢 fsync 阈值（<=0 取默认 100ms）。
@@ -199,9 +212,14 @@ func (p *Probe) Start(ctx context.Context) error {
 	}
 
 	// /proc/vmstat 基线：#47 后 major 口径唯一来源，与 tracepoint 可用性无关。
+	// 基线必须在 Start 返回前建立（首个窗口从这里起差），否则 V0→首读之间的
+	// 事件会掉出所有窗口；建立失败时绝不拿累计值冒充差值，由首个成功读取补立
+	// 基线（vmstatWindowDelta 内处理）。
 	if base, err := p.readVMStatBase(); err == nil {
 		p.mu.Lock()
 		p.lastVMStat = base
+		p.vmstatBase = base
+		p.vmstatBaseOK = true
 		p.mu.Unlock()
 	} else {
 		p.recordDegraded("read /proc/vmstat pgmajfault at start failed: " + err.Error() +
@@ -210,6 +228,8 @@ func (p *Probe) Start(ctx context.Context) error {
 
 	p.mu.Lock()
 	p.objs = objs
+	p.stopCh = make(chan struct{})
+	p.runDone = make(chan struct{})
 	p.mu.Unlock()
 
 	go p.run(ctx)
@@ -244,14 +264,26 @@ func (p *Probe) attachPair(eGroup, eName string, eProg *ebpf.Program, xGroup, xN
 	return nil
 }
 
-// Close 实现 probes.Probe（幂等）。
+// Close 实现 probes.Probe（幂等）。先关 stopCh 让 run 循环做末窗 flush 并
+// 退出（等 runDone），再拆 BPF 资源——末窗数据落盘与 map 拆除绝不并发。
 func (p *Probe) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
+	stop, done := p.stopCh, p.runDone
+	p.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done // 等末窗 flush 完成（run 循环退出）
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var errs []string
 	for _, l := range p.links {
 		if err := l.Close(); err != nil {
@@ -281,14 +313,23 @@ func (p *Probe) recordDegraded(reason string) {
 }
 
 func (p *Probe) run(ctx context.Context) {
+	defer close(p.runDone)
 	t := time.NewTicker(p.interval)
 	defer t.Stop()
+	// prev：上一个窗口右沿（初值 = 探针启动时刻）。窗口按 [prev, now] 首尾
+	// 相接推进，vmstat 差值链与窗口标签同源；采集失败不推进 prev（差值链由
+	// vmstatWindowDelta 的基线不前进保证，失败期并入下一窗，不丢事件）。
+	prev := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
+			p.flushFinal(prev)
+			return
+		case <-p.stopCh:
+			p.flushFinal(prev)
 			return
 		case now := <-t.C:
-			w, err := p.collect(now)
+			w, err := p.collect(prev, now)
 			if err != nil {
 				_ = p.em.EmitSensorRecord("probe.status", map[string]any{
 					"probe": Name, "phase": "collect-error", "reason": err.Error(),
@@ -300,7 +341,26 @@ func (p *Probe) run(ctx context.Context) {
 					"probe": Name, "phase": "emit-error", "reason": err.Error(),
 				})
 			}
+			prev = now
 		}
+	}
+}
+
+// flushFinal 停止前冲刷末窗 [prev, now]：把最后一个 tick 到停探针之间的
+// 事件纳入发射（否则该段 pgmajfault 只在对账分母里、不在任何窗口里）。
+// Close 会先等 run 循环（含本函数）退出再拆 BPF 资源，故此处读 map 安全。
+func (p *Probe) flushFinal(prev time.Time) {
+	w, err := p.collect(prev, time.Now())
+	if err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "collect-error", "reason": "final flush: " + err.Error(),
+		})
+		return
+	}
+	if err := p.emit(w); err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "emit-error", "reason": "final flush: " + err.Error(),
+		})
 	}
 }
 
@@ -340,8 +400,8 @@ type window struct {
 	PFKeys       []uint32
 
 	// UserFaults：tracepoint 用户缺页总数（major+minor 混合，#47 本地记录）。
-	UserFaults     uint64
-	PFTraceActive  bool
+	UserFaults    uint64
+	PFTraceActive bool
 
 	// MajFltDelta：pgmajfault 窗口差值——memory.major_fault 唯一口径（#47）。
 	MajFltDelta   uint64
@@ -404,7 +464,7 @@ func topProcsForKind(m map[uint32]procAgg, kind int, k int) []namedCount {
 
 // ---- 采集 ----
 
-func (p *Probe) collect(now time.Time) (window, error) {
+func (p *Probe) collect(wStart, wEnd time.Time) (window, error) {
 	p.mu.Lock()
 	objs := p.objs
 	p.mu.Unlock()
@@ -412,8 +472,8 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		return newWindow(), fmt.Errorf("probe not started")
 	}
 	w := newWindow()
-	w.WindowStart = now.Add(-p.interval)
-	w.WindowEnd = now
+	w.WindowStart = wStart
+	w.WindowEnd = wEnd
 
 	// 每维度全局聚合（percpu array 逐 key 读取清零）。
 	for kind := 0; kind < vkNum; kind++ {
@@ -440,13 +500,13 @@ func (p *Probe) collect(now time.Time) (window, error) {
 	if err := objs.VfsCounters.Lookup(uint32(0), &perCPUCnt); err != nil {
 		return w, fmt.Errorf("lookup vfs_counters: %w", err)
 	}
-		for _, c := range perCPUCnt {
-			w.Counters.Begins += c.Begins
-			w.Counters.ExitsNoBegin += c.ExitsNoBegin
-			w.Counters.KindMismatch += c.KindMismatch
-			w.Counters.StartFull += c.StartFull
-			w.UserFaults += c.UserFaults
-		}
+	for _, c := range perCPUCnt {
+		w.Counters.Begins += c.Begins
+		w.Counters.ExitsNoBegin += c.ExitsNoBegin
+		w.Counters.KindMismatch += c.KindMismatch
+		w.Counters.StartFull += c.StartFull
+		w.UserFaults += c.UserFaults
+	}
 	zeroC := make([]vfsVfsCounters, len(perCPUCnt))
 	if err := objs.VfsCounters.Put(uint32(0), zeroC); err != nil {
 		return w, fmt.Errorf("reset vfs_counters: %w", err)
@@ -544,7 +604,9 @@ func (p *Probe) collect(now time.Time) (window, error) {
 }
 
 // vmstatWindowDelta 读取 pgmajfault 并推进窗口基线。读取失败返回 ok=false
-// 并逐窗显式上报 probe.status（绝不静默缺数据）。
+// 并逐窗显式上报 probe.status（绝不静默缺数据）；失败不推进基线，下一次
+// 成功读取自动把失败期并入窗口差值（链不断）。Start 基线读取失败时首个
+// 成功读取补立基线（delta=0，绝不拿开机累计值冒充本窗差值）。
 func (p *Probe) vmstatWindowDelta() (delta uint64, ok bool) {
 	cur, err := p.readVMStat()
 	if err != nil {
@@ -552,6 +614,16 @@ func (p *Probe) vmstatWindowDelta() (delta uint64, ok bool) {
 			"probe": Name, "phase": "vmstat-read-error", "reason": err.Error(),
 		})
 		return 0, false
+	}
+	if !p.vmstatBaseOK {
+		p.lastVMStat = cur
+		p.vmstatBase = cur
+		p.vmstatBaseOK = true
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "vmstat-baseline-recovered", "value": cur,
+			"note": "Start 基线读取失败，已由首个成功读取补立（本窗差值记 0，不拿累计值冒充）",
+		})
+		return 0, true
 	}
 	if cur >= p.lastVMStat {
 		delta = cur - p.lastVMStat
@@ -574,7 +646,7 @@ func (p *Probe) emit(w window) error {
 	degraded := append([]string(nil), p.degraded...)
 	p.mu.Unlock()
 
-	_ = p.em.EmitSensorRecord("vfs.stats", map[string]any{
+	stats := map[string]any{
 		"probe":           Name,
 		"window_start":    ws,
 		"window_end":      we,
@@ -592,7 +664,14 @@ func (p *Probe) emit(w window) error {
 		"pf_mode":      pfModeLabel(w.PFTraceActive),
 		"vmstat_ok":    w.MajFltDeltaOK,
 		"degraded":     degraded,
-	})
+	}
+	// vmstat_base：Start 时的 pgmajfault 基线（窗口差值链的锚点）。对账脚本
+	// 用它把分母对齐到探针存活期——V0→Start 段是传感器自身冷启动 major，
+	// 探针尚不存在、窗口结构上不可能覆盖，必须从分母剔除而不是放宽判定。
+	if p.vmstatBaseOK {
+		stats["vmstat_base"] = p.vmstatBase
+	}
+	_ = p.em.EmitSensorRecord("vfs.stats", stats)
 
 	for kind := 0; kind < vkNum; kind++ {
 		if histolog.Total(w.Kinds[kind].Slots) == 0 {

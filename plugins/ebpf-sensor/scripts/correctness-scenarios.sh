@@ -28,8 +28,12 @@
 #       completes_no_start/key_collisions 逐窗口汇总打印（撞键数为信息项：
 #       并发同扇区是否实际重叠取决于时序，确定性覆盖由单测 pairSim 承担）。
 #   vfs（#47）：drop_caches 后 mmap 触页制造 major fault——
-#       发射累计 = Σ memory.major_fault ≤ pgmajfault 增量（硬）；
-#       增量>0 时 发射 ≥ 0.5×增量（覆盖度）；发射累计 == Σ vfs.stats.major_faults
+#       分母对齐探针存活期：delta = V1 − vfs.stats.vmstat_base（探针 Start 时
+#       的 pgmajfault 基线；缺省回退 V0）。V0→基线 段是传感器自身冷启动 major
+#       （drop_caches 后 15MB 二进制冷读盘，QEMU 实测占 V0→V1 增量的六至八成），
+#       探针尚不存在、窗口结构上不可能覆盖——必须从分母剔除，这是对齐不是放宽；
+#       发射累计 ≤ delta（硬）；delta>0 时 发射 ≥ 0.5×delta（覆盖度：分母只剩
+#       探针存活期负载 + 停探针后的空闲尾段）；发射累计 == Σ vfs.stats.major_faults
 #       （内部一致）；事件 labels 必须 source=proc-vmstat + degraded=true
 #       （语义护栏）；drop_caches 不可用时按 delta=0 一致性判定。
 #   irq（#48）：loopback ping 洪泛 + 磁盘 IO——
@@ -282,7 +286,7 @@ PY
 import json, sys
 path, v0, v1, drop_ok = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 emitted = 0; n_ev = 0; stats_mf = 0; user_faults = 0; pfrec = 0
-mode = None; vmstat_ok = None; bad_labels = 0
+mode = None; vmstat_ok = None; bad_labels = 0; probe_base = None
 for line in open(path, errors="replace"):
     try:
         o = json.loads(line)
@@ -297,17 +301,29 @@ for line in open(path, errors="replace"):
         stats_mf += int(o.get("major_faults", 0))
         user_faults += int(o.get("user_faults", 0))
         mode = o.get("pf_mode"); vmstat_ok = o.get("vmstat_ok")
+        if probe_base is None and o.get("vmstat_base") is not None:
+            probe_base = int(o["vmstat_base"])
     elif o.get("record") == "page_faults":
         pfrec += 1
-delta = v1 - v0
+# 分母对齐探针存活期：delta = V1 − 探针 Start 基线（vfs.stats.vmstat_base）。
+# V0→基线 段是传感器自身冷启动 major（drop_caches 后二进制冷读盘），探针尚
+# 不存在、窗口结构上不可能覆盖——从分母剔除是对齐不是放宽：发射窗口 ⊆
+# [基线, 末读] ⊆ [基线, V1]，硬不变量 发射 ≤ delta 仍然严格成立。
+base_src = "probe"
+if probe_base is None or probe_base > v1:
+    probe_base = v0          # 基线缺失（Start 读取失败且未恢复）→ 回退旧口径
+    base_src = "v0-fallback"
+delta = v1 - probe_base
 print(f"drop_caches={drop_ok} events={n_ev} emitted={emitted} vmstat_delta={delta} "
-      f"[{v0}->{v1}] stats_major_sum={stats_mf} user_faults(tracepoint)={user_faults} "
-      f"page_faults_records={pfrec} pf_mode={mode} vmstat_ok={vmstat_ok} bad_labels={bad_labels}")
-# 硬不变量：探针基线 ≥ V0、末读 ≤ V1 → 发射 ≤ delta；内部一致 emitted==stats 和；
+      f"probe_base={probe_base}({base_src}) [{v0}->{v1}] stats_major_sum={stats_mf} "
+      f"user_faults(tracepoint)={user_faults} page_faults_records={pfrec} "
+      f"pf_mode={mode} vmstat_ok={vmstat_ok} bad_labels={bad_labels}")
+# 硬不变量：末读 ≤ V1、差值链从基线起 → 发射 ≤ delta；内部一致 emitted==stats 和；
 # 语义护栏：事件必须 source=proc-vmstat+degraded（绝不冒充 per-pid major）；
 # vmstat_ok 必须为 True（至少一个窗口且读取成功——探针没出窗口即失败）。
 ok = (emitted <= delta and emitted == stats_mf and bad_labels == 0 and vmstat_ok is True)
-# 覆盖度：有 major 负载时发射应占增量主体（探针窗口覆盖负载期，尾窗已 flush）
+# 覆盖度：delta 只剩探针存活期负载 + 停探针后的空闲尾段（末窗已 flush），
+# 发射应占主体——0.5× 下界捕获窗口链断裂/漏窗类系统性漏计。
 if delta > 0:
     ok = ok and emitted > 0 and emitted >= delta * 0.5
 else:

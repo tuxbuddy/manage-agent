@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -283,6 +284,8 @@ func TestVMStatReconciliation(t *testing.T) {
 		return v, nil
 	}
 	p.lastVMStat = series[0] // Start 基线
+	p.vmstatBase = series[0]
+	p.vmstatBaseOK = true
 
 	var emitted float64
 	base := mustTime(t, "2026-12-12T00:00:00Z")
@@ -345,7 +348,8 @@ func TestVMStatDeltaLogic(t *testing.T) {
 		reads = reads[1:]
 		return v, nil
 	}
-	p.lastVMStat, _ = p.readVMStatBase()
+	p.lastVMStat, _ = p.readVMStatBase() // Start 基线
+	p.vmstatBase, p.vmstatBaseOK = p.lastVMStat, true
 
 	d1, ok1 := p.vmstatWindowDelta()
 	d2, ok2 := p.vmstatWindowDelta()
@@ -355,6 +359,177 @@ func TestVMStatDeltaLogic(t *testing.T) {
 	}
 	if d1 != 17 || d2 != 0 || d3 != 33 {
 		t.Fatalf("pgmajfault 差值错误: %d,%d,%d", d1, d2, d3)
+	}
+}
+
+// ---- 窗口覆盖（矩阵对账回归，#47）----
+
+// TestWindowChainCoversStartBurstStop 回归：Start 建基线 → 传感器/负载
+// burst → 逐窗读取 → 停止前末窗 flush。burst 必须整段计入窗口差值，
+// 发射累计 == 末读 − Start 基线（不重不漏），且 vfs.stats 暴露 vmstat_base
+// 供对账脚本把分母对齐到探针存活期。
+func TestWindowChainCoversStartBurstStop(t *testing.T) {
+	// Start 基线 100；随后 burst（传感器冷启动式读盘）到 261；
+	// 窗1 捕获 burst，窗2 平稳，末窗 flush 捕获停止前尾段到 294。
+	seq := []uint64{100, 261, 285, 294}
+	idx := 0
+	em := &fakeEmitter{}
+	p := newTestProbe(em)
+	p.readVMStat = func() (uint64, error) {
+		v := seq[idx]
+		idx++
+		return v, nil
+	}
+
+	// Start：基线读取（生产路径 readVMStatBase + 赋值）。
+	base, err := p.readVMStatBase()
+	if err != nil {
+		t.Fatalf("Start 基线读取: %v", err)
+	}
+	p.lastVMStat, p.vmstatBase, p.vmstatBaseOK = base, base, true
+
+	// burst 发生在 Start 之后、首窗之前（100 → 261，共 161）。
+	windows := []window{}
+	for i := 0; i < 3; i++ {
+		w := newWindow()
+		w.MajFltDelta, w.MajFltDeltaOK = p.vmstatWindowDelta()
+		if !w.MajFltDeltaOK {
+			t.Fatalf("窗 %d 读取应成功", i)
+		}
+		if err := p.emit(w); err != nil {
+			t.Fatalf("emit 窗 %d: %v", i, err)
+		}
+		windows = append(windows, w)
+	}
+	if windows[0].MajFltDelta != 161 {
+		t.Fatalf("首窗应整段捕获 burst 161，got %d（基线未在 Start 建立？）", windows[0].MajFltDelta)
+	}
+	var emitted float64
+	for _, ev := range em.events {
+		if ev["kind"] == KindMajFlt {
+			v, _ := ev["value"].(float64)
+			emitted += v
+		}
+	}
+	if want := float64(seq[len(seq)-1] - seq[0]); emitted != want {
+		t.Fatalf("发射累计 %v ≠ 末读−基线 %v（burst/尾段漏计）", emitted, want)
+	}
+	// vfs.stats 必须携带 Start 基线（对账分母对齐锚点）。
+	var stats map[string]any
+	for _, r := range em.records {
+		if r["record"] == "vfs.stats" {
+			stats = r // 逐窗覆盖，取任一即可（基线恒定）
+		}
+	}
+	if stats == nil || stats["vmstat_base"] != uint64(100) {
+		t.Fatalf("vfs.stats 应带 vmstat_base=100: %+v", stats)
+	}
+}
+
+// TestVMStatBaselineRecoveryNoCumulativeDelta：Start 基线读取失败时，
+// 首个成功读取必须补立基线（本窗 delta=0），绝不拿开机累计值冒充窗口差值；
+// 随后窗口恢复正常差值。
+func TestVMStatBaselineRecoveryNoCumulativeDelta(t *testing.T) {
+	em := &fakeEmitter{}
+	p := newTestProbe(em)
+	reads := []uint64{500, 512}
+	p.readVMStat = func() (uint64, error) {
+		v := reads[0]
+		reads = reads[1:]
+		return v, nil
+	}
+	// Start 基线读取失败 → vmstatBaseOK=false（lastVMStat 停留在 0）。
+
+	d1, ok1 := p.vmstatWindowDelta()
+	if !ok1 || d1 != 0 {
+		t.Fatalf("补立基线窗应 delta=0/ok=true（绝不能是累计值 500）: delta=%d ok=%v", d1, ok1)
+	}
+	if !p.vmstatBaseOK || p.vmstatBase != 500 {
+		t.Fatalf("基线应补立为 500: base=%d ok=%v", p.vmstatBase, p.vmstatBaseOK)
+	}
+	var recovered bool
+	for _, r := range em.records {
+		if r["record"] == "probe.status" && r["phase"] == "vmstat-baseline-recovered" {
+			recovered = true
+		}
+	}
+	if !recovered {
+		t.Fatalf("补立基线必须发 probe.status vmstat-baseline-recovered: %+v", em.records)
+	}
+	d2, ok2 := p.vmstatWindowDelta()
+	if !ok2 || d2 != 12 {
+		t.Fatalf("后续窗口应恢复正常差值 12: delta=%d ok=%v", d2, ok2)
+	}
+}
+
+// TestVMStatChainUnbrokenAcrossReadFailure：读取失败不推进基线，下一次成功
+// 读取把失败期并入窗口差值（链不断、不丢事件），失败窗显式 ok=false。
+func TestVMStatChainUnbrokenAcrossReadFailure(t *testing.T) {
+	em := &fakeEmitter{}
+	p := newTestProbe(em)
+	p.lastVMStat, p.vmstatBase, p.vmstatBaseOK = 100, 100, true
+	step := 0
+	p.readVMStat = func() (uint64, error) {
+		step++
+		switch step {
+		case 1:
+			return 0, errors.New("transient")
+		case 2:
+			return 130, nil
+		}
+		return 140, nil
+	}
+
+	d1, ok1 := p.vmstatWindowDelta()
+	if ok1 || d1 != 0 {
+		t.Fatalf("失败窗应 ok=false/delta=0: ok=%v delta=%d", ok1, d1)
+	}
+	d2, ok2 := p.vmstatWindowDelta()
+	if !ok2 || d2 != 30 {
+		t.Fatalf("失败期应并入下一窗（100→130=30）: delta=%d ok=%v", d2, ok2)
+	}
+	d3, ok3 := p.vmstatWindowDelta()
+	if !ok3 || d3 != 10 {
+		t.Fatalf("链应继续: delta=%d ok=%v", d3, ok3)
+	}
+}
+
+// TestCloseStopsRunLoopWithFinalFlush：Close 不依赖 ctx 取消——经 stopCh 让
+// run 循环做末窗 flush 后退出并被等待（runDone），绝不与资源拆除并发、绝不挂死。
+func TestCloseStopsRunLoopWithFinalFlush(t *testing.T) {
+	em := &fakeEmitter{}
+	p := newTestProbe(em)
+	p.stopCh = make(chan struct{})
+	p.runDone = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.run(ctx)
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close 挂死（run 循环未退出/末窗 flush 未完成）")
+	}
+	// 末窗 flush 在退出前被调用（objs 未装载时以 collect-error 可见）。
+	var flushed bool
+	for _, r := range em.records {
+		if r["record"] == "probe.status" && r["phase"] == "collect-error" {
+			if s, _ := r["reason"].(string); strings.Contains(s, "final flush") {
+				flushed = true
+			}
+		}
+	}
+	if !flushed {
+		t.Fatalf("退出前应尝试末窗 flush: %+v", em.records)
+	}
+	// 幂等：二次 Close 直接返回。
+	if err := p.Close(); err != nil {
+		t.Fatalf("二次 Close: %v", err)
 	}
 }
 
