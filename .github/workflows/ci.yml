@@ -138,7 +138,9 @@ jobs:
           - ubuntu:22.04
           - debian:12
           - openeuler/openeuler:24.03
-          - opencloudos/opencloudos:9
+          # opencloudos/opencloudos:9 在 Docker Hub 不存在（no such manifest，#30 引入），
+          # 且该仓已废弃；按其废弃公告改用后继 opencloudos9-minimal（OpenCloudOS 9）。
+          - opencloudos/opencloudos9-minimal:latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
