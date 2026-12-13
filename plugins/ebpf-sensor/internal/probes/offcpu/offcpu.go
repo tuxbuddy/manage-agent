@@ -355,7 +355,8 @@ type stackAgg struct {
 	Count     uint64
 	TotalNS   uint64
 	MaxNS     uint64
-	Stack     string // 根在前 folded 链（root;...;leaf）
+	StackID   int32  // 栈图 id（选择 Top-K 用；栈文本延迟折叠，#52 第四轮）
+	Stack     string // 根在前 folded 链（root;...;leaf），仅 Top-K 条目在发射前填充
 }
 
 type window struct {
@@ -413,25 +414,42 @@ func topOff(m map[uint32]procOff, k int) []offTop {
 	return all
 }
 
+// topStackIndexes 返回按 (TotalNS 降序, pid 升序, stackid 升序) 的前 k 个下标。
+// 排序键不含栈文本：栈折叠（ksym 二分+字符串拼接）延迟到 Top-K 选择之后
+// 才做（#52 第四轮，O(agg 全量) fold → O(16)），选择阶段拿不到 folded 文本；
+// stackid 在窗口内与栈内容一一对应，作平局裁决与原「按栈文本」同样确定。
+func topStackIndexes(all []stackAgg, k int) []int {
+	idx := make([]int, len(all))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool {
+		x, y := all[idx[a]], all[idx[b]]
+		if x.TotalNS != y.TotalNS {
+			return x.TotalNS > y.TotalNS
+		}
+		if x.PID != y.PID {
+			return x.PID < y.PID
+		}
+		return x.StackID < y.StackID
+	})
+	if k > 0 && len(idx) > k {
+		idx = idx[:k]
+	}
+	return idx
+}
+
 // topStacks 按累计阻塞时长降序取前 k（同量按 pid 升序，稳定可测）。
 func topStacks(all []stackAgg, k int) []stackAgg {
 	if k <= 0 {
 		return all
 	}
-	sorted := append([]stackAgg(nil), all...)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].TotalNS != sorted[j].TotalNS {
-			return sorted[i].TotalNS > sorted[j].TotalNS
-		}
-		if sorted[i].PID != sorted[j].PID {
-			return sorted[i].PID < sorted[j].PID
-		}
-		return sorted[i].Stack < sorted[j].Stack
-	})
-	if len(sorted) > k {
-		return sorted[:k]
+	idx := topStackIndexes(all, k)
+	out := make([]stackAgg, len(idx))
+	for i, j := range idx {
+		out[i] = all[j]
 	}
-	return sorted
+	return out
 }
 
 // ---- 内核栈符号化 ----
@@ -624,6 +642,10 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 		miss    uint64
 	)
 	aggEntry := func(key offcpuOffcpuAggKey, val offcpuOffcpuAgg) error {
+		// 存在性检查（miss 计数与「无栈不入列」语义与原路径一致），但不折叠：
+		// 栈文本只为发射的 Top-K 需要，折叠推迟到 Top-K 选择之后（#52 第四轮，
+		// 每窗口 fold 从 agg 全量降到 16 条——ksym 二分+字符串拼接是 TCG 下
+		// 贵的 memmove/字符串大头之一）。
 		var ips [127]uint64
 		if err := core.stacks.Lookup(uint32(key.Stackid), &ips); err != nil {
 			miss++
@@ -636,7 +658,7 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 			Count:     val.Count,
 			TotalNS:   val.TotalNs,
 			MaxNS:     val.MaxNs,
-			Stack:     foldKernelStack(p.ksyms, ips[:]),
+			StackID:   key.Stackid,
 		})
 		return nil
 	}
@@ -671,6 +693,17 @@ func (p *Probe) readAgg(core coreMaps) ([]stackAgg, uint64, error) {
 				return nil, 0, fmt.Errorf("clear offcpu_agg: %w", err)
 			}
 		}
+	}
+	// 只为实际发射的 Top-K 栈做符号化（#52 第四轮）：选择只依赖
+	// TotalNS/PID/StackID，无需 folded 文本；栈图此时还没清空，re-lookup
+	// 拿到的仍是本窗口内容（栈图条目只增不改，drain 时已查到成功的 id
+	// 此处必然还在），16 次 fold 替代原 agg 全量 fold。
+	for _, i := range topStackIndexes(entries, stackTopK) {
+		var ips [127]uint64
+		if err := core.stacks.Lookup(uint32(entries[i].StackID), &ips); err != nil {
+			continue // 理论竞态（不应发生）：Stack 留空，drain 时 miss 已如实计数
+		}
+		entries[i].Stack = foldKernelStack(p.ksyms, ips[:])
 	}
 	// 栈图清空（在聚合读取之后，读取→清空间的新切出栈可能查不到，已计 miss）。
 	// 批量查删一次 syscall 一批；不可用回退 collectKeys 逐键（value 只按键

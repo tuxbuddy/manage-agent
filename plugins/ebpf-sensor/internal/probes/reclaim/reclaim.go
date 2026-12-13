@@ -546,8 +546,10 @@ func (p *Probe) collectSkb(objs *reclaimObjects, w *window) error {
 		}
 	}
 
-	// 调用点符号解析（一次解析，事件与产物共用）。
-	for addr := range w.SiteCounts {
+	// 调用点符号解析（一次解析，事件与产物共用）。只为实际发射的 Top-K
+	// 调用点解析（#52 第四轮：与 offcpu Top-K 折叠同理——解析只服务于产物，
+	// 全量解析是浪费；SiteSyms 的两个消费方 siteJSON/emit 都只取 topSites）。
+	for _, addr := range topSites(w.SiteKeys, w.SiteCounts, topK) {
 		text, unresolved := p.ksyms.ResolveOrHex(addr)
 		w.SiteSyms[addr] = siteSym{text: text, unresolved: unresolved}
 	}

@@ -32,6 +32,38 @@ import (
 // counter 为 artifact_ref 提供进程内单调后缀。
 var counter atomic.Uint64
 
+// jsonLine 是可复用的「编码器 + 缓冲」对（#52 第四轮：窗口热路径每行
+// json.Marshal 都要新分配输出切片并再拷一次换行；复用编码器直接写进
+// 池化缓冲，省一次分配+拷贝——TCG 下 memmove 很贵）。Encode 输出与
+// Marshal 逐字节一致（同为 HTML 转义、v2 编码路径），行尾换行由
+// Encode 追加，与原「Marshal + '\n'」完全相同。
+type jsonLine struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+// jsonLinePool 池化 jsonLine；超过 64KB 的大制品不回池（避免池常驻大
+// 缓冲推高常驻 RSS——#52 判据）。
+var jsonLinePool = sync.Pool{New: func() any {
+	j := &jsonLine{}
+	j.enc = json.NewEncoder(&j.buf)
+	return j
+}}
+
+func getJSONLine() *jsonLine {
+	j := jsonLinePool.Get().(*jsonLine)
+	j.buf.Reset()
+	return j
+}
+
+func putJSONLine(j *jsonLine) {
+	if j.buf.Cap() > 64<<10 {
+		return // 大缓冲直接交给 GC，不进池
+	}
+	j.buf.Reset()
+	jsonLinePool.Put(j)
+}
+
 // Emitter 向 io.Writer 按行写出 JSON 记录。
 type Emitter struct {
 	mu  sync.Mutex
@@ -55,16 +87,16 @@ func (e *Emitter) Source() string { return e.src }
 // ResourceID 返回被观测资源标识。
 func (e *Emitter) ResourceID() string { return e.rid }
 
-// writeLine 串行写出单行 JSON（自带换行）。
+// writeLine 串行写出单行 JSON（自带换行）；编码走池化缓冲（#52 第四轮）。
 func (e *Emitter) writeLine(v any) error {
-	buf, err := json.Marshal(v)
-	if err != nil {
+	j := getJSONLine()
+	defer putJSONLine(j)
+	if err := j.enc.Encode(v); err != nil {
 		return fmt.Errorf("emit: marshal: %w", err)
 	}
-	buf = append(buf, '\n')
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, err = e.w.Write(buf)
+	_, err := e.w.Write(j.buf.Bytes())
 	return err
 }
 
@@ -124,9 +156,11 @@ func (e *Emitter) EmitHistogramBatch(kind string, histogramJSON []byte, opts Eve
 			return fmt.Errorf("emit: validate %s event: %w", kind, err)
 		}
 	}
-	// 事件行与其产物行组合成一个原子批次：先备好两行再一次写。
-	eventBuf, err := json.Marshal(event)
-	if err != nil {
+	// 事件行与其产物行组合成一个原子批次：两行依次编码进同一池化缓冲
+	//（Encode 自带行尾换行），再一次写（#52 第四轮：省每行的输出切片分配）。
+	j := getJSONLine()
+	defer putJSONLine(j)
+	if err := j.enc.Encode(event); err != nil {
 		return fmt.Errorf("emit: marshal %s event: %w", kind, err)
 	}
 	artifact := map[string]any{
@@ -139,18 +173,12 @@ func (e *Emitter) EmitHistogramBatch(kind string, histogramJSON []byte, opts Eve
 	for k, v := range extraArtifact {
 		artifact[k] = v
 	}
-	artifactBuf, err := json.Marshal(artifact)
-	if err != nil {
+	if err := j.enc.Encode(artifact); err != nil {
 		return fmt.Errorf("emit: marshal %s histogram artifact: %w", kind, err)
 	}
-	batch := make([]byte, 0, len(eventBuf)+len(artifactBuf)+2)
-	batch = append(batch, eventBuf...)
-	batch = append(batch, '\n')
-	batch = append(batch, artifactBuf...)
-	batch = append(batch, '\n')
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, err = e.w.Write(batch)
+	_, err = e.w.Write(j.buf.Bytes())
 	return err
 }
 
@@ -185,8 +213,10 @@ func (e *Emitter) EmitEventArtifactBatch(kind string, value float64, opts EventO
 		ref = newArtifactRef(kind)
 		event["artifact_ref"] = ref
 	}
-	eventBuf, err := json.Marshal(event)
-	if err != nil {
+	// 事件行 + 产物行编码进同一池化缓冲再一次写（#52 第四轮，原子批次不变）。
+	j := getJSONLine()
+	defer putJSONLine(j)
+	if err := j.enc.Encode(event); err != nil {
 		return fmt.Errorf("emit: marshal %s event: %w", kind, err)
 	}
 	art := make(map[string]any, len(artifact)+3)
@@ -196,18 +226,12 @@ func (e *Emitter) EmitEventArtifactBatch(kind string, value float64, opts EventO
 	art["record"] = artifactName
 	art["artifact_ref"] = ref
 	art["observed_at"] = event["observed_at"]
-	artBuf, err := json.Marshal(art)
-	if err != nil {
+	if err := j.enc.Encode(art); err != nil {
 		return fmt.Errorf("emit: marshal %s artifact: %w", kind, err)
 	}
-	batch := make([]byte, 0, len(eventBuf)+len(artBuf)+2)
-	batch = append(batch, eventBuf...)
-	batch = append(batch, '\n')
-	batch = append(batch, artBuf...)
-	batch = append(batch, '\n')
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, err = e.w.Write(batch)
+	_, err = e.w.Write(j.buf.Bytes())
 	return err
 }
 
