@@ -172,10 +172,10 @@ static __always_inline __u32 sensor_log2_slot(__u64 v, __u32 max_slots)
 
 #define SENSOR_EVENT_MAP_TYPE BPF_MAP_TYPE_PERF_EVENT_ARRAY
 
-#define SENSOR_DEFINE_EVENTS(name, max_entries)                                \
+#define SENSOR_DEFINE_EVENTS(name, cap)                                        \
 	struct {                                                               \
 		__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);                   \
-		__uint(max_entries, max_entries);                              \
+		__uint(max_entries, cap);                                      \
 		__type(key, __u32);                                            \
 		__type(value, __u32);                                          \
 	} name##_map SEC(".maps")
@@ -188,10 +188,10 @@ static __always_inline __u32 sensor_log2_slot(__u64 v, __u32 max_slots)
 
 #define SENSOR_EVENT_MAP_TYPE BPF_MAP_TYPE_RINGBUF
 
-#define SENSOR_DEFINE_EVENTS(name, max_entries)                                \
+#define SENSOR_DEFINE_EVENTS(name, cap)                                        \
 	struct {                                                               \
 		__uint(type, BPF_MAP_TYPE_RINGBUF);                            \
-		__uint(max_entries, max_entries);                              \
+		__uint(max_entries, cap);                                      \
 	} name##_map SEC(".maps")
 
 #define SENSOR_EMIT_EVENT(ctx, name, data, size)                               \

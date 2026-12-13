@@ -54,7 +54,8 @@ fi
 
 # 头文件位于 internal/probes/bpf（含 vendored libbpf 头与 sensor_bpf.h），
 # 以 <bpf/…> 形式引用，因此 -I 指向其上级目录。
-CFLAGS="-O2 -g -Wall -Wno-unused-parameter -Wno-unknown-warning-option -I.."
+# BPF_CFLAGS_EXTRA 可注入额外编译开关（如 -DSENSOR_USE_PERFBUF 生成 perfbuf 变体）。
+CFLAGS="-O2 -g -Wall -Wno-unused-parameter -Wno-unknown-warning-option -I.. ${BPF_CFLAGS_EXTRA:-}"
 
 # go:generate 会注入 GOPACKAGE（导入路径）；bpf2go 只取其末段包名写入
 # package 子句，手动调用时直接给包名。

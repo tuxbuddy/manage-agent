@@ -95,23 +95,25 @@ func TestPlan_DegradationAndFallback(t *testing.T) {
 			wantTr: []Transport{"", TransportRingbuf, "", TransportRingbuf},
 		},
 		{
-			name: "kernel 5.4 without ringbuf falls back to perfbuf for event probes",
+			name: "kernel without ringbuf disables only the event probes",
 			mutate: func(c []Check) []Check {
 				c[1].OK = false
 				c[1].Detail = "unsupported by this kernel (invalid argument)"
 				return c
 			},
-			btfOK:  true,
-			wantEn: []bool{true, true, true, true},
-			wantTr: []Transport{"", TransportPerfbuf, "", TransportPerfbuf},
+			btfOK:     true,
+			wantEn:    []bool{true, false, true, false},
+			wantTr:    []Transport{"", "", "", ""},
+			wantSub:   "no usable event transport",
+			wantProbe: []string{"blockio_latency", "oom_events"},
 		},
 		{
-			name:   "missing BTF disables only the CO-RE probes",
+			name:   "missing BTF disables only the CO-RE probe",
 			mutate: func(c []Check) []Check { return c }, btfOK: false,
-			wantEn:    []bool{true, false, false, true},
-			wantTr:    []Transport{"", "", "", TransportRingbuf},
+			wantEn:    []bool{true, true, false, true},
+			wantTr:    []Transport{"", TransportRingbuf, "", TransportRingbuf},
 			wantSub:   CheckBTF,
-			wantProbe: []string{"blockio_latency", "tcp_retrans"},
+			wantProbe: []string{"tcp_retrans"},
 		},
 		{
 			name: "seccomp blocks bpf syscall disables all probes with reason",
