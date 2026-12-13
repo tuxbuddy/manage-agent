@@ -2,9 +2,13 @@
 //
 // 实现：perf_event（software cpu-clock，PERF_SAMPLE_IP|TID|CALLCHAIN|CPU）
 // 按可配频率（默认 99Hz，允许 19/49/99）对全机（或指定 PID）采样；调用链
-// 在用户态折叠为 folded-text：内核地址经 /proc/kallsyms 符号化
-// （internal/ksym），用户态地址保持原始偏移（不伪造符号——完整 ELF 符号化
-// 是后续增强，README 诚实说明）。
+// 在用户态折叠为 folded-text：
+//   - 内核地址经 /proc/kallsyms 符号化（internal/ksym）；
+//   - 用户态地址在 -profile-pid 指定目标进程时，于探针启动一次性构建该进程
+//     的 ELF 符号表（.symtab/.dynsym + /proc/<pid>/maps，见 usersym.go），
+//     解析为 func+0xOFF；表不可读（权限 / strip / 非 ELF）则逐帧回退十六进制，
+//     symbolization 字段如实标注，绝不伪造符号；
+//   - 全机采样（-profile-pid=-1）涉及任意进程，用户态帧保持原始十六进制。
 //
 // 严格时限（#16 硬要求）：采样时长默认 60s、硬上限 300s，到期自动关闭全部
 // perf_event fd（无 BPF program/map 残留）；采样丢失（PERF_RECORD_LOST）
@@ -74,6 +78,9 @@ type Probe struct {
 	agentID  string
 
 	ksyms *ksym.Table
+	// usersyms 是目标进程（-profile-pid）的用户态 ELF 符号表；nil = 未启用/
+	// 加载失败（逐帧回退十六进制）。Start 时构建一次，此后只读。
+	usersyms *userSymTable
 
 	mu      sync.Mutex
 	sink    StackSink
@@ -149,6 +156,13 @@ func (p *Probe) Start(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, runDur)
 
+	// 用户态符号表（#16 栈符号化）：只在 -profile-pid 单进程模式下构建，
+	// 启动时一次性完成。读 maps / 解析 ELF 任一失败都不致命——表保持 nil，
+	// foldChain 逐帧回退十六进制并在 symbolization 字段如实标注。
+	if p.pid > 0 {
+		p.usersyms, _ = loadUserSymTable(p.pid)
+	}
+
 	sink, err := newSystemSampler(p.freq, p.pid)
 	if err != nil {
 		cancel()
@@ -191,7 +205,8 @@ func (p *Probe) collect(ctx context.Context, sink StackSink, d time.Duration) ma
 }
 
 // foldChain 把调用链地址序列折叠为一行 folded-text（分号分隔）。
-// 内核地址符号化（sym+off），用户态地址保持十六进制原始形态（不伪造）。
+// 用户态帧先查目标进程 ELF 符号表（func+off），再试内核 kallsyms（sym+off），
+// 都查不到则输出十六进制原始地址（不伪造符号）。
 func (p *Probe) foldChain(ips []uint64) string {
 	if len(ips) == 0 {
 		return "(no stack)"
@@ -199,6 +214,10 @@ func (p *Probe) foldChain(ips []uint64) string {
 	frames := make([]string, 0, len(ips))
 	for _, ip := range ips {
 		if ip == 0 {
+			continue
+		}
+		if sym, ok := p.usersyms.Resolve(ip); ok {
+			frames = append(frames, sym)
 			continue
 		}
 		sym, ok, err := p.ksyms.Resolve(ip)
@@ -248,7 +267,7 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64) {
 		"lost":            sink.LostTotal(),
 		"folded_lines":    len(lines),
 		"truncated_lines": truncatedLines,
-		"symbolization":   "kernel=kallsyms, user=raw-address",
+		"symbolization":   p.usersyms.symbolizationLabel(),
 		"folded":          buf.String(),
 	})
 }
