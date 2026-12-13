@@ -173,3 +173,16 @@ self_update:
   health_check_timeout_sec: 120
   max_boot_attempts: 2        # 超过即判定崩溃循环并自动回滚
   report_to_control_plane: true
+
+# 本地指标面（Prometheus 拉取式 /metrics）。
+# 与 control_plane.enable_metrics（把主机样本推给控制台「整机监控」页）互补：
+# 这一节是运维侧抓取面，供 Prometheus/Grafana 拉取 agent 自身健康（控制面通道、
+# 遥测管道、outbox、命令/运维、插件状态、自助升级）与主机资源（host_*，
+# scrape 时现场读 /proc）。开销纪律：热路径只有原子计数与直方图 Observe；
+# 快照类指标仅在 scrape 时取数（平时零成本）；label 全部为有界枚举。
+# 缺省仅监听回环、bind 失败只降级为日志，不影响 agent 主职责。
+metrics:
+  enabled: true              # 总开关（缺省 true）
+  listen: "127.0.0.1:19714"  # 仅回环；改成 0.0.0.0 会把指标面暴露到网络，需自行防护
+  path: "/metrics"           # 抓取路径
+  host: true                 # scrape 现场读 /proc 输出 host_* 主机资源指标

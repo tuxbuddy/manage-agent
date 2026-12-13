@@ -76,6 +76,10 @@ eBPF Sensor（#1）产出三类价值与体量不同的数据。此前全量走�
 1. artifacts 走的是「spool + 小消息补发」的保底形态；「落盘为文件制品 +
    上报元数据引用 + 按需分片上传」需要 manage-service 提供制品登记 API
    （对应 tuxbuddy/manage-service#8 的下游配套），当前未实现。
-2. `Stats()` 目前是查询方法，尚未接入任何 HTTP 状态端点（接线在
-   `cmd/manage-agent`，不在本次文件边界内）；运维可先通过日志观察。
-3. 上传时延只提供平均值，无分位数直方图。
+2. ~~`Stats()` 尚未接入 HTTP 状态端点~~ **已落地**：`Stats()` 与队列深度
+   经 `metrics.SetTelemetrySource` 接入本地 Prometheus 抓取面
+   `GET /metrics`（缺省 `127.0.0.1:19714`），见 [metrics.md](metrics.md)；
+   控制台侧另有 `agent_telemetry_*` 扁平样本随 `enable_metrics` 推送。
+3. ~~上传时延只有平均值~~ **已落地**：新增
+   `manage_agent_telemetry_upload_duration_seconds{tier}` 直方图
+   （`ObserveTelemetryUpload`），`AvgUploadMillis` 保留兼容。

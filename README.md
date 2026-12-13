@@ -84,7 +84,9 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 
 ## 端口与接口
 
-`manage-agent` **不监听任何对外端口**——它只作为客户端发起一条到 `gateway:8989` 的长连接。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
+`manage-agent` 不主动对外提供服务——它只作为客户端发起一条到 `gateway:8989` 的长连接（HTTP 控制面模式则只出站访问 `control_plane.base_url`）。
+
+唯一本地监听是**指标面** `metrics.listen`（缺省 `127.0.0.1:19714`）：只读的 Prometheus `/metrics` 端点，暴露 agent 自身健康与主机资源指标，见 [docs/metrics.md](docs/metrics.md)。设 `metrics.enabled: false` 可完全关闭，恢复零监听。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
 
 ## 目录结构
 

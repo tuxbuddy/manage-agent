@@ -1,0 +1,220 @@
+# manage-agent 指标面（/metrics）
+
+agent 的可观测指标分两层，互为补充：
+
+| 层 | 形态 | 面向 | 开关 |
+| --- | --- | --- | --- |
+| **本地抓取面** | `GET /metrics`（Prometheus text，缺省 `127.0.0.1:19714`） | 运维侧 Prometheus/Grafana | `metrics.enabled`（缺省 true） |
+| **控制台推送面** | `POST /api/v1/agents/{id}/metrics`（既有 ingest 链路） | 产品控制台「整机监控」页 | `control_plane.enable_metrics`（缺省 false） |
+
+两层共用同一份取数实现：主机样本来自 `internal/httpreport` 的 `/proc` 采集，
+agent 自身健康（`agent_*`）来自 `internal/metrics.SelfSamples()`。控制台链路
+已有存储（`metric_samples`，保留 720h）与页面（`/manage/monitoring`），
+推送面新增的 `agent_*` 样本会直接出现在该页的指标名列表中，**无需服务端改造**。
+
+设计参考华佗（huatuo）的三原则：**拉取式采集、事件驱动、有界基数**；
+命名与标签风格对齐本套件 manage-service 的 `oekit/metrics` 门面。
+
+## 快速开始
+
+```bash
+# 本机查看
+curl -s localhost:19714/metrics | grep manage_agent_
+
+# Prometheus 抓取（scrape_configs）
+- job_name: manage-agent
+  scrape_interval: 30s          # agent 侧指标变化不快，30s 足够，开销减半
+  static_configs:
+    - targets: ['node1:19714', 'node2:19714']   # 需把 listen 放开到网卡地址
+```
+
+> 端点缺省只绑 `127.0.0.1`：宿主机上 Prometheus走本机抓取无需改动；
+> 跨机抓取时把 `metrics.listen` 改成网卡地址（如 `0.0.0.0:19714`）并用
+> 防火墙/安全组限制来源。端点只读、只含指标，无敏感数据，但仍是攻击面，
+> 不建议无防护地暴露到公网。
+
+Grafana 面板：导入 [dashboards/manage-agent.json](dashboards/manage-agent.json)
+（Overview / 控制面 / 遥测管道 / 命令与运维 / 主机资源 / 插件 六个分区）。
+
+## 指标清单
+
+命名前缀一律 `manage_agent_`；`*_total` 为累计量（counter），其余为瞬时量（gauge）。
+直方图统一 `_seconds` 后缀。
+
+### 进程与构建
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `version_info` | gauge | `version` | agent 版本，值恒为 1 |
+| `agent_uptime_seconds` | gauge | – | 进程运行时长 |
+| `agent_goroutines` | gauge | – | goroutine 数 |
+| `agent_mem_used_bytes` | gauge | – | 进程 RSS（读 `/proc/self/statm`，无 STW） |
+| `agent_cpu_percent` | gauge | – | 进程 CPU%（`/proc/self/stat` 差分，相对单核） |
+| `go_*` / `process_*` / `app_build_info` / `start_time_seconds` | – | – | oekit 门面内置（Go 运行时、进程、构建信息） |
+
+### 控制面通道
+
+`Client.call` 单点观测，全部出站控制面请求（含心跳/注册/命令/ops/清单/插件数据/物料）。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `control_plane_requests_total` | counter | `op`, `result` | 请求累计次数 |
+| `control_plane_request_duration_seconds` | histogram | `op` | 请求耗时（桶上界 5ms…30s） |
+
+`op` 为有界枚举：`register / heartbeat / repository_configs / repository_ack /
+plugin_data / command_poll / command_result / ops_poll / ops_result / inventory /
+metrics_push / artifact_download / artifact_upload / other`（新增端点必须先在
+`metrics.CPOp` 登记，未登记一律折叠 `other`）；`result ∈ {success, error}`。
+
+### 遥测管道（插件数据分级上报）
+
+拉取式：仅 scrape 时读 `PluginReporter.Stats()` 快照，平时零成本。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `telemetry_dropped_total` | counter | `tier`, `reason` | 丢弃条数（metrics=丢最旧；events/artifacts=落盘失败才丢） |
+| `telemetry_spooled_total` | counter | `tier`, `reason` | 溢出/上传失败落盘条数 |
+| `telemetry_replayed_total` | counter | `tier`, `result` | spool 补发结果 |
+| `telemetry_upload_failures_total` | counter | `tier` | 上传失败尝试次数 |
+| `telemetry_upload_duration_seconds` | histogram | `tier` | 单条上传耗时（含预算内重试） |
+| `telemetry_queue_depth` | gauge | `tier` | 内存队列深度（metrics/events/artifacts = 256/512/64） |
+| `telemetry_spool_items` / `telemetry_spool_bytes` | gauge | – | 磁盘积压深度与字节数 |
+
+`tier ∈ {metrics, events, artifacts}`；`reason ∈ {queue_overflow, upload_failed,
+spool_write_failed}`。
+
+### 结果 Outbox
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `outbox_entries` | gauge | `state` | 条目数（`pending/acked/exhausted`；scrape 时跑一次 SQLite 计数） |
+| `outbox_replay_total` | counter | `result` | 补发循环投递结果 |
+
+### 命令与运维
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `commands_total` | counter | `result` | 命令结果（执行/超时/策略拒绝都汇入 deliver 单点） |
+| `command_duration_seconds` | histogram | – | 执行耗时（被拒绝的任务不计入） |
+| `commands_running` | gauge | – | 正在执行的命令数 |
+| `command_queue_depth` | gauge | – | 待执行队列深度（`execute_commands` 关闭时系列缺席） |
+| `ops_tasks_total` | counter | `result` | 运维任务结果 |
+| `ops_task_duration_seconds` | histogram | – | 运维耗时（桶上界 1800s） |
+
+`result` 经 `StatusResult` 归一：`success / failed / timeout / denied / unknown /
+other`（未知状态折叠 `other`，基数不外溢）。
+
+### 上报循环自监控
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `metrics_push_total` | counter | `result` | 主机+自样本上报控制面的结果 |
+| `metrics_push_pending` | gauge | – | 上传失败暂存、待下轮合并重传的样本数 |
+| `inventory_uploads_total` | counter | `result` | 清单上报尝试 |
+| `inventory_collection_duration_seconds` | histogram | – | 单轮采集+上报耗时（含 rpm -qa） |
+| `inventory_last_success_timestamp_seconds` | gauge | – | 最近成功时间（告警用） |
+
+### 自助升级
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `selfupdate_rounds_total` | counter | `result` | 轮询轮次（`ok/error`） |
+| `selfupdate_updates_total` | counter | – | 二进制替换成功次数（待 supervisor 重启） |
+
+### 插件（拉取式，条目数 = 已配置插件数）
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `plugin_enabled` | gauge | `plugin` | 是否启用 |
+| `plugin_state` | gauge | `plugin`, `state` | 状态 one-hot：`idle/running/backoff/crashloop/failed/disabled/other` |
+| `plugin_restarts_total` | counter | `plugin` | 守护重启累计 |
+| `plugin_last_run_timestamp_seconds` | gauge | `plugin` | 最近执行时间；0=从未执行 |
+
+### 主机资源（`metrics.host: true`，scrape 时读 /proc）
+
+与控制台上报同源不同实例；单位已规范化（KB → bytes），累计量用 counter：
+
+`host_cpu_usage_percent`、`host_load1/5/15`、`host_mem_total_bytes`、
+`host_mem_used_bytes`、`host_mem_usage_percent`、`host_disk_total_bytes`、
+`host_disk_used_bytes`、`host_disk_usage_percent`、`host_net_rx_bytes_total`、
+`host_net_tx_bytes_total`、`host_cpu_count`。
+
+### 旧 TCP 模式（legacy）
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `legacy_small_data_total` | counter | `event` | 小数据上报器：`sent/ack_success/ack_fail/retry/drop/queue_drop` |
+| `legacy_small_data_queue_depth` | gauge | – | 待发队列深度 |
+| `legacy_large_data_total` | counter | `event` | 大数据会话：`session_started/finished/failed`、`oversize_dropped`、`frames_resent`、`restart_received` |
+
+> 计数随连接代际（epoch）重置，Prometheus 按 counter reset 语义正常处理。
+
+## 性能与开销设计
+
+对齐华佗「eBPF 开销 <1%」的思路，agent 侧按数据温度分三档：
+
+1. **热路径（事件式）**：控制面请求、命令/运维结果、遥测上传——只做
+   Counter 原子自增与 Histogram `Observe`，无锁竞争面、无新增 goroutine、
+   无每事件分配。按 agent 实际负载（控制面请求 ≤ 数次/秒）估算，CPU 占用
+   为微秒级/秒，可忽略。
+2. **冷路径（拉取式）**：遥测快照、outbox（SQLite 计数）、插件状态、队列
+   深度、主机 /proc——**仅在 scrape 时执行**，平时零成本。单轮全量 Collect
+   实测远低于 1ms（`TestCollectorsAreCheap` 护栏：100 轮 < 2s 即失败）。
+   30s 抓取间隔下，指标面自身开销 < 0.01% CPU。
+3. **推送面（60s 周期）**：`agent_*` 自样本复用既有 `enable_metrics` 上传
+   循环，每轮多 4~8 个样本（进程 RSS/CPU/uptime + 管道自监控），相对既有
+   主机样本（12 个）增幅 <60%，对 `maxBatch=5000` 的服务端上限无感。
+
+**基数预算**：静态枚举全部收敛（op 14、result 6、tier 3、state 7、event 12、
+插件名 = 配置条目数）。单实例系列数 ≈ 250 + 9×插件数，与实例规模线性但
+常数极小；**pid、路径、任务 id、错误串一律不进指标**（这些维度走日志与
+事件遥测）。
+
+**资源上限**：无后台采集协程（复用既有循环）；scrape 分配为文本渲染量级
+（KB 级）；端点 `ReadHeaderTimeout=5s` 防慢速占用；bind 失败、/proc 缺失、
+非 Linux 均为显式降级（缺系列或 0 值），不影响 agent 主职责。
+
+**与华佗的差异**：华佗在内核侧（eBPF map）做聚合以服务海量节点；agent 的
+指标是进程自身状态，聚合发生在 Prometheus 服务端，因此本地只保留「计数 +
+快照」两种形态，不做本地降采样。
+
+## 告警示例
+
+```yaml
+- alert: AgentHeartbeatStalled
+  expr: increase(manage_agent_control_plane_requests_total{op="heartbeat",result="success"}[10m]) == 0
+  for: 5m
+  labels: {severity: warning}
+  annotations:
+    summary: "agent {{ $labels.instance }} 心跳 10 分钟无成功"
+
+- alert: AgentTelemetryDropping
+  expr: increase(manage_agent_tlemetry_dropped_total[15m]) > 0
+  labels: {severity: warning}
+  annotations: {summary: "遥测丢弃 tier={{ $labels.tier }} reason={{ $labels.reason }}"}
+
+- alert: AgentOutboxBacklog
+  expr: manage_agent_outbox_entries{state="pending"} > 100
+  for: 10m
+  labels: {severity: warning}
+
+- alert: AgentSelfUpdateFailing
+  expr: increase(manage_agent_selfupdate_rounds_total{result="error"}[2h]) >= 3
+  labels: {severity: warning}
+
+- alert: AgentPluginCrashloop
+  expr: manage_agent_plugin_state{state="crashloop"} == 1
+  labels: {severity: critical}
+```
+
+## 已知边界（如实声明）
+
+1. `agent_mem_used_bytes` / `agent_cpu_percent` 依赖 `/proc/self`（Linux）；
+   非 Linux 环境只有 goroutines/uptime，控制台推送同理。
+2. `outbox_entries` scrape 时执行 SQLite `COUNT`：outbox 有上限（10000 条）
+   成本可忽略；未开启 `execute_commands/enable_ops` 时 outbox 不创建，系列缺席。
+3. 遥测/命令队列等 source 随对应功能启动才注册——**系列缺席 = 功能未启用**，
+   不是 0。Grafana 面板对缺席已做 `or vector(0)` 兼容。
+4. 控制台推送的 `agent_*` 为扁平样本（无标签维度），细节以本页面抓取面为准。
+5. ebpf-sensor / os-monitor 插件自身的观测数据走遥测管道（events/artifacts
+   级）上控制面，不进本指标面——它们是独立进程，经 Unix socket 汇入。
