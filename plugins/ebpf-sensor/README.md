@@ -6,11 +6,162 @@
 
 ## 当前进度
 
+机器可读进度块（单一真相源 = 探针注册表，`scripts/reconcile-readme.sh` 渲染，CI 对账判漂移）：
+
+```progress-json
+{
+  "schema": "ebpf-sensor-progress/v1",
+  "probes": [
+    {
+      "name": "sched_runqlat",
+      "issue": 10,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "blockio_latency",
+      "issue": 11,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": [
+        "ringbuf"
+      ]
+    },
+    {
+      "name": "tcp_retrans",
+      "issue": 12,
+      "needs_btf": true,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "oom_events",
+      "issue": 13,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": [
+        "ringbuf"
+      ]
+    },
+    {
+      "name": "reclaim_skbdrop",
+      "issue": 22,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "vfs_pagefault",
+      "issue": 21,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "irq_wakeup",
+      "issue": 23,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "offcpu",
+      "issue": 16,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": []
+    },
+    {
+      "name": "profile_oncpu",
+      "issue": 16,
+      "needs_btf": false,
+      "transports": [],
+      "perf_event_only": true
+    },
+    {
+      "name": "fs_ext4",
+      "issue": 44,
+      "needs_btf": false,
+      "needs_prog": "prog_tracepoint",
+      "transports": [
+        "ringbuf"
+      ]
+    }
+  ],
+  "shared_features": [
+    "bpf_syscall",
+    "btf_core",
+    "tracepoint",
+    "kprobe",
+    "ringbuf",
+    "perfbuf",
+    "fentry",
+    "tracefs"
+  ],
+  "capability_checks": [
+    "btf",
+    "bpf_syscall",
+    "map_ringbuf",
+    "map_perfbuf",
+    "prog_tracepoint",
+    "prog_kprobe",
+    "fentry",
+    "tracefs"
+  ],
+  "platform": [
+    {
+      "issue": 7,
+      "title": "常驻 Daemon 插件生命周期",
+      "status": "done",
+      "evidence": "internal/plugin/daemon.go"
+    },
+    {
+      "issue": 8,
+      "title": "遥测管道分级与批量上报",
+      "status": "done",
+      "evidence": "internal/httpreport/telemetry.go"
+    },
+    {
+      "issue": 9,
+      "title": "内核能力探测（Capability Detector）",
+      "status": "done",
+      "evidence": "plugins/ebpf-sensor/internal/features/detector.go"
+    },
+    {
+      "issue": 14,
+      "title": "BPF 资源预算 / TTL / 资源隔离",
+      "status": "done",
+      "evidence": "plugins/ebpf-sensor/internal/budget/budget.go"
+    },
+    {
+      "issue": 15,
+      "title": "容器 / CRI / K8s 元数据富化",
+      "status": "done",
+      "evidence": "plugins/ebpf-sensor/internal/cri/resolver.go"
+    },
+    {
+      "issue": 16,
+      "title": "On-CPU 火焰图 / Off-CPU",
+      "status": "done",
+      "evidence": "plugins/ebpf-sensor/internal/probes/profile/profile.go"
+    },
+    {
+      "issue": 20,
+      "title": "共享特性位对齐与宿主侧探针租约",
+      "status": "done",
+      "evidence": "plugins/ebpf-sensor/internal/lease/lease.go"
+    }
+  ]
+}
+```
+
 - [x] **#9 内核能力探测（Capability Detector）与探针降级决策**：实际试调用 `bpf(2)` 创建 map / 加载最小 tracepoint/kprobe 程序，检查 `/sys/kernel/btf/vmlinux`，输出结构化报告与每个探针的 `valid` / `unsupported` 决策。
 - [x] **#10 CPU 调度延迟探针（sched_runqlat）**：`sched_wakeup(+new)` + `sched_switch` 内核侧 log2 直方图聚合、进程级 Top-K（LRU）、上下文切换速率（自愿/被抢占）、CPU 迁移；无 BTF 依赖（经典 tracepoint + 手工 ctx 结构，4.x+ 可运行）；`sched_wakeup_new` / `sched_migrate_task` 缺失自动降级；runq_start 孤儿 TTL 清扫。
 - [x] **#11 块设备 IO 探针（blockio.latency）**：`block_rq_issue/complete` 经典 tracepoint（4.19–6.6 布局一致，无 BTF 依赖）；(dev,sector) 配对 + 孤儿 TTL 清扫；每设备延迟直方图与读/写吞吐；慢 IO 事件（默认 100ms 阈值可配，每设备令牌桶限速）；配对丢失/rq_full/丢弃计数可观测。
 - [x] **#12 TCP 网络探针（net.tcp_retrans）**：tp_btf + CO-RE（BTF，内核 ≥5.5）；重传计数 + 目的网段前缀桶（v4 /24、v6 /48，LRU 1024）；建连延迟/超时（SYN_SENT→ESTABLISHED）；RTT 采样内核 `srtt_us`；RST 五元组快照（LRU 64 + 去重限速）；不读取任何 payload。
 - [x] **#13 OOM 与进程生命周期探针（memory.oom）**：`oom/mark_victim`（经典，4.19+）逐条上报 OOM（value=1，pid/触发者/cgroup 标签，victim 元数据经 /proc 短 TTL 缓存补全并如实标注）；`tp_btf/sched_process_exit` 异常退出（信号/退出码）逐条上报、正常退出仅计数（BTF 缺失自动降级为仅计数）；fork 仅聚合计数降噪。
+- [x] **#44 块设备错误与文件系统错误探针（blockio.error / fs_ext4）**：`blockio` 探针补块层错误事件——按设备聚合（rd/wr 错误计数）、错误 sector 1MiB 桶聚合（同一 LBA 区间反复出错 = 盘体劣化确定性信号）、有界热桶采样明细与每设备令牌桶限速（出现即告警语义，不按窗口归一化）；新增 `fs_ext4` 探针（`ext4:ext4_error` 经典 tracepoint，4.19–6.12 布局核对一致，无 BTF 依赖）+ `/sys/fs/ext4/<dev>/errors_count` sysfs 交叉验证，错误明细走 ringbuf（<5.8 内核降级 unsupported）。**契约边界（诚实）**：`blockio.error` 已进共享事件命名表；`fs.*` kind 尚未进 bpf-event/v1 共享表，按本地记录输出（与 offcpu.stats 同通道），kind 扩展待契约侧流程。SMART 采集为非 eBPF 能力，由仓内 `disk-health` 插件承担（用户态 smartctl/nvme-cli + kmsg 兜底）。
 - [x] **#22 直接内存回收 + 内核丢包位置探针（reclaim_skbdrop）**：`vmscan:mm_vmscan_direct_reclaim_begin/end` 按 pid（线程级）配对，延迟 log2 直方图（µs）+ 进程 Top-K（LRU 4096），begin/end 均不读 tracepoint 专有字段（4.19→6.x 布局漂移免疫），孤儿 begin 用户态 TTL 清扫；`skb:kfree_skb` 内核 ≥5.17 读 reason 枚举（数值→名称由用户态从 tracefs format 的 `__print_symbolic` 表按内核版本锚定提取，表不可得时如实输出十进制码；<5.17 降级为调用点地址经 `/proc/kallsyms` 符号化，失败输出十六进制原始地址 + `unresolved` 标注，绝不伪造名称）；设备维度（(reason, ifindex) 交叉聚合、接口名经 /sys/class/net 解析）依赖 BTF，缺失自动改挂无设备程序；全部聚合内核侧完成（reason 128 / site 256 / dev 256 条目有界，超限计数可观测）。
 - [x] **#21 文件系统与页缓存探针（vfs_pagefault）**：`syscalls:sys_enter/exit_{read,write,fsync}` 配对（必备，缺失 unsupported）产出 vfs.read/write/fsync µs 直方图与字节数；openat/openat2/fdatasync 可选（缺失自动降级，openat2 <5.6 仅降该子路径）；慢 fsync 阈值计数（默认 100ms，`-slow-fsync-threshold` 可配）；`memory.major_fault` 首选 `exceptions:page_fault_user`（x86，挂载前解析 tracefs format 核对 error_code 偏移=24），缺失/非 x86 回退 `/proc/vmstat pgmajfault` 窗口差值（系统级、事件带 degraded 标注）。**隐私边界**：不读 fd、不采集文件路径，仅按进程（tgid/comm，LRU 4096）与全局聚合；文件系统类型/挂载点维度需 fd→file 解析，本版本不实现。
 - [x] **#23 中断/软中断/唤醒延迟探针（irq_wakeup）**：`irq:irq_handler_entry/exit` 与 `irq:softirq_entry/exit` 按槽位（IRQ 号/vec 号）独立配对（嵌套不串扰），时延 >1s 钳制并计 truncated（无负延迟离群）；设备名经 `/proc/interrupts` 用户态映射（不可见时保留 IRQ 编号，绝不编造）；softirq vec→HI/TIMER/NET_TX/NET_RX/BLOCK/IRQ_POLL/TASKLET/SCHED/HRTIMER/RCU（内核稳定 ABI），超表输出 vec<N>；`sched.wakeup_latency` 仅统计**跨核唤醒**子集（target_cpu ≠ 唤醒 CPU 的远程入队路径，与 #10 runqlat 互补，同核唤醒计 local_wakeups）；`sched.migrations` 经 `sched_migrate_task`（可选挂载点，缺失降级）；全部内核侧聚合（IRQ 256/vec 32/进程 LRU 4096 有界），不逐条上报高频中断事件。
@@ -20,8 +171,8 @@
 - [x] **#16（部分）On-CPU 火焰图 / Off-CPU（按需深度诊断）**：
   - **profile_oncpu（On-CPU）**：perf_event cpu-clock 采样（频率白名单 19/49/99Hz，`-profile-freq`；全机或 `-profile-pid`；PERF_SAMPLE_IP|TID|CALLCHAIN|CPU，每 CPU mmap 环 + poll 排空）；调用链用户态折叠为 folded-text：内核帧经 `/proc/kallsyms` 符号化（internal/ksym）；`-profile-pid` 单进程模式在探针启动时一次性解析目标进程 `/proc/<pid>/maps` + ELF `.symtab`/`.dynsym`（`debug/elf`，符号 vaddr 经 PT_LOAD 段换算成文件偏移，PIE/ASLR 下天然正确），用户态帧输出 `func+0xOFF`；maps 或 ELF 任一读不到（权限、被 strip、非 ELF、文件已删）即整体回退、逐帧输出十六进制，`symbolization` 字段如实标注 `user=elf-symtab` / `user=raw-address`，绝不伪造符号；全机采样（`-profile-pid=-1`）涉及任意进程，用户态帧仍为原始十六进制；产物经 emit 通道 `profile.artifact` 上传（上限 1MiB/4096 行，`truncated_lines` 如实计数）；samples/lost/实际时长/cpus 一并上报；**强制时限**：默认 60s、硬上限 300s（`MaxDuration` 不可放宽），到期自动关闭全部 fd（perf_event 无内核对象残留）；采样丢失（PERF_RECORD_LOST + 用户态丢弃）计数可观测；非 Linux / 权限不足（perf_event_paranoid）时探针 failed + 结构化原因。**未落地**：pprof 输出格式、全机采样的按 PID 用户态符号化、按 cgroup 过滤、bpf-event/v1 profile kind（走 #19 流程）。
   - **offcpu（Off-CPU）**：`sched:sched_switch` 配对——`prev_state != 0`（真切出：锁等待/IO 等待/内存回收等待）记切出时刻、切回算时长；被抢占不计（排队延迟归 #10 runqlat）；阈值以下样本零成本（默认 10ms，`-offcpu-threshold`）；全局 ns 直方图 + 进程 Top-K（LRU 4096）+ 孤儿切出 TTL 清扫。**输出边界（诚实）**：bpf-event/v1 尚无 offcpu kind（走 #19 流程），仅 `offcpu.stats` / `offcpu.top` 本地记录，不伪造契约事件；**未落地**：内核阻塞栈（需 BTF + stack trace，等待原因区分）。
-- [ ] #7 常驻 Daemon 插件生命周期
-- [ ] #8 遥测管道分级与批量上报
+- [x] **#7 常驻 Daemon 插件生命周期（agent 侧已落地，本插件按 `mode: daemon` 接入）**：管理端 `internal/plugin` 支持 `mode: daemon`（不参与 cron 周期拉起）、`Start → Supervise → Stop` 守护循环、崩溃指数退避自动重启（1s 起步 / 60s 封顶 / 稳定 60s 归零）与 10 分钟窗口 5 次熔断（`crashloop`）、`SIGTERM → shutdown_grace_sec` 优雅停机（超时才 SIGKILL，发信号前先做 /proc/<pid>/exe 身份核验）。生命周期契约见仓根 `docs/plugin-daemon-lifecycle.md`；`ebpf_sensor.yml` 当前仍为 cron + `-doctor` 形态，切 `mode: daemon` 常驻探针模式待部署侧配置升级。
+- [x] **#8 遥测管道分级与批量上报（agent 侧已落地）**：管理端 `internal/httpreport` 按 `DataType` 分流 metrics / events / artifacts 三级通道（独立队列与上传预算，大指标批次不再阻塞关键事件），events/artifacts 溢出落盘 spool（原子写、FIFO、容量配额、重启后补发、原始时间戳不丢），自监控 `dropped_total{data_type,reason}` / spool 积压 / 补发计数；SDK 侧长连接复用 + `PushMetricsDataBatch` 批量分帧（>200 KiB）。管道契约见仓根 `docs/telemetry-pipeline.md`。本插件 `-probe` 输出的 bpf-event/v1 JSON Lines 与传感器本地记录经 stdout 进入该管道（`internal/emit` 过渡通道，见该包注释）。
 - [x] **#14 BPF 资源预算 / TTL / 资源隔离（部分）**：`-map-budget`（默认 32MiB）sensor 级 map 内存预算——每个探针在加载前以未加载的 CollectionSpec 逐 map 估算（per-CPU 按 CPU 数放大，公式见 `internal/budget`），超限探针拒绝加载并输出结构化 `budget.status {phase: overload}` + `probe.status {phase: skipped}`；启动时尝试提升 `RLIMIT_MEMLOCK` 至无穷（≤5.10 内核需要；≥5.11 由 CAP_BPF 管理），结果如实记录 `budget.status`；TTL 看门狗已随 `probes.Run` 落地（`-ttl` 到期自动卸载，逐探针独立计时）；进程级隔离 = 独立插件子进程（SIGKILL 时内核自动回收其全部 BPF program/map）。**未落地**：开销自观测（bpf_prog run time / RSS 周期采集）与 cgroup 自动自纳管（见下）。
 
 ### cgroup 隔离说明（#14）
@@ -67,7 +218,9 @@ CGO_ENABLED=0 go build -o /tmp/ebpf_sensor ./cmd/sensor
 | `map_perfbuf` | 支持 `BPF_MAP_TYPE_PERF_EVENT_ARRAY` | 内核过老或配置裁剪 |
 | `prog_tracepoint` | 最小 `TRACEPOINT` 程序通过 verifier | 权限不足或 verifier/LSM 拒绝 |
 | `prog_kprobe` | 最小 `KPROBE` 程序通过 verifier | 权限不足或内核未启用 kprobe |
+| `fentry` | 解析 vmlinux BTF 中候选函数后试加载最小 `BPF_PROG_TYPE_TRACING`（fentry）程序 | 缺少内核 BTF 或内核 < 5.5，或权限不足 |
+| `tracefs` | tracefs 已挂载且 `events/` 目录可读 | tracefs 未挂载（容器/锁内核常见），tracepoint 探针不可用 |
 
 ## 默认部署策略
 
-`ebpf_sensor.yml` 默认 `enable: false`、`run_on_boot: false`。在 #7（常驻 Daemon 生命周期）与 #8（分级遥测管道）落地前，不默认随 agent 启动；可通过 `-doctor` 在目标节点先行验证能力矩阵。
+`ebpf_sensor.yml` 默认 `enable: false`、`run_on_boot: false`：#7（常驻 Daemon 生命周期）与 #8（分级遥测管道）均已落地（见上），默认禁用是**部署策略选择**（内核探针需显式评估节点权限与资源预算），不是能力缺失；可通过 `-doctor` 在目标节点先行验证能力矩阵，再按需开启。
