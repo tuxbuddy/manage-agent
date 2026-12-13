@@ -20,6 +20,26 @@ type Config struct {
 	PluginsConfDir    string             `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
 	ControlPlane      ControlPlaneConfig `yaml:"control_plane" json:"control_plane"`
 	SelfUpdate        SelfUpdateConfig   `yaml:"self_update" json:"self_update"`
+	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
+}
+
+// MetricsConfig 控制 agent 本地指标面（Prometheus 拉取式 /metrics）。
+//
+// 与 control_plane.enable_metrics（把主机样本推给控制台「整机监控」页）
+// 互补：本节是运维侧抓取面，供 Prometheus/Grafana 拉取 agent 自身健康与
+// 主机资源。缺省开启且仅监听回环——agent 依旧不暴露对外端口；bind 失败
+// 只降级为日志，不影响主职责。
+type MetricsConfig struct {
+	// Enabled 总开关；缺省 true。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// Listen 是抓取端点监听地址；缺省 127.0.0.1:19714。
+	// 改成 0.0.0.0 会把指标面暴露到网络，需自行确保防火墙/鉴权。
+	Listen string `yaml:"listen" json:"listen"`
+	// Path 是抓取路径；缺省 /metrics。
+	Path string `yaml:"path" json:"path"`
+	// Host 为 true 时 scrape 现场读 /proc 输出主机资源指标
+	// （host_*）；关闭后仅保留 agent 自身指标。缺省 true。
+	Host bool `yaml:"host" json:"host"`
 }
 
 // PolicyConfig 是节点本地策略（manage-agent#29）。
@@ -320,6 +340,13 @@ func DefaultConfig() *Config {
 			MinFreeMB:             200,
 			HealthCheckTimeoutSec: 120,
 			MaxBootAttempts:       2,
+		},
+		Metrics: MetricsConfig{
+			// 本地抓取面默认开、仅回环：观测开箱即用，且不增加对外暴露面。
+			Enabled: true,
+			Listen:  "127.0.0.1:19714",
+			Path:    "/metrics",
+			Host:    true,
 		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们
