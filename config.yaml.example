@@ -95,6 +95,16 @@ control_plane:
   command_workers: 2
   command_work_dir: ""
   command_max_output_bytes: 262144
+  # 命令 chroot 根（k8s DaemonSet 常填 /host）：非空即进入特权执行面
+  # （issue #5）。命令行按 token 与白名单匹配——内置只读诊断集合
+  # （df/free/uptime/dmesg/tail|cat /var/log/journalctl/ps/systemctl 只读
+  # 子命令/ip/ss 等）+ command_host_allow 扩展，command_host_deny 优先
+  # 拒绝；含 ; | & $ > < ( ) 等 shell 元字符的命令一律拒绝，未命中白名单
+  # 的命令以 denied 回执（不执行）。生产 k8s 部署不要默认 privileged: true，
+  # 采集类插件用 run_as_uid/run_as_gid 降权运行。
+  command_host_root: ""
+  command_host_allow: []
+  command_host_deny: []
   # 命令/运维结果本地持久化 Outbox（issue #3）：
   # 结果先落 <data_dir>/report_outbox.db（SQLite WAL）再回传；回传成功标记
   # acked；断线/重启后由补发循环按指数退避重投，按 (task_id, attempt,
@@ -126,6 +136,13 @@ control_plane:
   allow_plugin_management: false
   # 插件数据 Unix socket（与插件 SDK 默认路径一致）；HTTP 模式下由 agent 监听
   plugin_socket: "/opt/manage-agent/var/chan.sock"
+  # 插件遥测分级管道（issue #8）：插件载荷按 PluginData.DataType 分级——
+  #   metrics（指标）内存有界队列，溢出丢最旧并计数；
+  #   events（内核事件/OOM 等）与 artifacts（火焰图/透传字节流）溢出或
+  #   上传失败时落盘 spool，控制面恢复后按优先级补发（events 先于
+  #   artifacts），原始时间戳随载荷保留。
+  telemetry_spool_dir: ""         # 缺省 <data_dir>/telemetry/spool
+  telemetry_spool_max_mb: 256     # spool 容量上限；超限按层级淘汰最旧
   # 指标 / 清单
   enable_metrics: false
   metrics_interval_sec: 60

@@ -9,13 +9,38 @@ import (
 )
 
 const (
-	// pluginQueueDepth 是待上传插件数据的队列深度；溢出时丢最旧保最新。
+	// pluginQueueDepth 是 metrics 级内存队列深度；溢出时丢最旧保最新
+	// （指标可聚合，新值更有价值）并计数。
 	pluginQueueDepth = 256
-	// pluginUploadDeadline 是单条消息的总上传时间预算（含重试），
-	// 避免控制面不可用时单条消息长时间占住上传循环。
-	pluginUploadDeadline = 30 * time.Second
-	pluginUploadAttempts = 3
+	// eventQueueDepth 是 events 级内存队列深度；溢出落盘 spool，不丢。
+	eventQueueDepth = 512
+	// artifactQueueDepth 是 artifacts 级内存队列深度；溢出落盘 spool。
+	artifactQueueDepth = 64
 )
+
+// defaultUploadDeadline / defaultUploadAttempts 是单条消息的总上传时间
+// 预算与尝试次数（避免控制面不可用时单条消息长时间占住上传循环）；
+// 可通过 TelemetryOptions 按实例覆盖。
+const (
+	defaultUploadDeadline = 30 * time.Second
+	defaultUploadAttempts = 3
+)
+
+// telemetryReplayInterval 是 spool 补发循环的周期。抽成变量便于测试注入
+// 短周期（生产缺省 5s）。
+var telemetryReplayInterval = 5 * time.Second
+
+// TelemetryOptions 是插件遥测管道的可选参数（issue #8）。
+// SpoolDir 为空时不启用磁盘 spool：events/artifacts 退化为有界内存队列
+// （溢出按丢弃计数）。生产接线应传入 <data_dir>/telemetry/spool。
+type TelemetryOptions struct {
+	SpoolDir      string
+	SpoolMaxBytes int64 // <=0 取 defaultSpoolMaxBytes
+	// UploadDeadline 是单条消息的总上传时间预算（含重试）；<=0 取默认 30s。
+	UploadDeadline time.Duration
+	// UploadAttempts 是预算内的尝试次数；<=0 取默认 3。
+	UploadAttempts int
+}
 
 // pendingReport 是队列中的一条插件数据。
 type pendingReport struct {
@@ -23,95 +48,218 @@ type pendingReport struct {
 	taskID uint64
 }
 
-// PluginReporter 把 Unix socket 收到的插件原始数据转发到 manage-service。
+// PluginReporter 把 Unix socket 收到的插件原始数据分级转发到 manage-service。
 // 与 TCP 模式的 data.Reporter 接口保持一致，便于 datachan.Server 复用。
 //
-// 上传异步化：Report 只入队立即返回，socket 读取循环不再被网络重试阻塞；
-// 队列有界（满时丢最旧），控制面长时间不可用不会撑大内存，也不会
-// 让插件因背压卡死（此前同步重试最多阻塞 socket 读取约 96s）。
+// 上传异步化：Report 按 DataType 分级入队立即返回（metrics/events/
+// artifacts 三级通道，各自独立 goroutine 与超时预算，大指标批次不再
+// 阻塞关键事件）；metrics 有界丢最旧并计数，events/artifacts 溢出或
+// 上传失败落盘 spool、控制面恢复后按优先级补发，原始时间戳不丢失。
 type PluginReporter struct {
 	client  *Client
 	agentID func() uint64
 	log     logx.Logger
 
-	queue   chan pendingReport
-	dropped atomic.Int64
+	metricQ   chan pendingReport
+	eventQ    chan pendingReport
+	artifactQ chan pendingReport
+	spool     *telemetrySpool
+
+	// uploadDeadline / uploadAttempts 是本实例的上传预算（构造时定，
+	// 运行期只读，无锁）。
+	uploadDeadline time.Duration
+	uploadAttempts int
+
+	// dropped_total{data_type, reason}：按层级展开的丢弃计数。
+	metricsDroppedOverflow   atomic.Int64 // reason=queue_overflow（丢最旧）
+	metricsDroppedUpload     atomic.Int64 // reason=upload_failed
+	eventsDroppedOverflow    atomic.Int64 // reason=spool_write_failed（队列满且落盘失败）
+	eventsDroppedUpload      atomic.Int64 // reason=spool_write_failed（重试耗尽且落盘失败，未启用 spool 时为 reason=upload_failed）
+	artifactsDroppedOverflow atomic.Int64
+	artifactsDroppedUpload   atomic.Int64
+	// spool / 补发计数。
+	eventsSpooledOverflow      atomic.Int64 // reason=queue_overflow → 落盘
+	eventsSpooledUploadFail    atomic.Int64 // reason=upload_failed → 落盘
+	artifactsSpooledOverflow   atomic.Int64
+	artifactsSpooledUploadFail atomic.Int64
+	eventsReplayed             atomic.Int64
+	artifactsReplayed          atomic.Int64
+	eventsReplayFailed         atomic.Int64
+	artifactsReplayFailed      atomic.Int64
+	// 上传失败次数（每次失败尝试计数）与累计时延（自监控）。
+	metricsUploadFailures   atomic.Int64
+	eventsUploadFailures    atomic.Int64
+	artifactsUploadFailures atomic.Int64
+	uploadLatencyNanos      atomic.Int64
+	uploadLatencyCount      atomic.Int64
 }
 
-// NewPluginReporter 构造插件数据上报器并启动单个上传 goroutine。
-func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint64, log logx.Logger) *PluginReporter {
-	r := &PluginReporter{
-		client:  client,
-		agentID: agentID,
-		log:     log,
-		queue:   make(chan pendingReport, pluginQueueDepth),
+// NewPluginReporter 构造分级插件数据上报器并启动各层上传 goroutine
+// （启用 spool 时另启动补发循环）。
+func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint64, log logx.Logger,
+	opts TelemetryOptions,
+) *PluginReporter {
+	deadline, attempts := opts.UploadDeadline, opts.UploadAttempts
+	if deadline <= 0 {
+		deadline = defaultUploadDeadline
 	}
-	go r.uploadLoop(ctx)
+	if attempts <= 0 {
+		attempts = defaultUploadAttempts
+	}
+	r := &PluginReporter{
+		client:         client,
+		agentID:        agentID,
+		log:            log,
+		metricQ:        make(chan pendingReport, pluginQueueDepth),
+		eventQ:         make(chan pendingReport, eventQueueDepth),
+		artifactQ:      make(chan pendingReport, artifactQueueDepth),
+		uploadDeadline: deadline,
+		uploadAttempts: attempts,
+	}
+	if opts.SpoolDir != "" {
+		spool, err := newTelemetrySpool(opts.SpoolDir, opts.SpoolMaxBytes)
+		if err != nil {
+			// spool 不可用（磁盘/权限问题）：events/artifacts 退化为纯内存
+			// 丢弃语义，不能阻断插件数据主链路。
+			log.Warn("telemetry spool unavailable; events will be dropped on overflow",
+				"dir", opts.SpoolDir, logx.ErrKey, err)
+		} else {
+			r.spool = spool
+		}
+	}
+	go r.uploadLoop(ctx, tierMetrics)
+	go r.uploadLoop(ctx, tierEvents)
+	go r.uploadLoop(ctx, tierArtifacts)
+	if r.spool != nil {
+		go r.replayLoop(ctx)
+	}
 	return r
 }
 
-// Report 实现 datachan/server.Reporter：入队即返回，不做同步上传。
+// Report 实现 datachan/server.Reporter：按 DataType 分级入队，不做同步上传。
 func (r *PluginReporter) Report(data []byte, taskID uint64) error {
 	if len(data) == 0 || r.agentID() == 0 {
 		return nil
 	}
 	item := pendingReport{data: data, taskID: taskID}
-	select {
-	case r.queue <- item:
-		return nil
+	switch classifyTelemetry(data) {
+	case tierEvents:
+		r.enqueue(r.eventQ, item, tierEvents)
+	case tierArtifacts:
+		r.enqueue(r.artifactQ, item, tierArtifacts)
 	default:
-	}
-	// 队列满：丢最旧、保最新（指标类数据新值更有价值）。
-	select {
-	case <-r.queue:
-		r.dropped.Add(1)
-	default:
-	}
-	select {
-	case r.queue <- item:
-	default:
-		r.dropped.Add(1)
-	}
-	if d := r.dropped.Load(); d%100 == 1 {
-		r.log.Warn("plugin report queue overflow, dropping oldest",
-			"dropped_total", d, "task_id", taskID)
+		r.enqueue(r.metricQ, item, tierMetrics)
 	}
 	return nil
 }
 
-// uploadLoop 依次上传队列中的数据；每条消息有总时间预算，超时放弃并记录。
-func (r *PluginReporter) uploadLoop(ctx context.Context) {
+// enqueue 把载荷推入层级队列；队列满时的策略按层级区分：
+//   - metrics：丢最旧保最新（可聚合），计入 dropped{metrics,queue_overflow}；
+//   - events/artifacts：落盘 spool（时间戳随载荷保留）；落盘失败才丢弃。
+func (r *PluginReporter) enqueue(q chan pendingReport, item pendingReport, tier telemetryTier) {
+	if tier == tierMetrics {
+		r.enqueueDropOldest(q, item, tier)
+		return
+	}
+	select {
+	case q <- item:
+		return
+	default:
+	}
+	// 队列满：落盘补发。
+	if r.spoolPush(tier, item.data, item.taskID, true) {
+		return
+	}
+	r.countDrop(tier, true)
+	r.warnDropThrottled(tier, "queue overflow and spool write failed", item.taskID)
+}
+
+// enqueueDropOldest 是 metrics 的丢最旧入队（历史语义 + 计数）。
+func (r *PluginReporter) enqueueDropOldest(q chan pendingReport, item pendingReport, tier telemetryTier) {
+	select {
+	case q <- item:
+		return
+	default:
+	}
+	// 队列满：丢最旧、保最新。
+	select {
+	case <-q:
+		r.countDrop(tier, true)
+	default:
+	}
+	select {
+	case q <- item:
+	default:
+		r.countDrop(tier, true)
+	}
+	r.warnDropThrottled(tier, "queue overflow, dropping oldest", item.taskID)
+}
+
+// uploadLoop 依次上传指定层级的队列；每条消息有独立的时间预算。
+// events/artifacts 重试耗尽后落盘 spool（不丢），metrics 丢弃并计数。
+func (r *PluginReporter) uploadLoop(ctx context.Context, tier telemetryTier) {
+	var q chan pendingReport
+	switch tier {
+	case tierEvents:
+		q = r.eventQ
+	case tierArtifacts:
+		q = r.artifactQ
+	default:
+		q = r.metricQ
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case item := <-r.queue:
-			r.uploadOne(ctx, item)
+		case item := <-q:
+			if r.uploadOne(ctx, tier, item) {
+				continue
+			}
+			// 上传失败：events/artifacts 落盘补发；metrics 丢弃。
+			if tier == tierMetrics {
+				r.metricsDroppedUpload.Add(1)
+				r.warnDropThrottled(tier, "dropped after upload retries", item.taskID)
+				continue
+			}
+			if !r.spoolPush(tier, item.data, item.taskID, false) {
+				r.countDrop(tier, false)
+				r.warnDropThrottled(tier, "dropped after upload retries and spool write failed", item.taskID)
+			}
 		}
 	}
 }
 
-func (r *PluginReporter) uploadOne(ctx context.Context, item pendingReport) {
-	deadline := time.Now().Add(pluginUploadDeadline)
+// uploadOne 带预算与重试地上传一条数据；返回是否成功。
+func (r *PluginReporter) uploadOne(ctx context.Context, tier telemetryTier, item pendingReport) bool {
+	deadline := time.Now().Add(r.uploadDeadline)
 	var err error
-	for attempt := 0; attempt < pluginUploadAttempts; attempt++ {
+	started := time.Now()
+	for attempt := 0; attempt < r.uploadAttempts; attempt++ {
 		id := r.agentID()
 		if id == 0 {
-			return
+			return false
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
 		err = r.client.UploadPluginData(callCtx, id, item.data)
 		cancel()
 		if err == nil {
-			return
+			r.uploadLatencyCount.Add(1)
+			r.uploadLatencyNanos.Add(int64(time.Since(started)))
+			return true
 		}
 		if ctx.Err() != nil {
-			return
+			return false
 		}
+		r.countUploadFailure(tier)
 		if r.log != nil {
 			r.log.Warn("upload plugin data failed",
 				"task_id", item.taskID,
+				"tier", string(tier),
 				"attempt", attempt+1, logx.ErrKey, err)
+		}
+		// 已到最后一次尝试：不再为下一次重试等待。
+		if attempt+1 >= r.uploadAttempts {
+			break
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -123,12 +271,231 @@ func (r *PluginReporter) uploadOne(ctx context.Context, item pendingReport) {
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(delay):
 		}
 	}
-	if r.log != nil {
-		r.log.Error("plugin data dropped after retries",
-			"task_id", item.taskID, logx.ErrKey, err)
+	return false
+}
+
+// replayLoop 周期性补发 spool 积压：events 优先于 artifacts，层内按
+// 落盘顺序（FIFO，原始时间戳不丢失）。控制面恢复后积压被消化。
+func (r *PluginReporter) replayLoop(ctx context.Context) {
+	ticker := time.NewTicker(telemetryReplayInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if r.agentID() == 0 {
+				continue
+			}
+			// 控制面恢复后尽快消化积压：每轮把可补发的载荷全部补完
+			// （events 优先于 artifacts），失败即停，下个周期重试。
+			for _, tier := range []telemetryTier{tierEvents, tierArtifacts} {
+				for r.replayOne(tier) {
+					if ctx.Err() != nil {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// replayOne 补发一条最旧的积压载荷；成功（含删除 spool 文件）返回 true，
+// 失败保留在盘上返回 false，下个周期重试。没有积压时返回 false。
+func (r *PluginReporter) replayOne(tier telemetryTier) bool {
+	path, data, err := r.spool.pop(tier)
+	if err != nil {
+		r.log.Warn("read telemetry spool failed", "tier", string(tier), logx.ErrKey, err)
+		return false
+	}
+	if path == "" {
+		return false
+	}
+	id := r.agentID()
+	if id == 0 {
+		return false
+	}
+	callCtx, cancel := context.WithTimeout(context.Background(), r.uploadDeadline)
+	err = r.client.UploadPluginData(callCtx, id, data)
+	cancel()
+	if err != nil {
+		r.countReplayFailure(tier)
+		return false
+	}
+	if err := r.spool.remove(path); err != nil {
+		r.log.Warn("remove replayed spool file failed", "path", path, logx.ErrKey, err)
+		return false
+	}
+	r.countReplay(tier)
+	return true
+}
+
+// spoolPush 落盘一条载荷并计数；失败返回 false（调用方按丢弃处理）。
+// overflow 标记区分溢出落盘与上传失败落盘两种原因（便于归因）。
+func (r *PluginReporter) spoolPush(tier telemetryTier, data []byte, taskID uint64, overflow bool) bool {
+	if r.spool == nil {
+		return false
+	}
+	if err := r.spool.push(tier, data, taskID); err != nil {
+		if r.log != nil {
+			r.log.Warn("telemetry spool write failed", "tier", string(tier), logx.ErrKey, err)
+		}
+		return false
+	}
+	if tier == tierEvents {
+		if overflow {
+			r.eventsSpooledOverflow.Add(1)
+		} else {
+			r.eventsSpooledUploadFail.Add(1)
+		}
+	} else {
+		if overflow {
+			r.artifactsSpooledOverflow.Add(1)
+		} else {
+			r.artifactsSpooledUploadFail.Add(1)
+		}
+	}
+	return true
+}
+
+// countDrop 累计丢弃计数（overflow=true 为队列溢出，false 为上传链路失败）。
+func (r *PluginReporter) countDrop(tier telemetryTier, overflow bool) {
+	switch tier {
+	case tierEvents:
+		if overflow {
+			r.eventsDroppedOverflow.Add(1)
+		} else {
+			r.eventsDroppedUpload.Add(1)
+		}
+	case tierArtifacts:
+		if overflow {
+			r.artifactsDroppedOverflow.Add(1)
+		} else {
+			r.artifactsDroppedUpload.Add(1)
+		}
+	default:
+		if overflow {
+			r.metricsDroppedOverflow.Add(1)
+		} else {
+			r.metricsDroppedUpload.Add(1)
+		}
+	}
+}
+
+// countUploadFailure / countReplay / countReplayFailure 是细粒度自监控计数。
+func (r *PluginReporter) countUploadFailure(tier telemetryTier) {
+	switch tier {
+	case tierEvents:
+		r.eventsUploadFailures.Add(1)
+	case tierArtifacts:
+		r.artifactsUploadFailures.Add(1)
+	default:
+		r.metricsUploadFailures.Add(1)
+	}
+}
+
+func (r *PluginReporter) countReplay(tier telemetryTier) {
+	if tier == tierEvents {
+		r.eventsReplayed.Add(1)
+	} else {
+		r.artifactsReplayed.Add(1)
+	}
+}
+
+func (r *PluginReporter) countReplayFailure(tier telemetryTier) {
+	if tier == tierEvents {
+		r.eventsReplayFailed.Add(1)
+	} else {
+		r.artifactsReplayFailed.Add(1)
+	}
+}
+
+// warnDropThrottled 对丢弃/异常做节流告警（每 100 条一条），避免日志风暴。
+func (r *PluginReporter) warnDropThrottled(tier telemetryTier, msg string, taskID uint64) {
+	if r.log == nil {
+		return
+	}
+	total := r.droppedFor(tier)
+	if total%100 != 1 {
+		return
+	}
+	r.log.Warn("plugin telemetry dropped", "tier", string(tier), msg, "dropped_total", total, "task_id", taskID)
+}
+
+// TelemetryStats 是遥测管道的自监控快照。
+type TelemetryStats struct {
+	// Dropped 是 dropped_total{data_type, reason}：层级 → 原因 → 计数。
+	Dropped map[string]map[string]int64
+	// Spooled 是队列溢出/上传失败落盘的条数（层级 → 计数）。
+	Spooled map[string]map[string]int64
+	// Replayed / ReplayFailed 是 spool 补发成功/失败条数（层级 → 计数）。
+	Replayed     map[string]int64
+	ReplayFailed map[string]int64
+	// UploadFailures 是各层级上传失败尝试次数。
+	UploadFailures map[string]int64
+	// SpoolItems / SpoolBytes 是磁盘 spool 的积压深度与字节数。
+	SpoolItems int64
+	SpoolBytes int64
+	// AvgUploadMillis 是平均单条上传时延（含重试总时长）。
+	AvgUploadMillis float64
+}
+
+// Stats 汇总当前自监控指标（供状态接口/诊断查询）。
+func (r *PluginReporter) Stats() TelemetryStats {
+	stats := TelemetryStats{
+		Dropped:        map[string]map[string]int64{},
+		Spooled:        map[string]map[string]int64{},
+		Replayed:       map[string]int64{},
+		ReplayFailed:   map[string]int64{},
+		UploadFailures: map[string]int64{},
+	}
+	drop := func(tier string, m map[string]int64) { stats.Dropped[tier] = m }
+	drop(string(tierMetrics), map[string]int64{
+		"queue_overflow": r.metricsDroppedOverflow.Load(),
+		"upload_failed":  r.metricsDroppedUpload.Load(),
+	})
+	drop(string(tierEvents), map[string]int64{
+		"spool_write_failed": r.eventsDroppedOverflow.Load() + r.eventsDroppedUpload.Load(),
+	})
+	drop(string(tierArtifacts), map[string]int64{
+		"spool_write_failed": r.artifactsDroppedOverflow.Load() + r.artifactsDroppedUpload.Load(),
+	})
+	sp := func(tier string, overflow, uploadFail int64) {
+		stats.Spooled[tier] = map[string]int64{
+			"queue_overflow": overflow,
+			"upload_failed":  uploadFail,
+		}
+	}
+	sp(string(tierEvents), r.eventsSpooledOverflow.Load(), r.eventsSpooledUploadFail.Load())
+	sp(string(tierArtifacts), r.artifactsSpooledOverflow.Load(), r.artifactsSpooledUploadFail.Load())
+	stats.Replayed[string(tierEvents)] = r.eventsReplayed.Load()
+	stats.Replayed[string(tierArtifacts)] = r.artifactsReplayed.Load()
+	stats.ReplayFailed[string(tierEvents)] = r.eventsReplayFailed.Load()
+	stats.ReplayFailed[string(tierArtifacts)] = r.artifactsReplayFailed.Load()
+	stats.UploadFailures[string(tierMetrics)] = r.metricsUploadFailures.Load()
+	stats.UploadFailures[string(tierEvents)] = r.eventsUploadFailures.Load()
+	stats.UploadFailures[string(tierArtifacts)] = r.artifactsUploadFailures.Load()
+	if r.spool != nil {
+		stats.SpoolItems, stats.SpoolBytes = r.spool.backlog()
+	}
+	if n := r.uploadLatencyCount.Load(); n > 0 {
+		stats.AvgUploadMillis = float64(r.uploadLatencyNanos.Load()) / float64(n) / float64(time.Millisecond)
+	}
+	return stats
+}
+
+// droppedFor 返回指定层级的丢弃总数（节流告警用）。
+func (r *PluginReporter) droppedFor(tier telemetryTier) int64 {
+	switch tier {
+	case tierEvents:
+		return r.eventsDroppedOverflow.Load() + r.eventsDroppedUpload.Load()
+	case tierArtifacts:
+		return r.artifactsDroppedOverflow.Load() + r.artifactsDroppedUpload.Load()
+	default:
+		return r.metricsDroppedOverflow.Load() + r.metricsDroppedUpload.Load()
 	}
 }

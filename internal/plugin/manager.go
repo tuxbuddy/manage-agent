@@ -4,18 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/oekit/logx"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/oekit/logx"
 	"github.com/oekit/pkg/timex/cron"
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 	"gopkg.in/yaml.v3"
 )
 
@@ -28,6 +30,10 @@ type RunningPlugin struct {
 	StartTime time.Time
 	Cmd       *exec.Cmd
 
+	// manualStop 标记「这次退出是管理面主动停止」：daemon 守护循环据此
+	// 区分崩溃（自动重启）与显式停止（不重启）。
+	manualStop atomic.Bool
+
 	doneCh chan error
 	log    logx.Logger
 }
@@ -38,6 +44,9 @@ type RunRecord struct {
 	LastExitAt   time.Time `json:"last_exit_at,omitempty"`
 	LastExitCode *int      `json:"last_exit_code,omitempty"`
 	LastMessage  string    `json:"last_message,omitempty"`
+	// RestartCount 是 daemon 插件崩溃自动重启的累计次数（issue #7，
+	// 供控制面观测 crashloop 趋势）。
+	RestartCount int `json:"restart_count,omitempty"`
 }
 
 // Status 是插件的只读快照：配置 + 运行状态 + 最近一次执行结果。
@@ -49,6 +58,7 @@ type Status struct {
 	Timeout      int        `json:"timeout"`
 	Enabled      bool       `json:"enabled"`
 	RunOnBoot    bool       `json:"run_on_boot"`
+	Mode         string     `json:"mode,omitempty"`
 	Status       string     `json:"status"`
 	Running      bool       `json:"running"`
 	PID          int        `json:"pid,omitempty"`
@@ -56,6 +66,13 @@ type Status struct {
 	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
 	LastExitCode *int       `json:"last_exit_code,omitempty"`
 	LastMessage  string     `json:"last_message,omitempty"`
+	RestartCount int        `json:"restart_count,omitempty"`
+	// SDKVersion 是 manifest 声明的 SDK 协议版本（issue #6）；
+	// 0 = 旧版插件（缺省兼容）。
+	SDKVersion int `json:"sdk_version,omitempty"`
+	// Capabilities 是 manifest 声明的插件能力（issue #6），随插件状态
+	// 与清单上报给控制面，供权限判定与展示。
+	Capabilities *sdk.Capabilities `json:"capabilities,omitempty"`
 }
 
 // Manager 是插件管理器，负责加载插件配置、按 cron 调度拉起插件进程、
@@ -80,6 +97,13 @@ type Manager struct {
 	started     bool
 	innerCancel context.CancelFunc
 	log         logx.Logger
+
+	// daemons 是 daemon 插件的守护循环表（issue #7）：daemon 不走 cron
+	// 调度，启停/崩溃恢复/优雅停机全部经由 supervisor；daemonWG 供 Stop
+	// 等待全部守护循环退出。daemonCtx 是守护循环的生命周期 context。
+	daemons   map[string]*daemonSupervisor
+	daemonWG  sync.WaitGroup
+	daemonCtx context.Context
 }
 
 // NewPluginManager 扫描 config.PluginsConfDir 下的插件配置文件（yaml），
@@ -93,6 +117,7 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 		AllPlugins:     make(map[string]*Plugin),
 		RunningPlugins: make(map[string]*RunningPlugin),
 		schedStops:     make(map[string]context.CancelFunc),
+		daemons:        make(map[string]*daemonSupervisor),
 		records:        make(map[string]RunRecord),
 		log:            log,
 	}
@@ -137,31 +162,49 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 		}
 
 		if plugin.RunOnBoot {
-			rp, err := pluginManager.RunPlugin(plugin)
-			if err != nil {
-				log.Error("Failed to run plugin on boot", "plugin", plugin.Name, logx.ErrKey, err)
-				continue
+			if plugin.IsDaemon() {
+				// daemon 的 run_on_boot 由守护循环在 Start() 时拉起
+				// （supervisor 接管后续崩溃恢复与停机），这里不直接拉起。
+				log.Info("Loaded daemon plugin", "plugin", plugin.Name, "run_on_boot", true)
+			} else {
+				rp, err := pluginManager.RunPlugin(plugin)
+				if err != nil {
+					log.Error("Failed to run plugin on boot", "plugin", plugin.Name, logx.ErrKey, err)
+					continue
+				}
+				pluginManager.RunningPlugins[plugin.Name] = rp
 			}
-			pluginManager.RunningPlugins[plugin.Name] = rp
 		}
 
-		log.Info("Loaded plugin", "plugin", plugin.Name, "cron", plugin.Cron, "enable", plugin.Enable, "run_on_boot", plugin.RunOnBoot)
+		log.Info("Loaded plugin", "plugin", plugin.Name, "cron", plugin.Cron, "enable", plugin.Enable, "run_on_boot", plugin.RunOnBoot, "mode", plugin.Mode)
 		pluginManager.Plugins[plugin.Name] = plugin
 	}
 	return pluginManager, nil
 }
 
-// Start 为所有启用的插件注册 cron 任务并启动调度器，
-// 同时拉起插件监控 goroutine 定期回收超时/已退出的插件。
-// 对于常驻进程（timeout < 0）如果已在运行则不重复拉起；
-// 其他插件在本轮调度前会先尝试停止上一轮实例。
+// Start 为所有启用的插件注册 cron 任务并启动调度器（daemon 插件改为
+// 启动守护循环，不参与 cron），同时拉起插件监控 goroutine 定期回收
+// 超时/已退出的插件。
+// 对于 cron 常驻进程（timeout < 0）如果已在运行则不重复拉起；
+// 其他 cron 插件在本轮调度前会先尝试停止上一轮实例。
 func (m *Manager) Start() {
-	// 先置 started 再逐个启动调度循环：goroutine 一旦起来到点即触发，
-	// 与旧实现「先注册、引擎启动后才可触发」的外部语义保持一致。
+	// 先建守护循环的 ctx，再置 started 并逐个启动调度/守护循环：
+	// goroutine 一旦起来到点即触发，与旧实现「先注册、引擎启动后才可
+	// 触发」的外部语义保持一致。
+	ctxt, cancel := context.WithCancel(context.Background())
+	m.innerCancel = cancel
+	m.daemonCtx = ctxt
+
 	m.Lock.Lock()
 	m.started = true
 	for _, plugin := range m.Plugins {
 		if !plugin.Enable {
+			continue
+		}
+		if plugin.IsDaemon() {
+			// daemon：run_on_boot=true 的插件由守护循环启动即拉起，
+			// 其余等待 RunNow / SetEnabled(true) 显式启动。
+			m.launchDaemon(plugin)
 			continue
 		}
 		if err := m.schedulePlugin(plugin); err != nil {
@@ -170,9 +213,6 @@ func (m *Manager) Start() {
 	}
 	m.Lock.Unlock()
 
-	// 创建一个内部context, 用于收到信号时退出
-	ctxt, cancel := context.WithCancel(context.Background())
-	m.innerCancel = cancel
 	m.LaunchPluginMonitor(ctxt)
 }
 
@@ -216,6 +256,10 @@ func (m *Manager) runScheduleLoop(ctx context.Context, plugin *Plugin, sched cro
 // runScheduled 是 cron 回调：停止上一轮实例（常驻进程除外）后拉起新一轮。
 // 停止进程（最长 3s）发生在 opsMu 上，Lock 只保护状态表读写。
 func (m *Manager) runScheduled(plugin *Plugin) {
+	if plugin.IsDaemon() {
+		// daemon 不参与 cron 周期拉起（issue #7）：生命周期由守护循环接管。
+		return
+	}
 	m.opsMu.Lock()
 	defer m.opsMu.Unlock()
 
@@ -262,7 +306,9 @@ func (m *Manager) runScheduled(plugin *Plugin) {
 	}
 }
 
-// RunNow 立即执行一次指定插件；常驻插件已在运行时返回错误。
+// RunNow 立即执行一次指定插件；cron 常驻插件与 daemon 已在运行时返回错误。
+// daemon 插件经其守护循环启动（含熔断复位），守护循环尚未启动时（Manager
+// 尚未 Start，测试路径）直接拉起一次，不参与守护。
 func (m *Manager) RunNow(name string) error {
 	m.opsMu.Lock()
 	defer m.opsMu.Unlock()
@@ -272,6 +318,24 @@ func (m *Manager) RunNow(name string) error {
 	if !ok {
 		m.Lock.Unlock()
 		return fmt.Errorf("plugin %s not found", name)
+	}
+	if plugin.IsDaemon() {
+		sup, haveSup := m.daemons[name]
+		rp, running := m.RunningPlugins[name]
+		m.Lock.Unlock()
+		if haveSup {
+			return sup.sendOp(true)
+		}
+		if running && rp != nil && !rp.exited() {
+			return fmt.Errorf("plugin %s is already running", name)
+		}
+		newRp, err := m.RunPlugin(plugin)
+		if err == nil {
+			m.Lock.Lock()
+			m.RunningPlugins[name] = newRp
+			m.Lock.Unlock()
+		}
+		return err
 	}
 	rp, running := m.RunningPlugins[name]
 	if running && rp.Plugin.Timeout < 0 {
@@ -299,17 +363,34 @@ func (m *Manager) RunNow(name string) error {
 }
 
 // StopNow 停止指定插件的当前运行实例；未运行时视为成功。
+// daemon 插件经守护循环走优雅停机协议（SIGTERM → 宽限 → SIGKILL）。
 func (m *Manager) StopNow(name string) error {
 	m.opsMu.Lock()
 	defer m.opsMu.Unlock()
 
 	m.Lock.Lock()
+	sup, haveSup := m.daemons[name]
 	rp, ok := m.RunningPlugins[name]
-	if ok {
+	if ok && !haveSup {
 		delete(m.RunningPlugins, name)
 	}
 	m.Lock.Unlock()
+
+	if haveSup {
+		return sup.sendOp(false)
+	}
 	if !ok {
+		return nil
+	}
+	if rp.Plugin.IsDaemon() {
+		// 守护循环尚未启动（Manager 未 Start，测试路径）：直接优雅停止。
+		rp.manualStop.Store(true)
+		if err := rp.StopGracefully(rp.Plugin.ShutdownGrace()); err != nil {
+			m.Lock.Lock()
+			m.RunningPlugins[name] = rp
+			m.Lock.Unlock()
+			return err
+		}
 		return nil
 	}
 	if err := rp.Stop(); err != nil {
@@ -347,6 +428,9 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 		return fmt.Errorf("persist plugin config: %w", err)
 	}
 	plugin.Enable = enabled
+	if plugin.IsDaemon() {
+		return m.setDaemonEnabledLocked(name, plugin, enabled)
+	}
 	var stopped *RunningPlugin
 	if enabled {
 		m.Plugins[name] = plugin
@@ -385,6 +469,73 @@ func (m *Manager) SetEnabled(name string, enabled bool) error {
 	return nil
 }
 
+// setDaemonEnabledLocked 处理 daemon 插件的启停热切换（调用方持有 m.Lock）：
+//   - enable：登记并启动守护循环（守护循环立即拉起进程，表达「期望运行」），
+//     启动失败按退避自动重试；首次启动失败的错误如实返回；
+//   - disable：摘除登记并请求守护循环优雅停机，等待其退出；宽限窗口后
+//     进程仍在则如实报错，不谎报「已停止」。
+func (m *Manager) setDaemonEnabledLocked(name string, plugin *Plugin, enabled bool) error {
+	if enabled {
+		m.Plugins[name] = plugin
+		var sup *daemonSupervisor
+		if m.started {
+			sup = m.launchDaemon(plugin)
+		}
+		m.Lock.Unlock()
+		if sup != nil {
+			// 首次启动失败只返回错误（守护循环会继续按退避重试），
+			// 不回滚 enable：daemon 的期望态是「运行中」。
+			if err := sup.sendOp(true); err != nil {
+				m.log.Error("daemon start after enable failed; supervisor will retry with backoff",
+					"plugin", name, logx.ErrKey, err)
+				return err
+			}
+		}
+		return nil
+	}
+	delete(m.Plugins, name)
+	var supDone chan struct{}
+	if sup, ok := m.daemons[name]; ok {
+		sup.requestStop()
+		delete(m.daemons, name)
+		supDone = sup.done
+	}
+	m.Lock.Unlock()
+	if supDone != nil {
+		// 等待守护循环完成优雅停机（SIGTERM → 宽限 → SIGKILL）。
+		timer := time.NewTimer(plugin.ShutdownGrace() + 10*time.Second)
+		select {
+		case <-supDone:
+		case <-timer.C:
+			m.log.Warn("daemon supervisor did not exit in time", "plugin", name)
+		}
+		timer.Stop()
+	}
+	// 同步兜底：守护循环已退出（或超时）而实例仍在运行时，disable 必须
+	// 当场停掉它，不能把「期望停止」悬置给下一个事件循环。
+	m.Lock.Lock()
+	rp, still := m.RunningPlugins[name]
+	m.Lock.Unlock()
+	if still && rp != nil && !rp.exited() {
+		rp.manualStop.Store(true)
+		if err := rp.StopGracefully(plugin.ShutdownGrace()); err != nil {
+			// 停止失败：保留在运行表以便重试，错误如实返回。
+			return err
+		}
+		m.Lock.Lock()
+		if cur := m.RunningPlugins[name]; cur == rp {
+			delete(m.RunningPlugins, name)
+		}
+		m.Lock.Unlock()
+	}
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	if rp, still := m.RunningPlugins[name]; still && rp != nil && !rp.exited() {
+		return fmt.Errorf("daemon %s is still running after graceful stop window", name)
+	}
+	return nil
+}
+
 // Snapshot 返回全部插件（含禁用）的只读快照，按名称排序。
 func (m *Manager) Snapshot() []Status {
 	m.Lock.Lock()
@@ -406,7 +557,9 @@ func (m *Manager) Snapshot() []Status {
 		status := Status{
 			Name: plugin.Name, Version: plugin.Version, Description: plugin.Description,
 			Cron: plugin.Cron, Timeout: plugin.Timeout, Enabled: plugin.Enable,
-			RunOnBoot: plugin.RunOnBoot, Status: "idle",
+			RunOnBoot: plugin.RunOnBoot, Mode: plugin.Mode, Status: "idle",
+			SDKVersion:   plugin.SDKVersion,
+			Capabilities: plugin.Capabilities,
 		}
 		if record, ok := m.records[name]; ok {
 			if !record.LastRunAt.IsZero() {
@@ -415,16 +568,26 @@ func (m *Manager) Snapshot() []Status {
 			}
 			status.LastExitCode = record.LastExitCode
 			status.LastMessage = record.LastMessage
+			status.RestartCount = record.RestartCount
 		}
-		if !plugin.Enable {
-			status.Status = "disabled"
-		}
+		// 状态优先级：运行中 > 已禁用（运维声明的期望态，优先于历史退出码）
+		// > daemon 守护态（backoff/crashloop/idle）> failed（仅对启用中且
+		// 不受守护的插件，用最近一次非零退出码判定）。
 		if rp, ok := m.RunningPlugins[name]; ok {
 			status.Running = true
 			status.PID = rp.Pid
 			t := rp.StartTime
 			status.StartedAt = &t
 			status.Status = "running"
+		} else if !plugin.Enable {
+			status.Status = "disabled"
+		} else if sup, ok := m.daemons[name]; ok {
+			// daemon 未在运行：暴露守护状态（backoff = 将自动重启；
+			// crashloop = 已熔断，需要人工介入；idle = 等待显式启动）。
+			switch sup.state {
+			case DaemonStateBackoff, DaemonStateCrashloop, DaemonStateIdle:
+				status.Status = sup.state
+			}
 		} else if status.LastExitCode != nil && *status.LastExitCode != 0 {
 			status.Status = "failed"
 		}
@@ -494,7 +657,8 @@ func (m *Manager) LaunchPluginMonitor(ctxt context.Context) {
 	}()
 }
 
-// Stop 停止调度循环（等待全部退出）、逐个停止运行中的插件，并取消插件监控循环。
+// Stop 停止调度循环（等待全部退出）、请求所有 daemon 守护循环优雅停机
+// （SIGTERM → 宽限 → SIGKILL）、逐个停止残余运行中的插件，并取消插件监控循环。
 func (m *Manager) Stop() {
 	m.log.Info("Stopping plugin manager")
 	// 取消所有调度循环并等待退出（in-flight 的 runScheduled 不受影响，
@@ -504,7 +668,19 @@ func (m *Manager) Stop() {
 	}
 	m.schedWG.Wait()
 
-	// 退出所有正在执行的插件
+	// daemon：请求守护循环优雅停机并等待退出；supervisor 会移除运行表条目。
+	m.Lock.Lock()
+	sups := make([]*daemonSupervisor, 0, len(m.daemons))
+	for _, sup := range m.daemons {
+		sups = append(sups, sup)
+	}
+	m.Lock.Unlock()
+	for _, sup := range sups {
+		sup.requestStop()
+	}
+	m.daemonWG.Wait()
+
+	// 退出所有正在执行的插件（cron 残余；daemon 已由守护循环停掉）
 	for _, rp := range m.RunningPlugins {
 		if err := rp.Stop(); err != nil {
 			m.log.Error("Failed to stop plugin on shutdown", "plugin", rp.Plugin.Name, logx.ErrKey, err)
@@ -519,9 +695,11 @@ func (m *Manager) Stop() {
 // RunPlugin 在独立进程组中拉起插件子进程（Setpgid=true，
 // 以便后续使用负 PID kill能一次性清理整个进程组），
 // 并启动一个 goroutine 等待进程退出、将 error 写入 doneCh 以供后续回收。
+// 插件配置了 run_as_uid/run_as_gid 时按该身份降权运行（issue #5：
+// 普通采集进程不以特权运行；需要特权的探针类插件留空即继承 agent 身份）。
 func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	cmd := exec.Command(plugin.ExecPath, plugin.ResolvedArgs()...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = buildSysProcAttr(plugin)
 
 	startTime := time.Now()
 	err := cmd.Start()
@@ -542,6 +720,30 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 		close(rp.doneCh)
 	}()
 	return rp, nil
+}
+
+// buildSysProcAttr 构造插件子进程的进程属性：独立进程组 + 可选的降权
+// 身份。uid/gid 只做声明与构造，真正的 setuid 由 os/exec 在 fork 后执行；
+// 非 root 的 agent 设置降权身份会启动失败（该错误会原样上抛给调用方）。
+func buildSysProcAttr(p *Plugin) *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if p.RunAsUID == nil && p.RunAsGid == nil {
+		return attr
+	}
+	cred := &syscall.Credential{}
+	if p.RunAsUID != nil {
+		cred.Uid = uint32(*p.RunAsUID)
+		// 只声明 UID 时按 service 用户惯例取 gid = uid。
+		if p.RunAsGid != nil {
+			cred.Gid = uint32(*p.RunAsGid)
+		} else {
+			cred.Gid = cred.Uid
+		}
+	} else if p.RunAsGid != nil {
+		cred.Gid = uint32(*p.RunAsGid)
+	}
+	attr.Credential = cred
+	return attr
 }
 
 func (m *Manager) recordStart(name string, at time.Time) {
@@ -580,6 +782,33 @@ func (m *Manager) recordExit(name string, err error) {
 	m.records[name] = record
 }
 
+// recordCrash 累计 daemon 崩溃重启次数（供控制面观测 crashloop 趋势）。
+// 退出原因由 recordExit 先行写入，这里不覆盖 LastMessage。
+func (m *Manager) recordCrash(name string, _ time.Duration, exitErr error) {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	if m.records == nil {
+		m.records = make(map[string]RunRecord)
+	}
+	record := m.records[name]
+	record.RestartCount++
+	if record.LastMessage == "" {
+		if exitErr != nil {
+			record.LastMessage = "crashed: " + exitErr.Error()
+		} else {
+			record.LastMessage = "crashed"
+		}
+	}
+	m.records[name] = record
+}
+
+// restartCount 读取 daemon 的崩溃重启计数。
+func (m *Manager) restartCount(name string) int {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	return m.records[name].RestartCount
+}
+
 // StopPlugin 停止指定插件的当前运行实例。
 // 该插件当前未运行时返回错误。
 func (m *Manager) StopPlugin(plugin *Plugin) error {
@@ -604,6 +833,11 @@ func (m *Manager) CleanupRunningPlugins() {
 		// 进程已退出，清理掉
 		if rp.exited() {
 			delete(m.RunningPlugins, rp.Plugin.Name)
+			continue
+		}
+		if rp.Plugin.IsDaemon() {
+			// daemon 不受超时回收（issue #7）：生命周期由守护循环接管，
+			// 这里只负责摘除已退出条目（supervisor 依赖 lastRP 结算崩溃）。
 			continue
 		}
 		if rp.IsTimeout() {
@@ -651,17 +885,68 @@ var procRoot = "/proc"
 //     （SetEnabled / StopNow / runScheduled）必须知道「没停掉」，否则会向控制面
 //     上报「已停止」，还可能继续拉起新实例。
 //
-// 为防误杀，会先通过 /proc/<pid>/exe 符号链双重检查目标进程：
-//   - 路径与插件 ExecPath 一致时，向负 PID 发送 SIGKILL；
-//   - 如果是脚本解释器进程，则进一步检查解释器持有的脚本描述符是否指向目标脚本。
+// 为防误杀，会先通过 /proc/<pid>/exe 符号链双重检查目标进程（见
+// verifyProcessIdentity），身份确认后向负 PID 发送 SIGKILL。
 //
 // 杀死后最多等待 3 秒 cmd.Wait 返回，超时会主动调用 Process.Kill 避免 goroutine 泄露。
 func (rp *RunningPlugin) Stop() error {
 	rp.log.Info("Stopping plugin", "plugin", rp.Plugin.Name)
 
+	stopped, err := rp.verifyProcessIdentity()
+	if err != nil {
+		return err
+	}
+	if stopped {
+		return nil
+	}
+	return rp.killProcessGroup()
+}
+
+// StopGracefully 是 daemon 插件的优雅停机协议（issue #7）：身份核验通过后
+// 先向进程组发送 SIGTERM，给插件留出卸载探针、flush 聚合数据、自行退出的
+// 宽限窗口；超时未退出才走 SIGKILL 兜底。身份核验与 Stop() 完全一致：
+// 无法确认身份绝不发送任何信号。
+func (rp *RunningPlugin) StopGracefully(grace time.Duration) error {
+	rp.log.Info("Gracefully stopping plugin", "plugin", rp.Plugin.Name, "grace", grace)
+
+	stopped, err := rp.verifyProcessIdentity()
+	if err != nil {
+		return err
+	}
+	if stopped {
+		return nil
+	}
+	if grace <= 0 {
+		return rp.killProcessGroup()
+	}
+	if err := syscall.Kill(-rp.Pid, syscall.SIGTERM); err != nil {
+		// 信号发送失败：进程可能刚好在这段窗口里退出。
+		if rp.exited() {
+			return nil
+		}
+		return fmt.Errorf("failed to send SIGTERM to plugin %s, error: %v", rp.Plugin.Name, err)
+	}
+	select {
+	case <-rp.doneCh:
+		// 插件在宽限期内自行退出（清理完成）。
+		return nil
+	case <-time.After(grace):
+		rp.log.Warn("plugin did not exit within grace period; killing process group",
+			"plugin", rp.Plugin.Name, "grace", grace)
+		return rp.killProcessGroup()
+	}
+}
+
+// verifyProcessIdentity 通过 /proc/<pid>/exe 双重检查目标进程身份。
+// 返回 (stopped, err)：
+//   - stopped=true：进程已经退出（确实已停止，无需发信号）；
+//   - err 非 nil：进程还在但无法确认是本插件（/proc 读不到、脚本路径不匹配、
+//     exe 与目标不一致），调用方绝不能发信号，也不能宣称已停止；
+//   - 两者皆零：身份确认，可以安全发送信号。
+func (rp *RunningPlugin) verifyProcessIdentity() (bool, error) {
 	// 插件进程已经退出：确实已停止。
 	if rp.exited() {
-		return nil
+		return true, nil
 	}
 
 	linkPath := fmt.Sprintf("%s/%d/exe", procRoot, rp.Pid)
@@ -670,32 +955,47 @@ func (rp *RunningPlugin) Stop() error {
 		// 进程还在，却读不到 exe 链接：无法确认身份，不能宣称已停止。
 		// 但进程可能刚好在这段窗口里退出（僵尸态），那确实已停止 —— 短暂等一下退出信号。
 		if rp.exited() || rp.waitExitSignal(300*time.Millisecond) {
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("cannot verify process identity for pid %d (%s is missing), refusing to report it as stopped", rp.Pid, linkPath)
+		return false, fmt.Errorf("cannot verify process identity for pid %d (%s is missing), refusing to report it as stopped", rp.Pid, linkPath)
 	}
 	realPath, err := os.Readlink(linkPath)
 	if err != nil { // 读取失败，无法判断是否是目标进程
 		rp.log.Error("Failed to readlink", "path", linkPath, logx.ErrKey, err)
-		return fmt.Errorf("failed to readlink %s, error: %v", linkPath, err)
+		return false, fmt.Errorf("failed to readlink %s, error: %v", linkPath, err)
 	}
 	want := rp.targetRealPath()
 	switch {
 	case realPath == want:
-		return rp.killProcessGroup()
+		return false, nil
 	case scriptInterpreters[filepath.Base(realPath)]: // 当目标插件是脚本时，进程的可执行文件是解释器，需要进一步判断是否是目标进程
 		scriptPath, err := rp.readScriptPath()
 		if err != nil {
-			return fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
+			// fd 消失有两种时序竞态，都不该当成「身份不明」：
+			//  a) 进程刚好在这段窗口里退出（脚本 fd 随进程消失）→ 按已停止处理；
+			//  b) 解释器刚 exec 完、尚未打开脚本 fd（启动竞态）→ 短暂重试一次。
+			if rp.exited() || rp.waitExitSignal(300*time.Millisecond) {
+				return true, nil
+			}
+			time.Sleep(100 * time.Millisecond)
+			if scriptPath, retryErr := rp.readScriptPath(); retryErr == nil {
+				err = nil
+				if scriptPath == rp.GetAbsPath() {
+					return false, nil
+				}
+				return false, fmt.Errorf("cannot verify process identity for pid %d (script path %s does not match %s), refusing to report it as stopped", rp.Pid, scriptPath, rp.GetAbsPath())
+			}
+			// 重试后仍读不到且进程还活着：维持 #24 的保守语义。
+			return false, fmt.Errorf("failed to readlink script fd of pid %d, error: %v", rp.Pid, err)
 		}
 		rp.log.Debug("Plugin real path and script path", "plugin", rp.Plugin.Name, "abs_path", rp.GetAbsPath(), "script_path", scriptPath)
 		if scriptPath != rp.GetAbsPath() { // 脚本路径对不上：既不能误杀，也不能宣称已停止
-			return fmt.Errorf("cannot verify process identity for pid %d (script path %s does not match %s), refusing to report it as stopped", rp.Pid, scriptPath, rp.GetAbsPath())
+			return false, fmt.Errorf("cannot verify process identity for pid %d (script path %s does not match %s), refusing to report it as stopped", rp.Pid, scriptPath, rp.GetAbsPath())
 		}
-		return rp.killProcessGroup()
+		return false, nil
 	default: // 进程路径不匹配：认定为其他进程，不进行kill；但也不能宣称已停止
 		rp.log.Debug("Plugin is not the target process", "plugin", rp.Plugin.Name, "real_path", realPath)
-		return fmt.Errorf("cannot verify process identity for pid %d (exe %s does not match %s), refusing to report it as stopped", rp.Pid, realPath, want)
+		return false, fmt.Errorf("cannot verify process identity for pid %d (exe %s does not match %s), refusing to report it as stopped", rp.Pid, realPath, want)
 	}
 }
 

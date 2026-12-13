@@ -140,27 +140,10 @@ func TestPush_EndToEnd(t *testing.T) {
 		}
 		defer conn.Close()
 
-		nameBuf := make([]byte, PluginNameLen)
-		if _, err := io.ReadFull(conn, nameBuf); err != nil {
-			ch <- received{err: err}
-			return
-		}
-
-		lenBuf := make([]byte, 4)
-		if _, err := io.ReadFull(conn, lenBuf); err != nil {
-			ch <- received{err: err}
-			return
-		}
-		dataLen := binary.BigEndian.Uint32(lenBuf)
-
-		dataBuf := make([]byte, dataLen)
-		if _, err := io.ReadFull(conn, dataBuf); err != nil {
-			ch <- received{err: err}
-			return
-		}
-
-		name := strings.TrimRight(string(nameBuf), "\x00")
-		ch <- received{pluginName: name, data: dataBuf}
+		// 首帧是 SDK 握手（issue #6）：应答 ack，再读一条数据帧。
+		ackHandshakeThen(t, conn, func(name string, data []byte) {
+			ch <- received{pluginName: name, data: data}
+		})
 	}()
 
 	if err := Push("测试", []byte("hello world")); err != nil {
@@ -240,24 +223,10 @@ func TestPushMetricsData_EndToEnd(t *testing.T) {
 		}
 		defer conn.Close()
 
-		nameBuf := make([]byte, PluginNameLen)
-		if _, err := io.ReadFull(conn, nameBuf); err != nil {
-			ch <- received{err: err}
-			return
-		}
-		lenBuf := make([]byte, 4)
-		if _, err := io.ReadFull(conn, lenBuf); err != nil {
-			ch <- received{err: err}
-			return
-		}
-		dataLen := binary.BigEndian.Uint32(lenBuf)
-		payload := make([]byte, dataLen)
-		if _, err := io.ReadFull(conn, payload); err != nil {
-			ch <- received{err: err}
-			return
-		}
-		name := strings.TrimRight(string(nameBuf), "\x00")
-		ch <- received{pluginName: name, payload: payload}
+		// 首帧是 SDK 握手（issue #6）：应答 ack，再读一条数据帧。
+		ackHandshakeThen(t, conn, func(name string, data []byte) {
+			ch <- received{pluginName: name, payload: data}
+		})
 	}()
 
 	pluginName := "unit_test_plugin"

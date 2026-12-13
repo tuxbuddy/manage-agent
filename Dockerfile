@@ -1,7 +1,8 @@
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27-alpine AS builder
 RUN apk add --no-cache gcc musl-dev
 WORKDIR /build
 COPY go.mod go.sum ./
+COPY plugins/protocol/go.mod plugins/protocol/go.sum ./plugins/protocol/
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -ldflags "-s -w" -o manage-agent ./cmd/manage-agent

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 // isFileExist 判断 path 是否存在（文件或目录），os.Stat 无错即视为存在。
@@ -17,6 +19,15 @@ func isFileExist(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// 插件运行模式（issue #7）。取值是配置契约的一部分，只增不改。
+const (
+	// ModeCron 是默认模式：cron 到点拉起、超时回收（历史语义）。
+	ModeCron = "cron"
+	// ModeDaemon 是常驻模式：不参与 cron 周期拉起，由 Manager 负责
+	// Start → Supervise → Stop，崩溃按退避自动重启，停机走优雅退出协议。
+	ModeDaemon = "daemon"
+)
 
 // Plugin 插件配置
 type Plugin struct {
@@ -29,12 +40,55 @@ type Plugin struct {
 	Enable      bool   `json:"enable" yaml:"enable" toml:"enable"`
 	RunOnBoot   bool   `json:"run_on_boot" yaml:"run_on_boot" toml:"run_on_boot"`
 	Description string `json:"description" yaml:"description" toml:"description"`
+	// Mode 是运行模式（issue #7）：cron（默认，历史语义）或 daemon。
+	// 留空且 timeout < 0 时仍按「cron 调度的常驻进程」处理（历史行为：
+	// cron 到点时若已在跑则跳过），不自动升级为 daemon。
+	Mode string `json:"mode" yaml:"mode" toml:"mode"`
+	// ShutdownGraceSec 是 daemon 插件优雅退出的宽限期（秒）：SIGTERM 后
+	// 等待插件卸载探针、flush 数据并自行退出的时间；超时才 SIGKILL。
+	// <=0 时取 DefaultShutdownGraceSec。仅 daemon 模式使用。
+	ShutdownGraceSec int `json:"shutdown_grace_sec" yaml:"shutdown_grace_sec" toml:"shutdown_grace_sec"`
+	// RunAsUID / RunAsGid 是插件子进程的降权运行身份（issue #5：
+	// 采集进程不以特权运行）。nil = 继承 agent 身份（历史行为，BPF 探针
+	// 类特权插件需要）；仅设置 UID 时 GID 取同值（service 用户惯例）。
+	RunAsUID *int `json:"run_as_uid,omitempty" yaml:"run_as_uid,omitempty" toml:"run_as_uid,omitempty"`
+	RunAsGid *int `json:"run_as_gid,omitempty" yaml:"run_as_gid,omitempty" toml:"run_as_gid,omitempty"`
+	// SDKVersion 是插件声明的 SDK 协议版本（issue #6）。0/缺省 = 旧版
+	// 插件，走缺省兼容路径（absent-field default）；声明了但不落在 agent
+	// 支持范围内时加载被明确拒绝（见 Validate）。
+	SDKVersion int `json:"sdk_version,omitempty" yaml:"sdk_version,omitempty" toml:"sdk_version,omitempty"`
+	// Capabilities 是插件能力声明（issue #6）：机器可读的「能做什么、
+	// 风险级别、是否需要审批、运行前置条件」。与 SDK 握手载荷、控制面
+	// 插件清单共用同一份模型（plugins/sdk.Capabilities）。
+	Capabilities *sdk.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty" toml:"capabilities,omitempty"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`
 	// jitter 是从旧 6 段（带秒）表达式的秒位折算出的固定运行时抖动，
 	// 错峰语义等价迁移到 5 段方言后由调度循环在到点时追加；不参与序列化。
 	jitter time.Duration
 	log    logx.Logger
+}
+
+// DefaultShutdownGraceSec 是 daemon 插件 SIGTERM 后等待自行退出的默认宽限。
+const DefaultShutdownGraceSec = 10
+
+// IsDaemon 报告插件是否为常驻 daemon 模式（显式 mode: daemon）。
+// 历史 timeout < 0 的「cron 调度常驻进程」不算 daemon——保持兼容语义，
+// 需要完整守护生命周期的插件应显式声明 mode: daemon。
+func (p *Plugin) IsDaemon() bool {
+	return p.Mode == ModeDaemon
+}
+
+// ShutdownGrace 返回 daemon 优雅退出宽限期；<=0 取默认值，上限 120s。
+func (p *Plugin) ShutdownGrace() time.Duration {
+	sec := p.ShutdownGraceSec
+	if sec <= 0 {
+		sec = DefaultShutdownGraceSec
+	}
+	if sec > 120 {
+		sec = 120
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // Validate 插件配置校验
@@ -50,34 +104,63 @@ func (p *Plugin) Validate() error {
 		return fmt.Errorf("module %q: exec_path does not exist", p.Name)
 	}
 
-	if p.Cron == "" {
-		return fmt.Errorf("module %q: cron is required", p.Name)
+	switch p.Mode {
+	case "", ModeCron, ModeDaemon:
+	default:
+		return fmt.Errorf("module %q: unknown mode %q (want %q or %q)", p.Name, p.Mode, ModeCron, ModeDaemon)
 	}
 
-	// 处理cron表达式中的随机部分，保证同一进程生命周期内生成的随机值是固定的（启动时确定）
-	cronExpr, err := p.EvaluateCronExpr()
-	if err != nil {
-		return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
-	}
-	p.log.Debug("Evaluated cron expression", "cron", cronExpr)
+	// daemon 模式下 cron 可选（不参与 cron 周期拉起）；给了也校验形态，
+	// 便于将来把 cron 用作健康检查排期之类的扩展。
+	if p.Cron != "" || !p.IsDaemon() {
+		if p.Cron == "" {
+			return fmt.Errorf("module %q: cron is required", p.Name)
+		}
 
-	// 收敛到 5 段方言：旧 6 段（带秒）存量写法剥掉秒位，秒级错峰折算成
-	// 固定运行时抖动（语义等价），非常量秒位降级为分钟粒度并告警。
-	normalized, jitter, degraded, err := NormalizeCronSpec(cronExpr)
-	if err != nil {
-		return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
-	}
-	if degraded {
-		p.log.Warn("cron seconds field dropped: sub-minute cadence degrades to minute granularity",
-			"plugin", p.Name, "cron", cronExpr)
-	}
-	p.Cron = normalized
-	p.jitter = jitter
+		// 处理cron表达式中的随机部分，保证同一进程生命周期内生成的随机值是固定的（启动时确定）
+		cronExpr, err := p.EvaluateCronExpr()
+		if err != nil {
+			return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
+		}
+		p.log.Debug("Evaluated cron expression", "cron", cronExpr)
 
-	if p.Timeout > 7200 {
+		// 收敛到 5 段方言：旧 6 段（带秒）存量写法剥掉秒位，秒级错峰折算成
+		// 固定运行时抖动（语义等价），非常量秒位降级为分钟粒度并告警。
+		normalized, jitter, degraded, err := NormalizeCronSpec(cronExpr)
+		if err != nil {
+			return fmt.Errorf("module %q: cron expression is invalid: %v", p.Name, err)
+		}
+		if degraded {
+			p.log.Warn("cron seconds field dropped: sub-minute cadence degrades to minute granularity",
+				"plugin", p.Name, "cron", cronExpr)
+		}
+		p.Cron = normalized
+		p.jitter = jitter
+	}
+
+	// timeout > 7200 的截断只针对 cron 模式：daemon 由守护循环接管生命周期，
+	// 不受超时回收，也绝不能被上限截断（issue #7 验收）。timeout < 0 的
+	// 历史常驻语义不受影响。
+	if !p.IsDaemon() && p.Timeout > 7200 {
 		p.log.Warn("timeout is too long, setting to 7200",
 			"name", p.Name, "timeout", p.Timeout)
 		p.Timeout = 7200
+	}
+
+	// SDK 版本协商（issue #6）：声明了版本就必须落在 agent 支持范围内，
+	// 不兼容时明确拒绝加载（报错可见），而不是尽力而为地跑一个行为不
+	// 可预期的插件。缺省（0）= 旧版插件，保持双向兼容。
+	if p.SDKVersion != 0 && !sdk.IsSDKVersionSupported(p.SDKVersion) {
+		return fmt.Errorf(
+			"module %q: sdk_version %d is not supported (agent supports [%d,%d])",
+			p.Name, p.SDKVersion, sdk.MinSupportedSDKVersion, sdk.MaxSupportedSDKVersion)
+	}
+	if p.Capabilities != nil {
+		if !sdk.IsValidRiskLevel(p.Capabilities.RiskLevel) {
+			return fmt.Errorf(
+				"module %q: capabilities.risk_level %q is invalid (want %q / %q / %q or empty)",
+				p.Name, p.Capabilities.RiskLevel, sdk.RiskLevelLow, sdk.RiskLevelMedium, sdk.RiskLevelHigh)
+		}
 	}
 	return nil
 }
