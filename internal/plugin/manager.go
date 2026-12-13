@@ -503,15 +503,28 @@ func (m *Manager) setDaemonEnabledLocked(name string, plugin *Plugin, enabled bo
 			m.log.Warn("daemon supervisor did not exit in time", "plugin", name)
 		}
 		timer.Stop()
+	}
+	// 同步兜底：守护循环已退出（或超时）而实例仍在运行时，disable 必须
+	// 当场停掉它，不能把「期望停止」悬置给下一个事件循环。
+	m.Lock.Lock()
+	rp, still := m.RunningPlugins[name]
+	m.Lock.Unlock()
+	if still && rp != nil && !rp.exited() {
+		rp.manualStop.Store(true)
+		if err := rp.StopGracefully(plugin.ShutdownGrace()); err != nil {
+			// 停止失败：保留在运行表以便重试，错误如实返回。
+			return err
+		}
 		m.Lock.Lock()
-		stillRunning := false
-		if rp, still := m.RunningPlugins[name]; still && rp != nil && !rp.exited() {
-			stillRunning = true
+		if cur := m.RunningPlugins[name]; cur == rp {
+			delete(m.RunningPlugins, name)
 		}
 		m.Lock.Unlock()
-		if stillRunning {
-			return fmt.Errorf("daemon %s is still running after graceful stop window", name)
-		}
+	}
+	m.Lock.Lock()
+	defer m.Lock.Unlock()
+	if rp, still := m.RunningPlugins[name]; still && rp != nil && !rp.exited() {
+		return fmt.Errorf("daemon %s is still running after graceful stop window", name)
 	}
 	return nil
 }

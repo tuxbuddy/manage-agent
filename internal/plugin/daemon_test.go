@@ -355,7 +355,7 @@ func TestDaemonDisableStopsAndEnableRestarts(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
 	writeDaemonPlugin(t, confDir, execDir, "toggle",
-		"#!/bin/sh\nsleep 30\n", "")
+		"#!/bin/sh\nsleep 30\n", "shutdown_grace_sec: 2\n")
 
 	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
 	if err != nil {
@@ -374,7 +374,8 @@ func TestDaemonDisableStopsAndEnableRestarts(t *testing.T) {
 	if err := mgr.SetEnabled("toggle", false); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool {
+	// 停机窗口上限 = SIGTERM 宽限(2s) + SIGKILL 兜底等待(3s) + CI 慢调度余量。
+	waitFor(t, 15*time.Second, func() bool {
 		s := mgr.Snapshot()
 		return len(s) == 1 && !s[0].Running && s[0].Status == "disabled"
 	}, "daemon should be stopped after disable")
@@ -397,7 +398,7 @@ func TestDaemonStopNowNoRestart(t *testing.T) {
 	confDir := t.TempDir()
 	execDir := t.TempDir()
 	writeDaemonPlugin(t, confDir, execDir, "stoppable",
-		"#!/bin/sh\nsleep 30\n", "")
+		"#!/bin/sh\nsleep 30\n", "shutdown_grace_sec: 2\n")
 
 	mgr, err := NewPluginManager(&config.Config{PluginsConfDir: confDir}, newTestLogger())
 	if err != nil {
@@ -417,7 +418,8 @@ func TestDaemonStopNowNoRestart(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	waitFor(t, 3*time.Second, func() bool {
+	// 停机窗口上限 = SIGTERM 宽限(2s) + SIGKILL 兜底等待(3s) + CI 慢调度余量。
+	waitFor(t, 15*time.Second, func() bool {
 		s := mgr.Snapshot()
 		return len(s) == 1 && !s[0].Running
 	}, "daemon should be stopped")
