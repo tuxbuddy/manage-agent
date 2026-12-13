@@ -56,11 +56,11 @@ func setWorkingDir() {
 // pluginCapability 是与 manifest capabilities 同口径的能力声明（issue #6）。
 func pluginCapability() *sdk.Capabilities {
 	return &sdk.Capabilities{
-		Name:            "linux.disk.health.read",
-		Version:         "v1",
-		Provider:        "manage-agent",
-		RiskLevel:       sdk.RiskLevelLow,
-		ReadOnly:        true,
+		Name:             "linux.disk.health.read",
+		Version:          "v1",
+		Provider:         "manage-agent",
+		RiskLevel:        sdk.RiskLevelLow,
+		ReadOnly:         true,
 		ApprovalRequired: false,
 		Requirements: sdk.Requirements{
 			OS:         "linux",
@@ -106,7 +106,8 @@ func collectAll(ctx context.Context, lookback time.Duration, statePath string, s
 
 	// 趋势状态：首跑（文件不存在）= 可建基线；损坏 = 本轮无趋势并附注。
 	prev, stateErr := loadState(statePath)
-	res.StateOK = stateErr == nil
+	// 首跑（文件不存在）也算可建基线：本轮结束后落盘，下轮起有趋势。
+	res.StateOK = stateErr == nil || os.IsNotExist(stateErr)
 	if stateErr != nil && !os.IsNotExist(stateErr) {
 		res.Note = "趋势状态文件不可读（本轮无趋势判定）: " + firstLine(stateErr.Error())
 	}

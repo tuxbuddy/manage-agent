@@ -23,7 +23,7 @@ const (
 	riskCriticalUncorrectable = 1
 	riskCriticalMediaErrors   = 1
 	// SSD 寿命消耗阈值。
-	riskWarnPercentUsed   = 80
+	riskWarnPercentUsed     = 80
 	riskCriticalPercentUsed = 95
 	// kmsg 兜底窗口内 I/O 错误行数阈值（issue 案例是聚集性坏区）。
 	riskKmsgCritical = 50
@@ -100,12 +100,12 @@ func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 // devState 是单设备上次采集快照。
 type devState struct {
-	Reallocated   uint64 `json:"reallocated,omitempty"`
-	Pending       uint64 `json:"pending,omitempty"`
-	Uncorrectable uint64 `json:"uncorrectable,omitempty"`
-	MediaErrors   uint64 `json:"media_errors,omitempty"`
-	PercentageUsed int64 `json:"percentage_used,omitempty"`
-	At            string `json:"at,omitempty"`
+	Reallocated    uint64 `json:"reallocated,omitempty"`
+	Pending        uint64 `json:"pending,omitempty"`
+	Uncorrectable  uint64 `json:"uncorrectable,omitempty"`
+	MediaErrors    uint64 `json:"media_errors,omitempty"`
+	PercentageUsed int64  `json:"percentage_used,omitempty"`
+	At             string `json:"at,omitempty"`
 }
 
 // stateFile 是趋势状态整体（落盘在插件工作目录，读写均 best-effort）。

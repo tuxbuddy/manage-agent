@@ -79,10 +79,10 @@ func TestKmsgErrorsForDisk(t *testing.T) {
 func TestAssessDeviceSmartThresholds(t *testing.T) {
 	clean := &SMARTData{Source: "smartctl-ata", PercentageUsed: -1, CriticalWarning: -1}
 	cases := []struct {
-		name  string
-		in    assessInput
-		want  string
-		sub   string
+		name string
+		in   assessInput
+		want string
+		sub  string
 	}{
 		{
 			name: "全部干净",

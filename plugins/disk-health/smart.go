@@ -14,8 +14,8 @@ type SMARTData struct {
 	// Source 标注数据来源：smartctl-ata / smartctl-nvme / nvme-cli。
 	Source string
 	// Reallocated / Pending / Uncorrectable 是 ATA 坏盘三要素。
-	Reallocated  uint64
-	Pending      uint64
+	Reallocated   uint64
+	Pending       uint64
 	Uncorrectable uint64
 	// MediaErrors / PercentageUsed / CriticalWarning 是 NVMe 健康项
 	// （NVMe 无重分配扇区概念，用介质错误与寿命百分比）。
@@ -101,7 +101,8 @@ func (c *smartCollector) collect(ctx context.Context, dev string) (*SMARTData, s
 // ---- 解析（纯函数，供单测） ----
 
 // ataAttrRe 匹配 smartctl -A 的 ATA 属性行：
-//   5 Reallocated_Sector_Ct 0x0033 100 100 010 Pre-fail Always - 0
+//
+//	5 Reallocated_Sector_Ct 0x0033 100 100 010 Pre-fail Always - 0
 var ataAttrRe = regexp.MustCompile(`^\s*(\d+)\s+([A-Za-z0-9_\-]+)\s+0x[0-9a-fA-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.*)$`)
 
 // parseSmartctl 解析 smartctl -A 输出：先按 NVMe 形态，再按 ATA 属性表。

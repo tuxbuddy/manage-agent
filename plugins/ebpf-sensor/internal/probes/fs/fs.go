@@ -397,15 +397,15 @@ func (p *Probe) emitWindow(st windowStats) error {
 	}
 
 	fields := map[string]any{
-		"probe":         Name,
-		"window_start":  st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
-		"window_end":    st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
-		"errors":        total,
-		"dev_count":     len(perDev),
-		"quality":       overall,
+		"probe":          Name,
+		"window_start":   st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
+		"window_end":     st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
+		"errors":         total,
+		"dev_count":      len(perDev),
+		"quality":        overall,
 		"detail_emitted": st.Counters.Emitted,
 		"detail_dropped": st.Counters.Dropped,
-		"per_dev":       perDev,
+		"per_dev":        perDev,
 	}
 	if len(reasons) > 0 {
 		fields["degraded_reason"] = strings.Join(dedupe(reasons), "; ")
@@ -510,7 +510,7 @@ func decodeErrorEvent(raw []byte) (ErrorEvent, error) {
 type windowStats struct {
 	WindowStart, WindowEnd time.Time
 	DevErrs                map[uint32]uint64 // tracepoint 按设备计数（窗口内）
-	Counters               fsFsCounters     // 全局 errors/emitted/dropped
+	Counters               fsFsCounters      // 全局 errors/emitted/dropped
 	SysfsErr               string            // sysfs 读取失败原因（空=可用）
 	HadBaseline            bool              // 本窗口前是否已建立过 sysfs 基线
 	SysfsDiff              map[uint32]uint64 // sysfs 累计值窗口增量

@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -87,3 +88,33 @@ func TestKmsgTimestamp(t *testing.T) {
 	}
 }
 
+// TestScanKmsgReadStopsOnEAGAIN：读端追平（EAGAIN）必须立即结束扫描——
+// 这是「裸 syscall 而非 os.File」的回归护栏：poller 语义下这里会永远阻塞
+// （容器实测挂死，见 kmsg.go 头注释）。
+func TestScanKmsgReadStopsOnEAGAIN(t *testing.T) {
+	rec := kmsgLine(1000, "blk_update_request: I/O error, dev sdd, sector 7 op 0x0:(READ 0)")
+	calls := 0
+	scan := scanKmsgRead(0, func(buf []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return copy(buf, rec), nil
+		}
+		return 0, syscall.EAGAIN
+	})
+	if !scan.Available || scan.Total != 1 || scan.ByDev["sdd"] != 1 {
+		t.Fatalf("scan = %+v", scan)
+	}
+	if calls != 2 {
+		t.Fatalf("应在第 2 次读（EAGAIN）停止，calls=%d", calls)
+	}
+}
+
+// TestScanKmsgReadErrorBeforeData：首读即硬错误 → Available=false + 原因。
+func TestScanKmsgReadErrorBeforeData(t *testing.T) {
+	scan := scanKmsgRead(0, func(buf []byte) (int, error) {
+		return 0, syscall.EPERM
+	})
+	if scan.Available || scan.Reason == "" {
+		t.Fatalf("硬错误应不可用: %+v", scan)
+	}
+}

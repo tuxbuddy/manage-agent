@@ -28,7 +28,7 @@ func TestBuildGroupsSmartMode(t *testing.T) {
 			},
 		},
 		Kmsg: KmsgScan{Available: true, Total: 2,
-			ByDev: map[string]int64{"sda": 2},
+			ByDev:   map[string]int64{"sda": 2},
 			Samples: []string{"blk_update_request: I/O error, dev sda, sector 1"}},
 	}
 	groups := buildGroups(res)

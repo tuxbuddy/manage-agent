@@ -1,11 +1,12 @@
 package main
 
 import (
-	"syscall"
+	"errors"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // /dev/kmsg 兜底扫描（issue #44 第 4 条降级路径）：USB 桥接/RAID 后
@@ -32,37 +33,51 @@ var kmsgIOErrorPats = []string{
 }
 
 // kmsgDevRe 从错误行提取设备名：
-//   "blk_update_request: I/O error, dev sda, sector …"
-//   "Buffer I/O error on dev sda1, logical block …"
+//
+//	"blk_update_request: I/O error, dev sda, sector …"
+//	"Buffer I/O error on dev sda1, logical block …"
 var kmsgDevRe = regexp.MustCompile(`dev ([A-Za-z0-9]+)`)
 
 // KmsgScan 是一次 kmsg 扫描结果。
 type KmsgScan struct {
-	Available bool     // /dev/kmsg 可读
-	Reason    string   // 不可用原因（Available=false 时非空）
-	Truncated bool     // 触达扫描上限（计数是下界）
-	Total     int64    // 窗口内 I/O 错误行总数
+	Available bool             // /dev/kmsg 可读
+	Reason    string           // 不可用原因（Available=false 时非空）
+	Truncated bool             // 触达扫描上限（计数是下界）
+	Total     int64            // 窗口内 I/O 错误行总数
 	ByDev     map[string]int64 // 设备名 → 行数（未识别设备归 "unknown"）
-	Samples   []string // 有界样本（≤kmsgMaxSamples，单条截断）
-	Records   int64    // 实际扫描的记录数（观测覆盖度）
+	Samples   []string         // 有界样本（≤kmsgMaxSamples，单条截断）
+	Records   int64            // 实际扫描的记录数（观测覆盖度）
 }
 
 // scanKmsg 扫描 /dev/kmsg：cutoffUS 为 kmsg 时间戳下界（微秒，与 /proc/
 // uptime 同源的开机以来时钟）；上限常量见 kmsgMax*。
+//
+// 实现要点：必须用裸 syscall（O_NONBLOCK + syscall.Read），不能走
+// os.File.Read——Go 运行时会把字符设备挂进 poller，Read 在「已追平、
+// 无新消息」时阻塞等下一条内核消息而不是返回 EAGAIN，整轮采集会挂死
+// （容器实测踩过：disk_health 卡在 kmsg 扫描直到被杀）。
 func scanKmsg(cutoffUS int64) KmsgScan {
-	scan := KmsgScan{ByDev: map[string]int64{}}
-	f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open("/dev/kmsg", syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		scan.Reason = "open /dev/kmsg: " + firstLine(err.Error())
-		return scan
+		return KmsgScan{
+			ByDev:  map[string]int64{},
+			Reason: "open /dev/kmsg: " + firstLine(err.Error()),
+		}
 	}
-	defer f.Close()
-	scan.Available = true
+	defer syscall.Close(fd)
+	return scanKmsgRead(cutoffUS, func(buf []byte) (int, error) {
+		return syscall.Read(fd, buf)
+	})
+}
 
+// scanKmsgRead 是扫描主循环（read 注入点，单测用假读端覆盖 EAGAIN
+// 追平语义与上限截断）。
+func scanKmsgRead(cutoffUS int64, read func([]byte) (int, error)) KmsgScan {
+	scan := KmsgScan{ByDev: map[string]int64{}, Available: true}
 	buf := make([]byte, kmsgReadBuf)
 	var bytes int64
 	for scan.Records < kmsgMaxRecords && bytes < kmsgMaxBytes {
-		n, err := f.Read(buf)
+		n, err := read(buf)
 		if n > 0 {
 			bytes += int64(n)
 			scan.Records++
@@ -173,6 +188,5 @@ func uptimeSeconds() (float64, error) {
 
 // isAgain 判断「非阻塞读已追平」类错误（EAGAIN/EWOULDBLOCK）。
 func isAgain(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "resource temporarily unavailable") ||
-		strings.Contains(err.Error(), "try again"))
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
 }
