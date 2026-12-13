@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
@@ -81,6 +83,7 @@ func runDoctor(timeout time.Duration) {
 		Report    features.Report          `json:"report"`
 		Features  []features.FeatureBit    `json:"features"`
 		Probes    []features.ProbeDecision `json:"probes"`
+		Lease     lease.State              `json:"probe_lease"`
 	}{
 		Plugin:    "ebpf_sensor",
 		Version:   pluginVersion,
@@ -88,6 +91,7 @@ func runDoctor(timeout time.Duration) {
 		Report:    rep,
 		Features:  features.SharedFeatureBits(rep),
 		Probes:    decisions,
+		Lease:     lease.New("").Inspect(),
 	}
 
 	enc := json.NewEncoder(os.Stdout)
@@ -133,6 +137,62 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 		"cgroup":         cgroupPath,
 		"cgroup_error":   errString(cgErr),
 	})
+
+	// #20：宿主侧本地探针租约（/run/system-monitor-probe/probe.lease）。
+	// 挂载常驻探针前 Acquire；被有效占用（system-monitor 或双实例）时
+	// 输出结构化 lease 状态并拒绝运行；运行期按 TTL/3 续约，退出时释放。
+	lm := lease.New("")
+	acquired, acqErr := lm.Acquire(lease.OwnerSensor, os.Getpid(), names, lease.DefaultTTL, mapBudget)
+	if acqErr != nil {
+		var held *lease.HeldError
+		reason := acqErr.Error()
+		if errors.As(acqErr, &held) {
+			_ = em.EmitSensorRecord("lease.status", map[string]any{
+				"phase":      "conflict",
+				"holder":     held.Lease.Owner,
+				"holder_pid": held.Lease.PID,
+				"expires_at": held.Lease.ExpiresAt,
+				"probes":     held.Lease.Probes,
+			})
+		}
+		_ = em.EmitSensorRecord("probe.status", map[string]any{
+			"probe":  names,
+			"phase":  "skipped",
+			"reason": "probe lease unavailable: " + reason,
+		})
+		return
+	}
+	_ = em.EmitSensorRecord("lease.status", map[string]any{
+		"phase":      "acquired",
+		"owner":      acquired.Owner,
+		"pid":        acquired.PID,
+		"probes":     acquired.Probes,
+		"expires_at": acquired.ExpiresAt,
+		"path":       lm.Path(),
+	})
+	go func() {
+		t := time.NewTicker(lease.DefaultTTL / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, err := lm.Renew(lease.OwnerSensor, os.Getpid(), lease.DefaultTTL); err != nil {
+					_ = em.EmitSensorRecord("lease.status", map[string]any{
+						"phase": "renew-failed", "reason": err.Error(),
+					})
+				}
+			}
+		}
+	}()
+	defer func() {
+		if err := lm.Release(lease.OwnerSensor, os.Getpid()); err != nil {
+			_ = em.EmitSensorRecord("lease.status", map[string]any{
+				"phase": "release-failed", "reason": err.Error(),
+			})
+		}
+	}()
 
 	_ = em.EmitSensorRecord("probe.status", map[string]any{
 		"probe":    names,
