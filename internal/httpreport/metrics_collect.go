@@ -8,7 +8,23 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
+
+// NewHostSource 返回主机 /proc 指标的 scrape 取数闭包：与控制面上报的
+// Collect 同一实现、独立实例（CPU/网卡差分状态互不影响），scrape 时才执行。
+func NewHostSource() func() []metrics.Sample {
+	c := &metricsCollector{}
+	return func() []metrics.Sample {
+		collected := c.Collect()
+		out := make([]metrics.Sample, 0, len(collected))
+		for _, s := range collected {
+			out = append(out, metrics.Sample{Name: s.Metric, Value: s.Value})
+		}
+		return out
+	}
+}
 
 type cpuSnapshot struct {
 	total uint64

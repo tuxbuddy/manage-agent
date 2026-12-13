@@ -10,6 +10,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
@@ -89,6 +90,8 @@ func (w *commandWorker) loop(ctx context.Context, queue <-chan CommandTask) {
 // 不满足即拒绝执行，并以 status="denied" 的 CommandReport 回执，
 // 控制面据此区分「节点拒了」与「执行失败」。
 func (w *commandWorker) process(ctx context.Context, task CommandTask) {
+	metrics.CommandsRunning.Inc()
+	defer metrics.CommandsRunning.Dec()
 	// Outbox 去重（issue #3）：该命令已有未投递结果时不再重复执行
 	// （防重复变更），只把存量结果提前到本轮补发。
 	if w.outbox != nil {
@@ -167,6 +170,8 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 		"status", execution.Status,
 		"exit_code", execution.ExitCode,
 		"elapsed", time.Since(started))
+	// 执行耗时只对真正执行过的任务取样；拒绝回执在 deliver 里只计数。
+	metrics.CommandDuration.Observe(time.Since(started).Seconds())
 
 	w.deliver(ctx, task, CommandReport{
 		Status:     execution.Status,
@@ -185,6 +190,8 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 // acked，失败排期后由 Dispatcher 慢速补发——进程退出/断线都不再丢结果。
 // 无 Outbox 时退化为旧的「尽力而为 + 指数退避直传」。
 func (w *commandWorker) deliver(ctx context.Context, task CommandTask, report CommandReport) {
+	// 结果计数的唯一出口：执行、超时、策略拒绝都汇到这里，按状态归一。
+	metrics.CommandsTotal.WithLabelValues(metrics.StatusResult(report.Status)).Inc()
 	if w.outbox == nil {
 		w.sendWithRetry(ctx, task.ActionID, report)
 		return

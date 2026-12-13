@@ -30,6 +30,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/httpreport"
 	"github.com/tuxbuddy/manage-agent/internal/identity"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	"github.com/tuxbuddy/manage-agent/internal/reconcile"
@@ -110,6 +111,29 @@ func run() error {
 
 	log.Info("starting manage-agent", "version", version.String())
 
+	// 本地指标面：Prometheus 拉取式 /metrics（对齐华佗的抓取形态）。
+	// 缺省仅监听回环、bind 失败降级为日志——指标面不可用不影响主职责；
+	// 主机采样（host_*）scrape 时现场读 /proc，与控制面上报互不干扰。
+	if cfg.Metrics.Enabled {
+		metrics.Init("manage-agent", version.Version)
+		metricsSrv, msErr := metrics.StartServer(cfg.Metrics.Listen, cfg.Metrics.Path, log)
+		if msErr != nil {
+			log.Warn("metrics endpoint disabled; bind failed",
+				"listen", cfg.Metrics.Listen, logx.ErrKey, msErr)
+		} else {
+			log.Info("metrics endpoint started",
+				"listen", metricsSrv.Addr(), "path", cfg.Metrics.Path)
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = metricsSrv.Shutdown(shutdownCtx)
+			}()
+		}
+		if cfg.Metrics.Host {
+			metrics.SetHostSource(httpreport.NewHostSource())
+		}
+	}
+
 	// 配置应用器与运行时热值（manage-agent#27）。
 	//
 	// applier 是进程级的：控制面下发配置后由它校验、热生效、原子落盘并推进版本号；
@@ -180,6 +204,9 @@ func run() error {
 			pluginManager = pm
 			pluginManager.Start()
 			defer pluginManager.Stop()
+			metrics.SetPluginSource(func() []metrics.PluginSnapshot {
+				return pluginSnapshots(pluginManager.Snapshot())
+			})
 		}
 		controlPlane := cfg.ControlPlane
 		controlPlane.PluginsConfDir = cfg.PluginsConfDir
@@ -362,6 +389,7 @@ func connectionSupervisor(
 		// 小数据上报器
 		reporter := data.NewReporter(conn, agentID, log)
 		reporter.Start()
+		metrics.SetSmallDataSource(reporter.SmallDataStats)
 
 		// 帧调度器
 		dispatcher := connector.NewDispatcher(log)
@@ -451,6 +479,7 @@ func connectionSupervisor(
 			largeReporter = data.NewLargeReporter(conn, store, agentID, lrCfg, log)
 			largeReporter.RegisterHandlers(dispatcher)
 			reporter.SetLargeReporter(largeReporter)
+			metrics.SetLargeDataSource(largeReporter.LargeDataStats)
 		}
 
 		// 启动 ReadLoop
@@ -473,6 +502,9 @@ func connectionSupervisor(
 			log.Error("failed to start plugin manager", logx.ErrKey, pluginErr)
 		} else {
 			pluginManager.Start()
+			metrics.SetPluginSource(func() []metrics.PluginSnapshot {
+				return pluginSnapshots(pluginManager.Snapshot())
+			})
 		}
 
 		// 内置数据采集器
@@ -566,6 +598,26 @@ func collectorConfigFrom(y *config.CollectorConfig) data.CollectorConfig {
 		cfg.PayloadSize = y.PayloadBytes
 	}
 	return cfg
+}
+
+// pluginSnapshots 把插件管理器的只读快照转成指标面载荷（有界：条目数
+// 等于已配置插件数，状态值收敛到有界枚举）。
+func pluginSnapshots(list []plugin.Status) []metrics.PluginSnapshot {
+	out := make([]metrics.PluginSnapshot, 0, len(list))
+	for _, st := range list {
+		var lastRun int64
+		if st.LastRunAt != nil {
+			lastRun = st.LastRunAt.Unix()
+		}
+		out = append(out, metrics.PluginSnapshot{
+			Name:         st.Name,
+			Enabled:      st.Enabled,
+			State:        st.Status,
+			RestartCount: st.RestartCount,
+			LastRunUnix:  lastRun,
+		})
+	}
+	return out
 }
 
 func getUUID() string {

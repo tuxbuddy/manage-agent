@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
 	datapb "github.com/tuxbuddy/manage-agent/plugins/protocol/data"
@@ -100,6 +101,19 @@ type largeMetrics struct {
 	oversizeDropped  uint64
 	framesResent     uint64
 	restartsReceived uint64
+}
+
+// LargeDataStats 返回累计计数快照（本地指标面拉取式采集）。
+// 计数随连接代际（epoch）重置，Prometheus 侧按 counter reset 语义处理。
+func (r *LargeReporter) LargeDataStats() metrics.LargeDataSnapshot {
+	return metrics.LargeDataSnapshot{
+		SessionsStarted:  atomic.LoadUint64(&r.metrics.sessionsStarted),
+		SessionsFinished: atomic.LoadUint64(&r.metrics.sessionsFinished),
+		SessionsFailed:   atomic.LoadUint64(&r.metrics.sessionsFailed),
+		OversizeDropped:  atomic.LoadUint64(&r.metrics.oversizeDropped),
+		FramesResent:     atomic.LoadUint64(&r.metrics.framesResent),
+		RestartsReceived: atomic.LoadUint64(&r.metrics.restartsReceived),
+	}
 }
 
 // NewLargeReporter 构造一个绑定到指定 agent_id 的 reporter。

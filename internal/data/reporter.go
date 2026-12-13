@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tuxbuddy/manage-agent/internal/connector"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/protocol"
 	commonpb "github.com/tuxbuddy/manage-agent/plugins/protocol/common"
 	datapb "github.com/tuxbuddy/manage-agent/plugins/protocol/data"
@@ -225,6 +226,20 @@ func (r *Reporter) retryLoop() {
 				atomic.AddUint64(&r.metrics.sentTotal, 1)
 			}
 		}
+	}
+}
+
+// SmallDataStats 返回本代际累计计数快照（本地指标面拉取式采集）。
+// 计数随连接代际（epoch）重置，Prometheus 侧按 counter reset 语义处理。
+func (r *Reporter) SmallDataStats() metrics.SmallDataSnapshot {
+	return metrics.SmallDataSnapshot{
+		Sent:       atomic.LoadUint64(&r.metrics.sentTotal),
+		AckSuccess: atomic.LoadUint64(&r.metrics.ackSuccessTotal),
+		AckFail:    atomic.LoadUint64(&r.metrics.ackFailTotal),
+		Retry:      atomic.LoadUint64(&r.metrics.retryTotal),
+		Drop:       atomic.LoadUint64(&r.metrics.dropTotal),
+		QueueDrop:  r.pending.DropOldestCount(),
+		QueueDepth: uint64(r.pending.Depth()),
 	}
 }
 

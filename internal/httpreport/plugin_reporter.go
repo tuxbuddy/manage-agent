@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
 const (
@@ -243,8 +245,10 @@ func (r *PluginReporter) uploadOne(ctx context.Context, tier telemetryTier, item
 		err = r.client.UploadPluginData(callCtx, id, item.data)
 		cancel()
 		if err == nil {
+			elapsed := time.Since(started)
 			r.uploadLatencyCount.Add(1)
-			r.uploadLatencyNanos.Add(int64(time.Since(started)))
+			r.uploadLatencyNanos.Add(int64(elapsed))
+			metrics.ObserveTelemetryUpload(string(tier), elapsed)
 			return true
 		}
 		if ctx.Err() != nil {
@@ -486,6 +490,16 @@ func (r *PluginReporter) Stats() TelemetryStats {
 		stats.AvgUploadMillis = float64(r.uploadLatencyNanos.Load()) / float64(n) / float64(time.Millisecond)
 	}
 	return stats
+}
+
+// QueueDepths 返回三条层级队列的当前深度（拉取式指标用；len 对 channel
+// 天然并发安全）。
+func (r *PluginReporter) QueueDepths() map[string]int {
+	return map[string]int{
+		string(tierMetrics):   len(r.metricQ),
+		string(tierEvents):    len(r.eventQ),
+		string(tierArtifacts): len(r.artifactQ),
+	}
 }
 
 // droppedFor 返回指定层级的丢弃总数（节流告警用）。

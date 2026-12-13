@@ -13,6 +13,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -69,7 +70,9 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 					continue
 				}
 			}
+			opsStarted := time.Now()
 			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins, pol)
+			metrics.ObserveOps(report.Status, time.Since(opsStarted))
 			deliverOpsReport(ctx, ob, client, id, task.TargetID, report, log)
 			if restart {
 				log.Info("restarting agent after ops task", "target_id", task.TargetID)
@@ -159,6 +162,15 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			return
 		}
 		samples := collector.Collect()
+		// agent 自身健康样本复用同一上报链路：控制台「整机监控」页无需
+		// 新增接口即可看到 agent 进程资源与管道自监控（agent_* 系列）。
+		if self := metrics.SelfSamples(); len(self) > 0 {
+			ts := time.Now().Unix()
+			tags := sourceTags()
+			for _, s := range self {
+				samples = append(samples, MetricSample{Metric: s.Name, Value: s.Value, TS: ts, Tags: tags})
+			}
+		}
 		if len(pending) > 0 {
 			samples = append(pending, samples...)
 			pending = nil
@@ -173,8 +185,12 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			if ctx.Err() == nil {
 				log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
 			}
+			metrics.MetricsPushTotal.WithLabelValues("error").Inc()
 			pending = append([]MetricSample(nil), samples...)
+		} else {
+			metrics.MetricsPushTotal.WithLabelValues("success").Inc()
 		}
+		metrics.MetricsPushPending.Set(float64(len(pending)))
 	}
 	upload()
 	ticker := time.NewTicker(jitterInterval(interval))
@@ -202,6 +218,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 		if id == 0 {
 			return
 		}
+		started := time.Now()
 		inventory := CollectInventory(dataDir, plugins)
 		// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
 		// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
@@ -210,11 +227,15 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 		var err error
 		for attempt := 0; attempt < 3; attempt++ {
 			if err = client.UploadInventory(ctx, id, inventory); err == nil {
+				metrics.InventoryUploadsTotal.WithLabelValues("success").Inc()
+				metrics.InventoryLastSuccess.SetToCurrentTime()
+				metrics.InventoryDuration.Observe(time.Since(started).Seconds())
 				if ctx.Err() == nil {
 					log.Info("inventory uploaded", "packages", len(inventory.Packages))
 				}
 				return
 			}
+			metrics.InventoryUploadsTotal.WithLabelValues("error").Inc()
 			if ctx.Err() != nil {
 				return
 			}
@@ -226,6 +247,7 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 			case <-time.After(time.Duration(attempt+1) * time.Second):
 			}
 		}
+		metrics.InventoryDuration.Observe(time.Since(started).Seconds())
 		if ctx.Err() == nil {
 			log.Warn("inventory upload dropped after retries", logx.ErrKey, err)
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/oekit/logx"
@@ -52,6 +53,21 @@ type Dispatcher struct {
 	interval time.Duration
 	batch    int
 	log      logx.Logger
+
+	// 补发累计计数（拉取式指标用；只增不减，无锁读取）。
+	replaySent   atomic.Int64
+	replayFailed atomic.Int64
+}
+
+// DispatcherStats 是补发循环的累计计数快照。
+type DispatcherStats struct {
+	Sent   int64
+	Failed int64
+}
+
+// Stats 返回累计补发计数（本地指标面拉取式采集）。
+func (d *Dispatcher) Stats() DispatcherStats {
+	return DispatcherStats{Sent: d.replaySent.Load(), Failed: d.replayFailed.Load()}
 }
 
 // NewDispatcher 构造补发器。senders 按 kind 分发（command/ops）；缺
@@ -95,6 +111,10 @@ func (d *Dispatcher) Run(ctx context.Context) {
 // ReplayOnce 执行一轮补发：容量治理 → 取到期条目 → 逐条投递。
 // 返回 (成功数, 失败数)。单条失败不阻塞其余条目。
 func (d *Dispatcher) ReplayOnce(ctx context.Context) (sent, failed int) {
+	defer func() {
+		d.replaySent.Add(int64(sent))
+		d.replayFailed.Add(int64(failed))
+	}()
 	now := time.Now().Unix()
 	if _, _, err := d.store.EnforceLimits(now); err != nil && ctx.Err() == nil {
 		d.log.Warn("outbox limit enforcement failed", logx.ErrKey, err)

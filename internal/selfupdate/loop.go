@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
 // 补充事件名（相对规格 §9.2 的扩展：清单与下载失败需要可区分的终态）。
@@ -157,6 +158,7 @@ func (l *Loop) Run(ctx context.Context) {
 		err := l.RunOnce(ctx)
 		wait := l.effective().PollInterval
 		if err != nil {
+			metrics.SelfupdateRoundsTotal.WithLabelValues("error").Inc()
 			l.log.Warn("self-update round failed", logx.ErrKey, err)
 			wait = backoff
 			backoff *= 2
@@ -164,6 +166,7 @@ func (l *Loop) Run(ctx context.Context) {
 				backoff = 30 * time.Minute
 			}
 		} else {
+			metrics.SelfupdateRoundsTotal.WithLabelValues("ok").Inc()
 			backoff = time.Minute
 		}
 		wait += l.jitter()
@@ -286,6 +289,7 @@ func (l *Loop) RunOnce(ctx context.Context) error {
 		_ = l.store.RemovePending()
 		return err
 	}
+	metrics.SelfupdateUpdatesTotal.Inc()
 	l.log.Info("self-update: binary replaced, exiting for supervisor restart",
 		"from", l.cfg.CurrentVersion, "to", rel.Version)
 	_ = l.journal.Append(Event{Event: EventReplaced, FromVersion: l.cfg.CurrentVersion, ToVersion: rel.Version,

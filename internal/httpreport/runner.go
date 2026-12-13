@@ -15,6 +15,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
@@ -206,6 +207,17 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 				disp.SetInterval(time.Duration(cfg.Outbox.ReplayIntervalSec) * time.Second)
 			}
 			go disp.Run(runCtx)
+			// Outbox 自监控接入本地指标面（拉取式；store.Stats 走 SQLite 计数，
+			// 仅在 scrape 时执行）。
+			metrics.SetOutboxSource(func() metrics.OutboxSnapshot {
+				snap := metrics.OutboxSnapshot{}
+				if st, stErr := store.Stats(); stErr == nil {
+					snap.Pending, snap.Acked, snap.Exhausted = int64(st.Pending), int64(st.Acked), int64(st.Exhausted)
+				}
+				ds := disp.Stats()
+				snap.ReplaySent, snap.ReplayFailed = ds.Sent, ds.Failed
+				return snap
+			})
 			if stats, statsErr := store.Stats(); statsErr == nil && stats.Pending > 0 {
 				log.Info("report outbox has unreported results; replay started",
 					"path", obPath, "pending", stats.Pending)
@@ -216,6 +228,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 	}
 
 	commandQueue := make(chan CommandTask, 64)
+	// 命令队列深度接入本地指标面（拉取式：scrape 时 len(channel)）。
+	metrics.SetCommandQueueSource(func() int { return len(commandQueue) })
 	var commandWorkers sync.WaitGroup
 	var loops sync.WaitGroup
 	commandInterval := time.Duration(cfg.CommandPollIntervalSec) * time.Second
@@ -469,6 +483,20 @@ func startPluginSocket(ctx context.Context, cfg config.ControlPlaneConfig, clien
 	reporter := NewPluginReporter(ctx, client, agentID, log, TelemetryOptions{
 		SpoolDir:      spoolDir,
 		SpoolMaxBytes: cfg.TelemetrySpoolMaxMB << 20,
+	})
+	// 遥测管道自监控接入本地指标面（拉取式：仅 scrape 时读快照）。
+	metrics.SetTelemetrySource(func() metrics.TelemetrySnapshot {
+		st := reporter.Stats()
+		return metrics.TelemetrySnapshot{
+			Dropped:        st.Dropped,
+			Spooled:        st.Spooled,
+			Replayed:       st.Replayed,
+			ReplayFailed:   st.ReplayFailed,
+			UploadFailures: st.UploadFailures,
+			QueueDepth:     reporter.QueueDepths(),
+			SpoolItems:     st.SpoolItems,
+			SpoolBytes:     st.SpoolBytes,
+		}
 	})
 	server := dc.NewServer(socket, log, reporter)
 	if err := server.Start(); err != nil {

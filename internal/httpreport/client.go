@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
 const requestTimeout = 30 * time.Second
@@ -260,11 +261,15 @@ func (c *Client) Ack(ctx context.Context, agentID, distributionID uint64, status
 }
 
 // UploadPluginData 把插件原始（已 zlib 压缩的 PluginData）上报到控制面。
-func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []byte) error {
+func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []byte) (err error) {
 	if len(data) == 0 {
 		return errors.New("empty plugin payload")
 	}
 	path := fmt.Sprintf("/api/v1/agents/%d/plugin-data", agentID)
+	started := time.Now()
+	defer func() {
+		metrics.ObserveCP(metrics.CPOp(http.MethodPost, path), time.Since(started), err)
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -307,7 +312,13 @@ type envelope struct {
 
 func (c *Client) call(ctx context.Context, method, path string, body any, headers map[string]string,
 	out any,
-) error {
+) (err error) {
+	// 控制面通道的唯一公共出口：请求次数与耗时在这里单点观测，
+	// op 由 CPOp 归类为有界枚举（新增端点需在 CPOp 登记）。
+	started := time.Now()
+	defer func() {
+		metrics.ObserveCP(metrics.CPOp(method, path), time.Since(started), err)
+	}()
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
