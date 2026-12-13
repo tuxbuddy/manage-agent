@@ -88,3 +88,62 @@ jobs:
       # CGO_ENABLED=0 交叉编译检查，保证 GOOS/GOARCH 边界不回退。
       - name: Cross-compile linux/arm64 (CGO_ENABLED=0)
         run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
+
+  # ARM64/AMD64 编译矩阵（manage-agent#30）：root 模块带 cgo 依赖
+  # （ongoing-tasks 的 SQLite），用交叉工具链静态链接（netgo + -static），
+  # 产物不耦合 runner 的 glibc 版本，可落在任何目标发行版。
+  build-arch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install aarch64 cross toolchain (cgo - ongoing-tasks sqlite3)
+        if: matrix.goarch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Cross-compile linux/${{ matrix.goarch }}
+        run: |
+          if [ "${{ matrix.goarch }}" = "arm64" ]; then
+            export CC=aarch64-linux-gnu-gcc
+          fi
+          CGO_ENABLED=1 GOOS=linux GOARCH=${{ matrix.goarch }} \
+            go build -tags "osusergo netgo" -ldflags '-extldflags "-static"' \
+            -o "manage-agent-linux-${{ matrix.goarch }}" ./cmd/manage-agent
+          CGO_ENABLED=1 GOOS=linux GOARCH=${{ matrix.goarch }} go build ./...
+          file "manage-agent-linux-${{ matrix.goarch }}" || true
+
+  # 发行版运行时矩阵（manage-agent#30）：非仅安装的运行时冒烟 —— 安装
+  # （容器无 systemd，用显式 shim 并标注）→ 配置渲染 → agent 启动（解析
+  # 证明）→ httpreport register/heartbeat 打桩控制面 → os-monitor 插件
+  # run_on_boot 经 SDK → agent → 控制面回传插件数据。
+  # 缺能力的环境显式 skip/fail 并标注原因（compat-smoke.sh 能力探测段），
+  # 不静默通过。国产发行版（openEuler / OpenCloudOS）镜像可拉取性由 CI
+  # 实测：pull 失败 = 该腿显式红。ARM64 真机端到端档需要真机，见本单
+  # 遗留（CI 内以 arm64 编译矩阵 + 插件子模块 arm64 交叉编译先兜住）。
+  compat-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - rockylinux:9
+          - ubuntu:22.04
+          - debian:12
+          - openeuler/openeuler:24.03
+          - opencloudos/opencloudos:9
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Runtime smoke in ${{ matrix.distro }}
+        run: bash scripts/ci/compat-matrix.sh "${{ matrix.distro }}"
