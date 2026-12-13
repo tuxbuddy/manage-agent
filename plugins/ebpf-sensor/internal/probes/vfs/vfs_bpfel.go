@@ -31,8 +31,7 @@ type vfsVfsCounters struct {
 	ExitsNoBegin uint64
 	KindMismatch uint64
 	StartFull    uint64
-	MajorFaults  uint64
-	PfSeen       uint64
+	UserFaults   uint64
 }
 
 type vfsVfsKindAgg struct {

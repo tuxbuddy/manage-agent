@@ -6,19 +6,26 @@
 //     三对为必备挂载点，缺失则探针 unsupported；
 //   - vfs.open：openat（可选）+ openat2（可选，内核 <5.6 自动降级）合并聚合；
 //   - fdatasync（可选）并入 fsync 维度；
-//   - memory.major_fault：首选 exceptions:page_fault_user（x86，需 error_code
-//     字段区分 major/minor，用户态先解析 tracefs format 核对字段偏移再挂载）；
-//     缺失时回退 /proc/vmstat 的 pgmajfault 窗口差值（系统级、无 pid 维度，
-//     事件带 degraded 标注）；
+//   - memory.major_fault（#47 语义修正）：唯一口径 = /proc/vmstat pgmajfault
+//     窗口差值（系统级、无 pid 维度，事件标 degraded + source=proc-vmstat）。
+//     major = handle_mm_fault 返回 VM_FAULT_MAJOR（本轮真正读盘），4.19→6.8
+//     没有任何 tracepoint 携带该结果——x86 exceptions:page_fault_user 对全部
+//     用户缺页触发，error_code 只区分 not-present/protection（bit0）与读写
+//     （bit1），major/minor 不可区分；arm64 连页故障 tracepoint 都没有
+//     （arch/arm64/mm/fault.c 无 trace_*）。跨架构口径：x86_64 =
+//     tracepoint+vmstat（多一个 memory.user_faults 本地归因记录），
+//     arm64/其他 = 仅 vmstat（major 口径完全一致）；
+//   - exceptions:page_fault_user（x86 可选）降级为本地记录 page_faults：
+//     全部用户缺页（major+minor 混合）的进程 Top-K 归因，绝不冒充 major；
 //   - 慢 fsync 计数：阈值可配（默认 100ms），按进程聚合并计入 Top-K。
 //
 // 隐私与基数：不读 fd、不采集任何文件路径；仅按进程（tgid/comm）与全局
 // 聚合（LRU 4096 进程条目）。文件系统类型/挂载点维度需要 fd→file 解析，
-// 本版本不实现（README 诚实说明）。
+// 本版本不实现（README 诚实说明）。缺页 tracepoint 不读地址字段。
 //
 // 事件输出：每窗口按维度发射 vfs.* 直方图批次（value=p99 桶上界近似）与
-// memory.major_fault 计数事件（value=窗口计数，Top 进程经 artifact 关联），
-// 另有 vfs.stats 本地记录（配对/清扫/降级计数）。
+// memory.major_fault 计数事件（value=窗口 pgmajfault 差值），
+// 另有 vfs.stats / page_faults 本地记录（配对/清扫/降级计数）。
 package vfs
 
 //go:generate bash ../../../bpf-generate.sh vfs bpf/vfs_kern.c
@@ -29,7 +36,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,18 +85,19 @@ const (
 
 // Probe 是 VFS/页缓存探针。
 type Probe struct {
-	em            probes.Emitter
-	interval      time.Duration
-	slowFsyncUS   uint32
-	agentID       string
+	em          probes.Emitter
+	interval    time.Duration
+	slowFsyncUS uint32
+	agentID     string
 
-	// pfMode：major fault 采集路径（Start 时确定）。
-	pfMode string // "bpf" | "vmstat-fallback"
+	// pfTrace：exceptions:page_fault_user 是否挂载成功（Start 时确定）。
+	// #47 后它只提供用户缺页（major+minor 混合）的进程归因本地记录，
+	// 不参与 memory.major_fault 口径。
+	pfTrace bool
 
-	readVMStat  func() (uint64, error)
-	lastVMStat  uint64
-	pfFallback  bool
-	cri         *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
+	readVMStat func() (uint64, error)
+	lastVMStat uint64
+	cri        *cri.Resolver // 容器元数据富化（可选，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
@@ -112,7 +119,6 @@ func New(em probes.Emitter, interval, slowFsync time.Duration, agentID string) *
 		interval:    interval,
 		slowFsyncUS: uint32(slowFsync.Microseconds()),
 		agentID:     agentID,
-		pfMode:      "vmstat-fallback",
 		readVMStat:  readProcVMStat,
 	}
 }
@@ -161,15 +167,6 @@ func (p *Probe) Start(ctx context.Context) error {
 		return fmt.Errorf("set vfs_config: %w", err)
 	}
 
-	p.pfMode = "vmstat-fallback"
-	if layout, err := pageFaultUserLayout(); err != nil {
-		p.degraded = append(p.degraded, "major fault via page_fault_user unavailable: "+err.Error()+" (fallback: /proc/vmstat pgmajfault delta)")
-	} else if layout.errOff != 24 || layout.addrOff != 8 {
-		p.degraded = append(p.degraded, fmt.Sprintf("major fault via page_fault_user unavailable: unexpected field offsets (address@%d error_code@%d, want 8/24) (fallback: /proc/vmstat pgmajfault delta)", layout.addrOff, layout.errOff))
-	} else {
-		p.pfMode = "bpf"
-	}
-
 	subs := []subProbe{
 		{"syscalls", "sys_enter_read", objs.TpReadEnter, "syscalls", "sys_exit_read", objs.TpReadExit, true},
 		{"syscalls", "sys_enter_write", objs.TpWriteEnter, "syscalls", "sys_exit_write", objs.TpWriteExit, true},
@@ -189,22 +186,26 @@ func (p *Probe) Start(ctx context.Context) error {
 		}
 	}
 
-	// Major fault：路径就绪才挂载（可选；缺失走 vmstat 回退）。
-	if p.pfMode == "bpf" {
-		l, err := link.Tracepoint("exceptions", "page_fault_user", objs.TpPageFaultUser, nil)
-		if err != nil {
-			p.pfMode = "vmstat-fallback"
-			p.degraded = append(p.degraded, "attach exceptions:page_fault_user failed ("+err.Error()+") (fallback: /proc/vmstat pgmajfault delta)")
-			if base, err2 := p.readVMStatBase(); err2 == nil {
-				p.lastVMStat = base
-			}
-		} else {
-			p.mu.Lock()
-			p.links = append(p.links, l)
-			p.mu.Unlock()
-		}
-	} else if base, err := p.readVMStatBase(); err == nil {
+	// 用户缺页 tracepoint（可选，x86）：#47 后仅提供 memory.user_faults
+	// 归因本地记录，不参与 major 口径；缺失显式降级可见。
+	if l, err := link.Tracepoint("exceptions", "page_fault_user", objs.TpPageFaultUser, nil); err != nil {
+		p.recordDegraded("attach exceptions:page_fault_user unavailable (" + err.Error() +
+			"): memory.user_faults 归因记录缺失（memory.major_fault 口径不受影响，仍为 /proc/vmstat pgmajfault 差值）")
+	} else {
+		p.mu.Lock()
+		p.links = append(p.links, l)
+		p.pfTrace = true
+		p.mu.Unlock()
+	}
+
+	// /proc/vmstat 基线：#47 后 major 口径唯一来源，与 tracepoint 可用性无关。
+	if base, err := p.readVMStatBase(); err == nil {
+		p.mu.Lock()
 		p.lastVMStat = base
+		p.mu.Unlock()
+	} else {
+		p.recordDegraded("read /proc/vmstat pgmajfault at start failed: " + err.Error() +
+			"（memory.major_fault 将缺数，逐窗 probe.status 上报）")
 	}
 
 	p.mu.Lock()
@@ -335,13 +336,16 @@ type window struct {
 
 	SlowFsync    map[uint32]namedCount
 	SlowFsyncSum uint64
-	PF           map[uint32]namedCount
+	PF           map[uint32]namedCount // tracepoint 用户缺页进程归因（major+minor 混合）
 	PFKeys       []uint32
-	PFTotal      uint64
 
-	// vmstat 回退路径：窗口差值（系统级，无 pid 维度）。
-	PFFallbackDelta uint64
-	PFFallback      bool
+	// UserFaults：tracepoint 用户缺页总数（major+minor 混合，#47 本地记录）。
+	UserFaults     uint64
+	PFTraceActive  bool
+
+	// MajFltDelta：pgmajfault 窗口差值——memory.major_fault 唯一口径（#47）。
+	MajFltDelta   uint64
+	MajFltDeltaOK bool
 
 	OrphanPIDs     []uint32
 	OrphansCleaned uint64
@@ -352,8 +356,7 @@ type aggregatedCounters struct {
 	ExitsNoBegin uint64
 	KindMismatch uint64
 	StartFull    uint64
-	MajorFaults  uint64
-	PFSeen       uint64
+	UserFaults   uint64 // page_fault_user 事件（major+minor 混合）
 }
 
 func newWindow() window {
@@ -437,14 +440,13 @@ func (p *Probe) collect(now time.Time) (window, error) {
 	if err := objs.VfsCounters.Lookup(uint32(0), &perCPUCnt); err != nil {
 		return w, fmt.Errorf("lookup vfs_counters: %w", err)
 	}
-	for _, c := range perCPUCnt {
-		w.Counters.Begins += c.Begins
-		w.Counters.ExitsNoBegin += c.ExitsNoBegin
-		w.Counters.KindMismatch += c.KindMismatch
-		w.Counters.StartFull += c.StartFull
-		w.Counters.MajorFaults += c.MajorFaults
-		w.Counters.PFSeen += c.PfSeen
-	}
+		for _, c := range perCPUCnt {
+			w.Counters.Begins += c.Begins
+			w.Counters.ExitsNoBegin += c.ExitsNoBegin
+			w.Counters.KindMismatch += c.KindMismatch
+			w.Counters.StartFull += c.StartFull
+			w.UserFaults += c.UserFaults
+		}
 	zeroC := make([]vfsVfsCounters, len(perCPUCnt))
 	if err := objs.VfsCounters.Put(uint32(0), zeroC); err != nil {
 		return w, fmt.Errorf("reset vfs_counters: %w", err)
@@ -488,13 +490,12 @@ func (p *Probe) collect(now time.Time) (window, error) {
 		}
 	}
 
-	// major fault 进程级快照清零。
+	// 用户缺页进程级快照清零（归因记录用；总量以 vfs_counters.user_faults 为准）。
 	var pid uint32
 	var pf vfsPfProc
 	iterPF := objs.PfProc.Iterate()
 	for iterPF.Next(&pid, &pf) {
 		w.PF[pid] = namedCount{Comm: commString(pf.Comm), Value: pf.Count}
-		w.PFTotal += pf.Count
 		w.PFKeys = append(w.PFKeys, pid)
 	}
 	if err := iterPF.Err(); err != nil {
@@ -533,21 +534,30 @@ func (p *Probe) collect(now time.Time) (window, error) {
 	}
 	w.OrphansCleaned = uint64(len(w.OrphanPIDs))
 
-	// major fault 回退路径：/proc/vmstat pgmajfault 差值。
+	// #47：/proc/vmstat pgmajfault 差值——memory.major_fault 唯一口径，
+	// 与 tracepoint 可用性无关（两个模式都读）。
 	p.mu.Lock()
-	fallback := p.pfMode == "vmstat-fallback"
+	w.PFTraceActive = p.pfTrace
 	p.mu.Unlock()
-	w.PFFallback = fallback
-	if fallback {
-		cur, err := p.readVMStat()
-		if err == nil {
-			if cur >= p.lastVMStat {
-				w.PFFallbackDelta = cur - p.lastVMStat
-			}
-			p.lastVMStat = cur
-		}
-	}
+	w.MajFltDelta, w.MajFltDeltaOK = p.vmstatWindowDelta()
 	return w, nil
+}
+
+// vmstatWindowDelta 读取 pgmajfault 并推进窗口基线。读取失败返回 ok=false
+// 并逐窗显式上报 probe.status（绝不静默缺数据）。
+func (p *Probe) vmstatWindowDelta() (delta uint64, ok bool) {
+	cur, err := p.readVMStat()
+	if err != nil {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe": Name, "phase": "vmstat-read-error", "reason": err.Error(),
+		})
+		return 0, false
+	}
+	if cur >= p.lastVMStat {
+		delta = cur - p.lastVMStat
+	}
+	p.lastVMStat = cur
+	return delta, true
 }
 
 // ---- 发射 ----
@@ -565,20 +575,23 @@ func (p *Probe) emit(w window) error {
 	p.mu.Unlock()
 
 	_ = p.em.EmitSensorRecord("vfs.stats", map[string]any{
-		"probe":            Name,
-		"window_start":     ws,
-		"window_end":       we,
-		"window_s":         windowS,
-		"begins":           w.Counters.Begins,
-		"exits_no_begin":   w.Counters.ExitsNoBegin,
-		"kind_mismatch":    w.Counters.KindMismatch,
-		"start_full":       w.Counters.StartFull,
-		"orphans_cleaned":  w.OrphansCleaned,
-		"slow_fsync":       w.SlowFsyncSum,
-		"major_faults":     w.PFTotal,
-		"major_fault_mode": pfModeLabel(w.PFFallback),
-		"vmstat_delta":     w.PFFallbackDelta,
-		"degraded":         degraded,
+		"probe":           Name,
+		"window_start":    ws,
+		"window_end":      we,
+		"window_s":        windowS,
+		"begins":          w.Counters.Begins,
+		"exits_no_begin":  w.Counters.ExitsNoBegin,
+		"kind_mismatch":   w.Counters.KindMismatch,
+		"start_full":      w.Counters.StartFull,
+		"orphans_cleaned": w.OrphansCleaned,
+		"slow_fsync":      w.SlowFsyncSum,
+		// #47：major_faults = pgmajfault 差值（唯一 major 口径）；
+		// user_faults = tracepoint 计数（major+minor 混合，仅归因）。
+		"major_faults": w.MajFltDelta,
+		"user_faults":  w.UserFaults,
+		"pf_mode":      pfModeLabel(w.PFTraceActive),
+		"vmstat_ok":    w.MajFltDeltaOK,
+		"degraded":     degraded,
 	})
 
 	for kind := 0; kind < vkNum; kind++ {
@@ -616,12 +629,11 @@ func (p *Probe) emit(w window) error {
 		}
 	}
 
-	// memory.major_fault：BPF 路径（含 pid Top-K）或 vmstat 回退（degraded 标注）。
-	if w.PFFallback {
-		if w.PFFallbackDelta == 0 {
-			return nil
-		}
-		return p.em.EmitEventArtifactBatch(KindMajFlt, float64(w.PFFallbackDelta), bpfevent.EventOptions{
+	// memory.major_fault：#47 唯一口径 = pgmajfault 窗口差值（系统级，
+	// 与内核计数同源）。vmstat 读取失败时不发事件（宁缺毋错，缺数已由
+	// probe.status vmstat-read-error 可见）；delta=0 的窗口沿袭不发事件。
+	if w.MajFltDeltaOK && w.MajFltDelta > 0 {
+		if err := p.em.EmitEventArtifactBatch(KindMajFlt, float64(w.MajFltDelta), bpfevent.EventOptions{
 			Labels: map[string]any{
 				"quality":      features.QualityValid,
 				"agent_id":     p.agentID,
@@ -632,34 +644,41 @@ func (p *Probe) emit(w window) error {
 				"window_s":     windowS,
 			},
 		}, "major_faults", map[string]any{
-			"mode": "vmstat-fallback",
-			"note": "per-pid attribution unavailable on this kernel; system-wide pgmajfault delta",
-		})
+			"mode": "proc-vmstat",
+			"note": "system-wide pgmajfault delta；任何内核上 tracepoint 都无法区分 major/minor，故无 per-pid major 归因",
+		}); err != nil {
+			return err
+		}
 	}
-	if w.PFTotal == 0 {
-		return nil
+
+	// 用户缺页本地记录（#47）：tracepoint 计数 major+minor 混合，只做归因，
+	// 绝不冒充 memory.major_fault（非契约 kind，本地记录通道）。
+	if w.PFTraceActive && w.UserFaults > 0 {
+		fields := map[string]any{
+			"probe":        Name,
+			"window_start": ws,
+			"window_end":   we,
+			"window_s":     windowS,
+			"user_faults":  w.UserFaults,
+			"note":         "exceptions:page_fault_user 计数全部用户缺页（major+minor 不可区分）；major 口径见 memory.major_fault（pgmajfault 差值）",
+		}
+		if top := topByValue(w.PF, topK); len(top) > 0 {
+			fields["top"] = topJSON(top)
+			mergeContainerLabels(fields, p.cri, top[0].PID)
+		}
+		if err := p.em.EmitSensorRecord("page_faults", fields); err != nil {
+			return err
+		}
 	}
-	labels := map[string]any{
-		"quality":      features.QualityValid,
-		"agent_id":     p.agentID,
-		"window_start": ws,
-		"window_end":   we,
-		"window_s":     windowS,
-	}
-	if top := topByValue(w.PF, topK); len(top) > 0 {
-		labels["top_pid"] = top[0].PID
-		labels["top_comm"] = top[0].Comm
-		mergeContainerLabels(labels, p.cri, top[0].PID)
-	}
-	return p.em.EmitEventArtifactBatch(KindMajFlt, float64(w.PFTotal), bpfevent.EventOptions{Labels: labels},
-		"major_faults", map[string]any{"mode": "page_fault_user", "top": topJSON(topByValue(w.PF, topK))})
+	return nil
 }
 
-func pfModeLabel(fallback bool) string {
-	if fallback {
-		return "vmstat-fallback"
+// pfModeLabel 描述缺页观测模式（对账脚本与文档用）。
+func pfModeLabel(trace bool) string {
+	if trace {
+		return "tracepoint+vmstat"
 	}
-	return "page_fault_user"
+	return "vmstat-only"
 }
 
 // mergeContainerLabels 把 CRI 解析出的容器标签合入 labels（#15 只读富化）。
@@ -682,47 +701,7 @@ func topJSON(top []namedCount) []map[string]any {
 	return out
 }
 
-// ---- page_fault_user 布局核对 ----
-
-// pfLayout 是从 tracefs format 解析出的字段偏移。
-type pfLayout struct {
-	addrOff int
-	errOff  int
-	hasErr  bool
-}
-
-var (
-	reFieldAddress = regexp.MustCompile(`field:(?:unsigned long|u64|__u64) address;\s*offset:(\d+);`)
-	reFieldErrCode = regexp.MustCompile(`field:(?:unsigned long|u64|__u64) error_code;\s*offset:(\d+);`)
-)
-
-// pageFaultUserLayout 读取 tracefs format 核对 C 侧固定偏移假设。
-// tracepoint 不存在（非 x86）或 format 不可读时返回错误。
-func pageFaultUserLayout() (pfLayout, error) {
-	text := readTracefsFile("events/exceptions/page_fault_user/format")
-	if text == "" {
-		return pfLayout{}, fmt.Errorf("tracepoint format unavailable (non-x86 or tracefs not mounted)")
-	}
-	m := reFieldAddress.FindStringSubmatch(text)
-	if m == nil {
-		return pfLayout{}, fmt.Errorf("address field not found in page_fault_user format")
-	}
-	addrOff, err := strconv.Atoi(m[1])
-	if err != nil {
-		return pfLayout{}, fmt.Errorf("bad address offset: %w", err)
-	}
-	out := pfLayout{addrOff: addrOff, errOff: -1}
-	if me := reFieldErrCode.FindStringSubmatch(text); me != nil {
-		errOff, err := strconv.Atoi(me[1])
-		if err != nil {
-			return out, fmt.Errorf("bad error_code offset: %w", err)
-		}
-		out.errOff, out.hasErr = errOff, true
-	}
-	return out, nil
-}
-
-// ---- /proc/vmstat 回退 ----
+// ---- /proc/vmstat（memory.major_fault 唯一口径，#47） ----
 
 // readProcVMStat 读取 /proc/vmstat 的 pgmajfault 累计值。
 func readProcVMStat() (uint64, error) {
@@ -748,17 +727,6 @@ func readProcVMStat() (uint64, error) {
 // ---- 小工具 ----
 
 const timeLayout = "2006-01-02T15:04:05Z"
-
-// readTracefsFile 读取 tracefs 相对路径；包级变量以便单测注入。
-var readTracefsFile = func(rel string) string {
-	for _, base := range []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"} {
-		b, err := os.ReadFile(base + "/" + rel)
-		if err == nil {
-			return string(b)
-		}
-	}
-	return ""
-}
 
 func commString(b [16]int8) string {
 	buf := make([]byte, 0, len(b))

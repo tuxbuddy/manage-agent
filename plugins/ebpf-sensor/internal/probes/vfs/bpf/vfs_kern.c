@@ -22,9 +22,16 @@
  * 只按进程（tgid/comm）与全局聚合。文件系统类型/挂载点维度需要
  * fd→file 解析，本版本不实现（见 README 诚实话）。
  *
- * Major Page Fault：error_code 的 P 位（bit1）清零即缺页（major）；
- * 仅在用户态缺页 tracepoint（含 error_code，x86）可用时启用，缺失时
- * 用户态回退 /proc/vmstat 的 pgmajfault 差值（系统级、无 pid 维度）。
+ * Major Page Fault 语义（manage-agent#47 审计修正）：
+ *   exceptions:page_fault_user 对**全部**用户缺页触发（major 与 minor 混合）。
+ *   error_code 只区分 not-present/protection（bit0）与读写（bit1），major
+ *   （handle_mm_fault 返回 VM_FAULT_MAJOR——本轮真正读了盘）在任何内核
+ *   tracepoint 中都不可见（4.19→6.8 逐版本核对：x86 之外连页故障
+ *   tracepoint 都没有；mm/filemap.c 的 tracepoint 不携带 vm_fault_t）。
+ *   因此本侧只做用户缺页计数 + 进程归因（user_faults，绝不分类 major）；
+ *   memory.major_fault 的唯一口径由用户态取 /proc/vmstat pgmajfault 窗口
+ *   差值（与内核计数同源、跨架构一致）。本程序不读 ctx 任何字段
+ *   （无需 error_code，布局与版本无关；不采集故障地址，隐私 #21）。
  */
 #include <bpf/sensor_bpf.h>
 
@@ -55,7 +62,9 @@ struct tp_sys_exit {
 	__s64 ret;
 };
 
-/* exceptions/page_fault_user（5.9+ 带 error_code）：ent(8) address(8) ip(8) error_code(8)。 */
+/* exceptions/page_fault_user：ent(8) address(8) ip(8) [5.9+ error_code(8)]。
+ * 仅作文档参考——#47 后程序不读任何 ctx 字段（error_code 无法区分
+ * major/minor，且不采集故障地址），布局/版本差异因此无关。 */
 struct tp_pf_user {
 	__u64 _ent;
 	__u64 address;
@@ -123,7 +132,7 @@ struct {
 	__type(value, struct fsync_slow);
 } fsync_slow SEC(".maps");
 
-/* Major Page Fault 进程级计数（LRU 4096）。 */
+/* 用户缺页进程级计数（LRU 4096）：major+minor 混合，非 major 专属（#47）。 */
 struct pf_proc {
 	__u64 count;
 	char comm[16];
@@ -141,8 +150,7 @@ struct vfs_counters {
 	__u64 exits_no_begin; /* exit 时找不到 enter 快照 */
 	__u64 kind_mismatch;  /* exit 与 enter 维度不一致（信号重启竞态） */
 	__u64 start_full;     /* vfs_start 满导致的配对丢失 */
-	__u64 major_faults;   /* major 缺页总数 */
-	__u64 pf_seen;        /* page_fault_user 事件总数（含 minor） */
+	__u64 user_faults;    /* page_fault_user 事件数：全部用户缺页（major+minor 混合，#47） */
 };
 
 struct {
@@ -310,22 +318,24 @@ int tp_fdatasync_enter(struct tp_sys_enter *ctx)  { return enter_common(VK_FSYNC
 SEC("tracepoint/syscalls/sys_exit_fdatasync")
 int tp_fdatasync_exit(struct tp_sys_exit *ctx)    { return exit_common(VK_FSYNC, 0); }
 
-/* ---- 程序：Major Page Fault（x86，需 error_code 字段） ---- */
-
+/* ---- 程序：用户缺页计数（x86 tracepoint，可选；#47 语义修正） ---- */
+/*
+ * 旧实现用 error_code bit1（实为 W/R 写位，连注释里的 P 位都不是）把读缺页
+ * 当 major——语义双重错误。修正：不做任何 major/minor 分类（tracepoint 层
+ * 根本不可区分），只计数 + 按 tgid 归因；major 口径见头注释（vmstat）。
+ */
 SEC("tracepoint/exceptions/page_fault_user")
 int tp_page_fault_user(struct tp_pf_user *ctx)
 {
 	struct vfs_counters *c = counters();
 	if (!c)
 		return 0;
-	c->pf_seen++;
-	/* error_code bit1（PF_PROTECTION）为 0 → 缺页（major）。 */
-	if (ctx->error_code & 0x2)
-		return 0;
-	c->major_faults++;
+	c->user_faults++;
 
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = (__u32)(pid_tgid >> 32);
+	if (!tgid)
+		return 0;
 	struct pf_proc *p = bpf_map_lookup_elem(&pf_proc, &tgid);
 	if (!p) {
 		struct pf_proc zero = { .count = 0 };
