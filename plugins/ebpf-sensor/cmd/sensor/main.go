@@ -35,6 +35,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/fs"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/offcpu"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/oom"
@@ -50,7 +51,7 @@ const pluginVersion = "v0.2.0"
 
 func main() {
 	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
-	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile；all=全部），按行输出 JSON 事件")
+	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs；all=全部），按行输出 JSON 事件")
 	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
 	slowIO := flag.Duration("slow-io-threshold", 100*time.Millisecond, "慢 IO 事件阈值（blockio 探针）")
 	slowFsync := flag.Duration("slow-fsync-threshold", 100*time.Millisecond, "慢 fsync 阈值（vfs 探针）")
@@ -117,7 +118,7 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 	offcpuThreshold, profileDuration time.Duration, profileFreq, profilePID int) {
 	names := parseProbeList(list)
 	if len(names) == 0 {
-		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile 或 all）\n", list)
+		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs 或 all）\n", list)
 		os.Exit(2)
 	}
 
@@ -224,6 +225,8 @@ func runProbes(list string, interval, slowIO, slowFsync, ttl time.Duration, mapB
 			run = append(run, sched.New(em, interval, probes.HostnameResourceID()))
 		case "blockio":
 			run = append(run, blockio.New(em, interval, slowIO, probes.HostnameResourceID()))
+		case "fs":
+			run = append(run, fs.New(em, interval, probes.HostnameResourceID()))
 		case "tcp":
 			run = append(run, tcp.New(em, interval, probes.HostnameResourceID()))
 		case "oom":
@@ -300,7 +303,7 @@ func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
 
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。
 func parseProbeList(s string) []string {
-	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile"}
+	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile", "fs"}
 	parts := strings.Split(s, ",")
 	var out []string
 	seen := map[string]bool{}

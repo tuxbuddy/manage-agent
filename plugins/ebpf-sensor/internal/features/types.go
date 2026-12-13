@@ -272,6 +272,9 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //     CPU_CLOCK，不加载 BPF 程序），不依赖 bpf() 能力位——以 PerfEventOnly
 //     单独列入，doctor 标注 PerfEventExemptNote，保持 doctor 清单与 runner
 //     事件同集（否则 CI 矩阵误报「事件存在但 doctor 未列出」NOTE）。
+//   - fs_ext4（#44）：ext4:ext4_error 经典 tracepoint（4.19–6.12 entry
+//     布局逐字段核对一致），无 BTF 依赖；错误明细走 ringbuf（<5.8 内核
+//     降级 unsupported），窗口汇总与 /sys/fs/ext4 交叉验证为 map 聚合。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -284,5 +287,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "irq_wakeup", NeedsProg: CheckTracepoint},
 		{Name: "offcpu", NeedsProg: CheckTracepoint},
 		{Name: "profile_oncpu", PerfEventOnly: true},
+		{Name: "fs_ext4", NeedsProg: CheckTracepoint, Transports: rb},
 	}
 }
