@@ -29,6 +29,11 @@ type Plugin struct {
 	Enable      bool   `json:"enable" yaml:"enable" toml:"enable"`
 	RunOnBoot   bool   `json:"run_on_boot" yaml:"run_on_boot" toml:"run_on_boot"`
 	Description string `json:"description" yaml:"description" toml:"description"`
+	// RunAsUID / RunAsGid 是插件子进程的降权运行身份（issue #5：
+	// 采集进程不以特权运行）。nil = 继承 agent 身份（历史行为，BPF 探针
+	// 类特权插件需要）；仅设置 UID 时 GID 取同值（service 用户惯例）。
+	RunAsUID *int `json:"run_as_uid,omitempty" yaml:"run_as_uid,omitempty" toml:"run_as_uid,omitempty"`
+	RunAsGid *int `json:"run_as_gid,omitempty" yaml:"run_as_gid,omitempty" toml:"run_as_gid,omitempty"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`
 	// jitter 是从旧 6 段（带秒）表达式的秒位折算出的固定运行时抖动，

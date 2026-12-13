@@ -90,7 +90,16 @@ type ControlPlaneConfig struct {
 	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
 	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
+	//
+	// hostRoot 生效即进入特权执行面（issue #5）：命令必须命中内置只读诊断
+	// 白名单（或 CommandHostAllow 扩展）才执行，否则以 denied 回执。
 	CommandHostRoot string `yaml:"command_host_root" json:"command_host_root,omitempty"`
+	// CommandHostAllow 扩展特权面命令白名单（逐 token 匹配 + 单 token glob，
+	// 如 "tail -n * /var/log/*"）。命中内置集合或本列表才放行；不命中即拒绝。
+	CommandHostAllow []string `yaml:"command_host_allow" json:"command_host_allow,omitempty"`
+	// CommandHostDeny 特权面命令黑名单，命中即拒绝，优先于白名单。
+	// 用于从内置集合里抠掉个别形态（如 "cat /var/log/*"）。
+	CommandHostDeny []string `yaml:"command_host_deny" json:"command_host_deny,omitempty"`
 
 	// Outbox 是命令/运维结果的本地持久化 Outbox（issue #3）。
 	Outbox OutboxConfig `yaml:"outbox" json:"outbox"`

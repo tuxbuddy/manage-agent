@@ -44,7 +44,7 @@ func TestCommandWorkerPolicyDeniesCommand(t *testing.T) {
 		DenyCommands: []string{"mkfs*"},
 	}, logx.Nop())
 
-	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", pol, nil, logx.Nop())
+	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", nil, nil, pol, nil, logx.Nop())
 	worker.process(context.Background(), CommandTask{ActionID: 99, CommandLine: "mkfs.ext4 /dev/sda1", TimeoutSec: 5})
 
 	if got.Status != ReportStatusDenied {
@@ -65,7 +65,7 @@ func TestCommandWorkerPolicyDeniesTimeout(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 	pol := policy.New(config.PolicyConfig{Enable: true, MaxTimeoutSec: 10}, logx.Nop())
-	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", pol, nil, logx.Nop())
+	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", nil, nil, pol, nil, logx.Nop())
 	worker.process(context.Background(), CommandTask{ActionID: 99, CommandLine: "sleep 9999", TimeoutSec: 3600})
 
 	if got.Status != ReportStatusDenied || !strings.Contains(got.Error, "timeout_exceeds_max") {
@@ -83,7 +83,7 @@ func TestCommandWorkerPolicyAllows(t *testing.T) {
 		Enable:       true,
 		DenyCommands: []string{"mkfs*"},
 	}, logx.Nop())
-	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", pol, nil, logx.Nop())
+	worker := newCommandWorker(client, func() uint64 { return 7 }, t.TempDir(), 1024, "", nil, nil, pol, nil, logx.Nop())
 	worker.process(context.Background(), CommandTask{ActionID: 99, CommandLine: "echo policy-allows-me", TimeoutSec: 5})
 
 	if got.Status != "success" || !strings.Contains(got.Output, "policy-allows-me") {

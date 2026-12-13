@@ -245,7 +245,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, dataDir, version s
 				hostRoot = ""
 			}
 		}
-		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot, pol, reportOutbox, log)
+		worker := newCommandWorker(client, ids.id, workDir, cfg.CommandMaxOutputBytes, hostRoot,
+			cfg.CommandHostAllow, cfg.CommandHostDeny, pol, reportOutbox, log)
 		for i := 0; i < workerCount; i++ {
 			commandWorkers.Add(1)
 			go func() {

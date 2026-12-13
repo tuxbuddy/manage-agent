@@ -519,9 +519,11 @@ func (m *Manager) Stop() {
 // RunPlugin 在独立进程组中拉起插件子进程（Setpgid=true，
 // 以便后续使用负 PID kill能一次性清理整个进程组），
 // 并启动一个 goroutine 等待进程退出、将 error 写入 doneCh 以供后续回收。
+// 插件配置了 run_as_uid/run_as_gid 时按该身份降权运行（issue #5：
+// 普通采集进程不以特权运行；需要特权的探针类插件留空即继承 agent 身份）。
 func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	cmd := exec.Command(plugin.ExecPath, plugin.ResolvedArgs()...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = buildSysProcAttr(plugin)
 
 	startTime := time.Now()
 	err := cmd.Start()
@@ -542,6 +544,30 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 		close(rp.doneCh)
 	}()
 	return rp, nil
+}
+
+// buildSysProcAttr 构造插件子进程的进程属性：独立进程组 + 可选的降权
+// 身份。uid/gid 只做声明与构造，真正的 setuid 由 os/exec 在 fork 后执行；
+// 非 root 的 agent 设置降权身份会启动失败（该错误会原样上抛给调用方）。
+func buildSysProcAttr(p *Plugin) *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if p.RunAsUID == nil && p.RunAsGid == nil {
+		return attr
+	}
+	cred := &syscall.Credential{}
+	if p.RunAsUID != nil {
+		cred.Uid = uint32(*p.RunAsUID)
+		// 只声明 UID 时按 service 用户惯例取 gid = uid。
+		if p.RunAsGid != nil {
+			cred.Gid = uint32(*p.RunAsGid)
+		} else {
+			cred.Gid = cred.Uid
+		}
+	} else if p.RunAsGid != nil {
+		cred.Gid = uint32(*p.RunAsGid)
+	}
+	attr.Credential = cred
+	return attr
 }
 
 func (m *Manager) recordStart(name string, at time.Time) {

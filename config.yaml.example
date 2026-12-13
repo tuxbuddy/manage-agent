@@ -95,6 +95,16 @@ control_plane:
   command_workers: 2
   command_work_dir: ""
   command_max_output_bytes: 262144
+  # 命令 chroot 根（k8s DaemonSet 常填 /host）：非空即进入特权执行面
+  # （issue #5）。命令行按 token 与白名单匹配——内置只读诊断集合
+  # （df/free/uptime/dmesg/tail|cat /var/log/journalctl/ps/systemctl 只读
+  # 子命令/ip/ss 等）+ command_host_allow 扩展，command_host_deny 优先
+  # 拒绝；含 ; | & $ > < ( ) 等 shell 元字符的命令一律拒绝，未命中白名单
+  # 的命令以 denied 回执（不执行）。生产 k8s 部署不要默认 privileged: true，
+  # 采集类插件用 run_as_uid/run_as_gid 降权运行。
+  command_host_root: ""
+  command_host_allow: []
+  command_host_deny: []
   # 命令/运维结果本地持久化 Outbox（issue #3）：
   # 结果先落 <data_dir>/report_outbox.db（SQLite WAL）再回传；回传成功标记
   # acked；断线/重启后由补发循环按指数退避重投，按 (task_id, attempt,
