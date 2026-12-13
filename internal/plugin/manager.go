@@ -561,15 +561,17 @@ func (m *Manager) Snapshot() []Status {
 			status.LastMessage = record.LastMessage
 			status.RestartCount = record.RestartCount
 		}
-		if !plugin.Enable {
-			status.Status = "disabled"
-		}
+		// 状态优先级：运行中 > 已禁用（运维声明的期望态，优先于历史退出码）
+		// > daemon 守护态（backoff/crashloop/idle）> failed（仅对启用中且
+		// 不受守护的插件，用最近一次非零退出码判定）。
 		if rp, ok := m.RunningPlugins[name]; ok {
 			status.Running = true
 			status.PID = rp.Pid
 			t := rp.StartTime
 			status.StartedAt = &t
 			status.Status = "running"
+		} else if !plugin.Enable {
+			status.Status = "disabled"
 		} else if sup, ok := m.daemons[name]; ok {
 			// daemon 未在运行：暴露守护状态（backoff = 将自动重启；
 			// crashloop = 已熔断，需要人工介入；idle = 等待显式启动）。
