@@ -1,0 +1,9 @@
+name: ebpf_sensor
+# 常驻 Daemon 生命周期（#7）落地前，默认以 doctor 模式输出能力报告；默认禁用，按策略启用。
+cron: "@every 1h"
+exec_path: /opt/manage-agent/plugins/ebpf_sensor/ebpf_sensor
+args: -doctor
+timeout: 30
+enable: false
+run_on_boot: false
+version: v0.1.0
