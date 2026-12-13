@@ -2,12 +2,17 @@ package httpreport
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/outbox"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 // exitProcess 便于测试替换。
@@ -15,6 +20,7 @@ var exitProcess = func(code int) { os.Exit(code) }
 
 func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
+	pol *policy.Engine, ob *outbox.Store,
 ) {
 	interval := time.Duration(cfg.OpsPollIntervalSec) * time.Second
 	if interval < 3*time.Second {
@@ -35,10 +41,19 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			return
 		}
 		for _, task := range tasks {
-			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins)
-			if err := reportWithRetry(ctx, client, id, task.TargetID, report); err != nil {
-				log.Warn("report ops result failed", "target_id", task.TargetID, logx.ErrKey, err)
+			// Outbox 去重（issue #3）：该目标已有未投递结果时不再重复执行
+			// （防重复变更），只把存量结果提前到本轮补发。
+			if ob != nil {
+				taskKey := strconv.FormatUint(task.TargetID, 10)
+				if existing, found, findErr := ob.FindPending(outbox.KindOps, taskKey); findErr == nil && found {
+					log.Warn("ops task already has unreported result; skipping re-execution",
+						"target_id", task.TargetID, "outbox_id", existing.ID)
+					_ = ob.RequeueNow(existing.ID)
+					continue
+				}
 			}
+			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins, pol)
+			deliverOpsReport(ctx, ob, client, id, task.TargetID, report, log)
 			if restart {
 				log.Info("restarting agent after ops task", "target_id", task.TargetID)
 				time.Sleep(500 * time.Millisecond)
@@ -73,6 +88,39 @@ func reportWithRetry(ctx context.Context, client *Client, agentID, targetID uint
 		}
 	}
 	return err
+}
+
+// deliverOpsReport 把一条运维结果投递给控制面（issue #3）。
+// 有 Outbox 时先落盘再投递（attempt/fencing 随载荷带给控制面做幂等去重），
+// 失败由 Dispatcher 补发；无 Outbox 时保持旧的 3 次重试直传。
+func deliverOpsReport(ctx context.Context, ob *outbox.Store, client *Client,
+	agentID, targetID uint64, report OpsReport, log logx.Logger,
+) {
+	if ob == nil {
+		if err := reportWithRetry(ctx, client, agentID, targetID, report); err != nil && ctx.Err() == nil {
+			log.Warn("report ops result failed", "target_id", targetID, logx.ErrKey, err)
+		}
+		return
+	}
+	payload, err := json.Marshal(report)
+	if err != nil {
+		log.Warn("marshal ops report failed; sending without outbox",
+			"target_id", targetID, logx.ErrKey, err)
+		_ = reportWithRetry(ctx, client, agentID, targetID, report)
+		return
+	}
+	err = outbox.SendWithOutbox(ctx, ob, outbox.KindOps,
+		strconv.FormatUint(targetID, 10), targetID, agentID, "", payload,
+		func(sendCtx context.Context, e outbox.Entry) error {
+			rpt := report
+			rpt.Attempt = e.Attempt
+			rpt.FencingToken = e.FencingToken
+			return reportWithRetry(sendCtx, client, agentID, e.RefID, rpt)
+		}, log)
+	if err != nil && !errors.Is(err, outbox.ErrDuplicate) && ctx.Err() == nil {
+		log.Warn("ops result left pending in outbox; dispatcher will re-deliver",
+			"target_id", targetID, logx.ErrKey, err)
+	}
 }
 
 // maxPendingSamples 限制失败重传的样本积压，控制面长时间不可用时丢最旧。

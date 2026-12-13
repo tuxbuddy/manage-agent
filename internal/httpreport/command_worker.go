@@ -2,9 +2,16 @@ package httpreport
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/outbox"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 const (
@@ -20,8 +27,12 @@ const (
 type commandWorker struct {
 	client *Client
 	// agentID 动态读取当前节点 ID：重注册会换发新 ID，上报必须跟随。
-	agentID   func() uint64
-	workDir   string
+	agentID func() uint64
+	workDir string
+	// policy 是节点本地策略引擎（manage-agent#29）；nil = 不裁决。
+	policy *policy.Engine
+	// outbox 是结果持久化 Outbox（issue #3）；nil = 旧的尽力而为直传。
+	outbox    *outbox.Store
 	maxOutput int64
 	// hostRoot 非空时命令在宿主机根文件系统内执行（k8s 里是 /host），
 	// 让 df、tail /var/log/... 这类命令看到宿主机而不是容器。
@@ -30,12 +41,14 @@ type commandWorker struct {
 }
 
 func newCommandWorker(client *Client, agentID func() uint64, workDir string, maxOutput int64,
-	hostRoot string, log logx.Logger,
+	hostRoot string, pol *policy.Engine, ob *outbox.Store, log logx.Logger,
 ) *commandWorker {
 	return &commandWorker{
 		client:    client,
 		agentID:   agentID,
 		workDir:   workDir,
+		policy:    pol,
+		outbox:    ob,
 		maxOutput: maxOutput,
 		hostRoot:  hostRoot,
 		log:       log,
@@ -58,7 +71,54 @@ func (w *commandWorker) loop(ctx context.Context, queue <-chan CommandTask) {
 }
 
 // process 执行一条命令并回传；回传失败按指数退避重试。
+// 执行前先过节点本地策略（manage-agent#29）：命令行黑/白名单与超时上限，
+// 不满足即拒绝执行，并以 status="denied" 的 CommandReport 回执，
+// 控制面据此区分「节点拒了」与「执行失败」。
 func (w *commandWorker) process(ctx context.Context, task CommandTask) {
+	// Outbox 去重（issue #3）：该命令已有未投递结果时不再重复执行
+	// （防重复变更），只把存量结果提前到本轮补发。
+	if w.outbox != nil {
+		taskKey := strconv.FormatUint(task.ActionID, 10)
+		if existing, found, err := w.outbox.FindPending(outbox.KindCommand, taskKey); err == nil && found {
+			w.log.Warn("command task already has unreported result; skipping re-execution",
+				"action_id", task.ActionID, "outbox_id", existing.ID)
+			_ = w.outbox.RequeueNow(existing.ID)
+			return
+		}
+	}
+	if d := w.policy.CheckAction("command"); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
+	if d := w.policy.CheckCommand(task.CommandLine); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
+	if d := w.policy.CheckTimeout(time.Duration(task.TimeoutSec) * time.Second); !d.Allowed {
+		w.log.Warn("command task denied by local policy",
+			"action_id", task.ActionID, "reason", d.Reason)
+		w.deliver(ctx, task, CommandReport{
+			Status:     ReportStatusDenied,
+			Error:      d.Message(),
+			StartedAt:  time.Now().Unix(),
+			FinishedAt: time.Now().Unix(),
+		})
+		return
+	}
 	w.log.Info("executing command task",
 		"action_id", task.ActionID,
 		"title", task.Title,
@@ -79,24 +139,61 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 		"exit_code", execution.ExitCode,
 		"elapsed", time.Since(started))
 
-	report := CommandReport{
+	w.deliver(ctx, task, CommandReport{
 		Status:     execution.Status,
 		ExitCode:   execution.ExitCode,
 		Output:     execution.Output,
 		Error:      execution.Error,
 		StartedAt:  execution.StartedAt,
 		FinishedAt: execution.FinishedAt,
+	})
+}
+
+// deliver 把一条命令结果（执行结果或策略拒绝回执）投递给控制面。
+//
+// 有 Outbox 时（issue #3）：结果先落盘（幂等键 task_id|attempt|fencing），
+// 再经 SendWithOutbox 立即投递（内含 reportAttempts 次短重试）；成功标记
+// acked，失败排期后由 Dispatcher 慢速补发——进程退出/断线都不再丢结果。
+// 无 Outbox 时退化为旧的「尽力而为 + 指数退避直传」。
+func (w *commandWorker) deliver(ctx context.Context, task CommandTask, report CommandReport) {
+	if w.outbox == nil {
+		w.sendWithRetry(ctx, task.ActionID, report)
+		return
 	}
+	payload, err := json.Marshal(report)
+	if err != nil {
+		// 载荷只有字符串/整数，理论不可达；退化直传兜底。
+		w.log.Warn("marshal command report failed; sending without outbox",
+			"action_id", task.ActionID, logx.ErrKey, err)
+		w.sendWithRetry(ctx, task.ActionID, report)
+		return
+	}
+	err = outbox.SendWithOutbox(ctx, w.outbox, outbox.KindCommand,
+		strconv.FormatUint(task.ActionID, 10), task.ActionID, w.agentID(), "", payload,
+		func(sendCtx context.Context, e outbox.Entry) error {
+			rpt := report
+			rpt.Attempt = e.Attempt
+			rpt.FencingToken = e.FencingToken
+			return w.sendReport(sendCtx, e.RefID, rpt)
+		}, w.log)
+	if err != nil && !errors.Is(err, outbox.ErrDuplicate) && ctx.Err() == nil {
+		w.log.Error("command result left pending in outbox; dispatcher will re-deliver",
+			"action_id", task.ActionID, logx.ErrKey, err)
+	}
+}
+
+// sendReport 单次结果回传，失败按指数退避重试 reportAttempts 次。
+func (w *commandWorker) sendReport(ctx context.Context, actionID uint64, report CommandReport) error {
 	delay := time.Second
 	for attempt := 1; attempt <= reportAttempts; attempt++ {
 		reportCtx, cancel := context.WithTimeout(context.Background(), reportTimeout)
-		err := w.client.ReportCommandTask(reportCtx, w.agentID(), task.ActionID, report)
+		err := w.client.ReportCommandTask(reportCtx, w.agentID(), actionID, report)
 		cancel()
 		if err == nil {
-			return
+			return nil
 		}
 		w.log.Warn("report command result failed",
-			"action_id", task.ActionID,
+			"action_id", actionID,
 			"attempt", attempt,
 			logx.ErrKey, err)
 		if attempt == reportAttempts {
@@ -104,11 +201,18 @@ func (w *commandWorker) process(ctx context.Context, task CommandTask) {
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-time.After(delay):
 		}
 		delay *= 2
 	}
-	w.log.Error("command result could not be reported; control plane will time it out",
-		"action_id", task.ActionID)
+	return fmt.Errorf("report attempts exhausted for action %d", actionID)
+}
+
+// sendWithRetry 是未接 Outbox 时的历史路径：直传 + 退避，失败只留日志。
+func (w *commandWorker) sendWithRetry(ctx context.Context, actionID uint64, report CommandReport) {
+	if err := w.sendReport(ctx, actionID, report); err != nil && ctx.Err() == nil {
+		w.log.Error("command result could not be reported; control plane will time it out",
+			"action_id", actionID)
+	}
 }

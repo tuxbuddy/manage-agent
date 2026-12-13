@@ -22,6 +22,9 @@ const (
 	// ErrCanceled 是 runner 收到 cancel 信号后的终态（非失败，但属于
 	// "未成功执行完" 的分支；映射到 task 的 CANCELED）。
 	ErrCanceled = "E_CANCELED"
+	// ErrPolicyDenied 是任务在执行前被节点本地策略拒绝（manage-agent#29），
+	// 对应终态 DENIED 而非 FAILED；ErrorMessage 携带拒绝详情。
+	ErrPolicyDenied = "E_POLICY_DENIED"
 )
 
 // ValidErrorCodes 返回所有合法错误码。仅用于测试中的穷举校验，确保
@@ -30,5 +33,6 @@ func ValidErrorCodes() []string {
 	return []string{
 		ErrDownload, ErrMD5Mismatch, ErrUnpack,
 		ErrExecNonzero, ErrTimeout, ErrReport, ErrCanceled,
+		ErrPolicyDenied,
 	}
 }

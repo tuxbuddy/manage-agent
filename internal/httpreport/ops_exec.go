@@ -20,6 +20,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"gopkg.in/yaml.v3"
 
@@ -62,40 +63,70 @@ var packageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+@/-]*$`)
 
 // executeOpsTask 执行一个运维目标。restartAfter=true 表示报告成功后应退出进程，
 // 由 systemd / supervisor 拉起。
+// 执行前先过节点本地策略（manage-agent#29）：动作黑名单、命令黑白名单、
+// 超时上限与路径限制；不满足即拒绝执行，并以 status="denied" 的
+// OpsReport 回执，控制面据此区分「节点拒了」与「执行失败」。
 func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
 	task OpsTask, client *Client, agentID uint64, log logx.Logger, plugins PluginController,
+	pol *policy.Engine,
 ) (OpsReport, bool) {
+	if d := pol.CheckAction(task.Action); !d.Allowed {
+		log.Warn("ops task denied by local policy",
+			"target_id", task.TargetID, "action", task.Action, "reason", d.Reason)
+		return deniedOps(d), false
+	}
 	timeout := time.Duration(task.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
+	if d := pol.CheckTimeout(timeout); !d.Allowed {
+		log.Warn("ops task denied by local policy",
+			"target_id", task.TargetID, "action", task.Action, "reason", d.Reason)
+		return deniedOps(d), false
+	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var report OpsReport
+	var restartAfter bool
 	switch task.Action {
 	case "restart":
 		if !cfg.AllowRestart {
 			return OpsReport{Status: "failed", Message: "restart is disabled by control_plane.allow_restart"}, false
 		}
-		return OpsReport{Status: "success", Message: "restart scheduled",
+		report, restartAfter = OpsReport{Status: "success", Message: "restart scheduled",
 			Result: json.RawMessage(`{"restart":true}`)}, true
 	case "upgrade":
-		return executeUpgrade(runCtx, cfg, dataDir, task, client, agentID, log)
+		report, restartAfter = executeUpgrade(runCtx, cfg, dataDir, task, client, agentID, log)
 	case "config_push":
-		return executeConfigPush(runCtx, cfg, task)
+		report, restartAfter = executeConfigPush(runCtx, cfg, task, pol)
 	case "config_fetch":
-		return executeConfigFetch(runCtx, cfg, task)
+		report, restartAfter = executeConfigFetch(runCtx, cfg, task, pol)
 	case "run_artifact":
-		return executeRunArtifact(runCtx, cfg, dataDir, task, client, agentID, log)
+		report, restartAfter = executeRunArtifact(runCtx, cfg, dataDir, task, client, agentID, log, pol)
 	case "package_install":
-		return executePackageInstall(runCtx, cfg, task)
+		report, restartAfter = executePackageInstall(runCtx, cfg, task, pol)
 	case "file_pull":
-		return executeFilePull(runCtx, dataDir, task, client, agentID, log)
+		report, restartAfter = executeFilePull(runCtx, dataDir, task, client, agentID, log, pol)
 	case "plugin_action":
-		return executePluginAction(ctx, cfg, dataDir, task, client, agentID, plugins, log)
+		report, restartAfter = executePluginAction(ctx, cfg, dataDir, task, client, agentID, plugins, log)
 	default:
 		return OpsReport{Status: "failed", Message: "unsupported action: " + task.Action}, false
 	}
+	if report.Status == OpsStatusDenied {
+		log.Warn("ops task denied by local policy",
+			"target_id", task.TargetID, "action", task.Action, "message", report.Message)
+	}
+	return report, restartAfter
+}
+
+// OpsStatusDenied 表示运维动作被节点本地策略拒绝（manage-agent#29）。
+// Message 携带 "DENIED_BY_LOCAL_POLICY: <原因>: <详情>"。
+const OpsStatusDenied = "denied"
+
+// deniedOps 构造策略拒绝的 OpsReport。
+func deniedOps(d policy.Decision) OpsReport {
+	return OpsReport{Status: OpsStatusDenied, Message: d.Message()}
 }
 
 type pluginActionPayload struct {
@@ -314,7 +345,7 @@ func executePluginUninstall(cfg config.ControlPlaneConfig, dataDir, name string)
 }
 
 func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,
-	task OpsTask,
+	task OpsTask, pol *policy.Engine,
 ) (OpsReport, bool) {
 	var payload configPushPayload
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
@@ -322,6 +353,24 @@ func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,
 	}
 	if len(payload.Files) == 0 && len(payload.Commands) == 0 {
 		return failed("config_push requires files or commands")
+	}
+	// 先完整过一遍本地策略再动磁盘：部分写入后拒绝会留下半套配置。
+	for _, file := range payload.Files {
+		target, err := resolveOpsPath(cfg.OpsApplyRoot, file.Path)
+		if err != nil {
+			return failed(err.Error())
+		}
+		if d := pol.CheckPathWrite(target); !d.Allowed {
+			return deniedOps(d), false
+		}
+	}
+	for _, command := range payload.Commands {
+		if !allowedConfigCommand(command) {
+			return failed("command is not allowed: " + command)
+		}
+		if d := pol.CheckCommand(command); !d.Allowed {
+			return deniedOps(d), false
+		}
 	}
 	for _, file := range payload.Files {
 		target, err := resolveOpsPath(cfg.OpsApplyRoot, file.Path)
@@ -343,9 +392,6 @@ func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,
 	}
 	outputs := make([]string, 0, len(payload.Commands))
 	for _, command := range payload.Commands {
-		if !allowedConfigCommand(command) {
-			return failed("command is not allowed: " + command)
-		}
 		execution := ExecuteCommand(ctx, os.TempDir(), command, 2*time.Minute, 256<<10)
 		outputs = append(outputs, fmt.Sprintf("%s => exit=%d %s", command, execution.ExitCode,
 			strings.TrimSpace(execution.Output)))
@@ -359,7 +405,7 @@ func executeConfigPush(ctx context.Context, cfg config.ControlPlaneConfig,
 }
 
 func executeConfigFetch(ctx context.Context, cfg config.ControlPlaneConfig,
-	task OpsTask,
+	task OpsTask, pol *policy.Engine,
 ) (OpsReport, bool) {
 	var payload configFetchPayload
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
@@ -376,6 +422,11 @@ func executeConfigFetch(ctx context.Context, cfg config.ControlPlaneConfig,
 	results := make([]fileResult, 0, len(payload.Paths))
 	for _, path := range payload.Paths {
 		target, err := resolveOpsPath(cfg.OpsApplyRoot, path)
+		if err == nil {
+			if d := pol.CheckPathRead(target); !d.Allowed {
+				return deniedOps(d), false
+			}
+		}
 		if err != nil {
 			results = append(results, fileResult{Path: path, Error: err.Error()})
 			continue
@@ -447,7 +498,7 @@ func isGzipTarFile(path string) bool {
 }
 
 func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string,
-	task OpsTask, client *Client, agentID uint64, log logx.Logger,
+	task OpsTask, client *Client, agentID uint64, log logx.Logger, pol *policy.Engine,
 ) (OpsReport, bool) {
 	var payload runArtifactPayload
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
@@ -475,6 +526,9 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
+	if d := pol.CheckTimeout(timeout); !d.Allowed {
+		return deniedOps(d), false
+	}
 	args := payload.Args
 	command := target
 	// tar_gz 形态制品（diaglite manage 后端默认形态）：解包后执行根目录
@@ -500,6 +554,11 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 		command = interpreter
 		args = append([]string{target}, payload.Args...)
 	}
+	// 本地策略裁决真实启动的命令行（如 interpreter + 脚本路径 + 参数），
+	// 黑名单能覆盖 "sudo ..." / "curl ... | sh" 这类启动形态。
+	if d := pol.CheckCommand(strings.Join(append([]string{command}, args...), " ")); !d.Allowed {
+		return deniedOps(d), false
+	}
 	execResult := executeProgram(ctx, workDir, command, args, payload.Env, timeout, 256<<10)
 	result, _ := json.Marshal(execResult)
 	status := "success"
@@ -514,7 +573,7 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 }
 
 func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client, agentID uint64,
-	log logx.Logger,
+	log logx.Logger, pol *policy.Engine,
 ) (OpsReport, bool) {
 	var payload struct {
 		LocalPath string `json:"local_path"`
@@ -523,6 +582,9 @@ func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client
 	}
 	if err := json.Unmarshal(task.Payload, &payload); err != nil || strings.TrimSpace(payload.LocalPath) == "" {
 		return failed("invalid file_pull payload (local_path required)")
+	}
+	if d := pol.CheckPathRead(payload.LocalPath); !d.Allowed {
+		return deniedOps(d), false
 	}
 	file, err := os.Open(payload.LocalPath)
 	if err != nil {
@@ -551,7 +613,7 @@ func executeFilePull(ctx context.Context, _ string, task OpsTask, client *Client
 }
 
 func executePackageInstall(ctx context.Context, cfg config.ControlPlaneConfig,
-	task OpsTask,
+	task OpsTask, pol *policy.Engine,
 ) (OpsReport, bool) {
 	if !cfg.AllowPackageInstall {
 		return failed("package_install is disabled by control_plane.allow_package_install")
@@ -595,6 +657,9 @@ func executePackageInstall(ctx context.Context, cfg config.ControlPlaneConfig,
 		command = "yum " + verb + " -y -- " + strings.Join(payload.Packages, " ")
 	default:
 		return failed("no supported package manager (apt-get/dnf/yum)")
+	}
+	if d := pol.CheckCommand(command); !d.Allowed {
+		return deniedOps(d), false
 	}
 	execution := ExecuteCommand(ctx, os.TempDir(), command, 10*time.Minute, 256<<10)
 	result, _ := json.Marshal(map[string]any{

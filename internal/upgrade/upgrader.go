@@ -39,6 +39,10 @@ const (
 	ReasonReplaceFailed  = "replace_failed"
 	ReasonInternal       = "internal_error"
 	ReasonInProgress     = "upgrade_in_progress"
+	// ReasonDeniedByPolicy 表示动作被节点本地策略拒绝（manage-agent#29）。
+	// Detail 携带 "DENIED_BY_LOCAL_POLICY: <原因>: <详情>"。新增枚举，
+	// 不改动既有取值；task-manager 侧未识别该 reason 时按错误处理即可。
+	ReasonDeniedByPolicy = "denied_by_local_policy"
 
 	// exitGracePeriod 是升级成功后调用 ExitFunc 前的确定性等待时间。
 	// 用于给 reporter 刷写缓冲留出窗口（见 issue IK2CN1）。

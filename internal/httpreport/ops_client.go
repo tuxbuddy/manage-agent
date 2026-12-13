@@ -26,6 +26,10 @@ type OpsReport struct {
 	Status  string          `json:"status"`
 	Message string          `json:"message"`
 	Result  json.RawMessage `json:"result,omitempty"`
+	// Attempt / FencingToken 是幂等去重三元组的后两元（task_id 在 URL 路径里，
+	// 见 issue #3），由本地 Outbox 合成；控制面可暂不消费。
+	Attempt      int64  `json:"attempt,omitempty"`
+	FencingToken string `json:"fencing_token,omitempty"`
 }
 
 // OpsTasks 领取本节点待执行目标。

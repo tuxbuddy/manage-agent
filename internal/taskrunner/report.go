@@ -14,6 +14,11 @@ const (
 	StatusSuccess  = "SUCCESS"
 	StatusFailed   = "FAILED"
 	StatusCanceled = "CANCELED"
+	// StatusDenied 表示任务被节点本地策略拒绝（manage-agent#29）。
+	// 与 FAILED / CANCELED 语义区分：FAILED 是「执行了但没成」，
+	// DENIED 是「节点拒绝执行」，ErrorMessage 携带
+	// "DENIED_BY_LOCAL_POLICY: <原因>: <详情>"。新增枚举不改动既有取值。
+	StatusDenied = "DENIED"
 )
 
 // outputInlineLimit 是 inline output 的字节上限（64KB）。超过部分由调

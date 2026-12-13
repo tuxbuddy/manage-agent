@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -13,6 +14,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/oekit/logx"
+
+	"github.com/tuxbuddy/manage-agent/internal/config"
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
 // memReporter 内存 Reporter 实现，按 task_id 收集 Report。并发安全。
@@ -426,5 +432,60 @@ func TestValidErrorCodes_NoDup(t *testing.T) {
 			t.Fatalf("duplicate %q", c)
 		}
 		seen[c] = true
+	}
+}
+
+// TestExecutePolicyDeniedTimeout 验证节点本地策略拒绝超限时，任务以
+// DENIED / E_POLICY_DENIED 终态回执，与 FAILED 区分，且制品未下载（issue #29）。
+func TestExecutePolicyDeniedTimeout(t *testing.T) {
+	reporter := newMemReporter()
+	pol := policy.New(config.PolicyConfig{Enable: true, MaxTimeoutSec: 60}, logx.Nop())
+	dl := func(_ context.Context, _ string, _ string, w io.Writer) error {
+		t.Fatal("download must not run when policy denies the task")
+		return errors.New("unreachable")
+	}
+	r, err := NewRunner(Config{
+		AgentID:  123,
+		TasksDir: t.TempDir(),
+		Download: dl,
+		Reporter: reporter,
+		Policy:   pol,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	execErr := r.Execute(context.Background(), "t-policy",
+		RunArtifactAction{ArtifactMD5: "d41d8cd98f00b204e9800998ecf8427e", TimeoutS: 3600})
+	if execErr == nil {
+		t.Fatal("Execute must return error on policy denial")
+	}
+	rpt := reporter.last("t-policy")
+	if rpt.Status != StatusDenied || rpt.ErrorCode != ErrPolicyDenied {
+		t.Fatalf("report = %+v, want %s/%s", rpt, StatusDenied, ErrPolicyDenied)
+	}
+	if !strings.Contains(rpt.ErrorMessage, "DENIED_BY_LOCAL_POLICY") {
+		t.Fatalf("error_message = %q", rpt.ErrorMessage)
+	}
+}
+
+// TestExecutePolicyNilKeepsOldBehavior 确认未接线策略时行为不变。
+func TestExecutePolicyNilKeepsOldBehavior(t *testing.T) {
+	reporter := newMemReporter()
+	r, err := NewRunner(Config{
+		AgentID:  123,
+		TasksDir: t.TempDir(),
+		Download: func(_ context.Context, _ string, _ string, _ io.Writer) error {
+			return errors.New("download boom")
+		},
+		Reporter: reporter,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	_ = r.Execute(context.Background(), "t-nopol",
+		RunArtifactAction{ArtifactMD5: "d41d8cd98f00b204e9800998ecf8427e"})
+	rpt := reporter.last("t-nopol")
+	if rpt.Status != StatusFailed || rpt.ErrorCode != ErrDownload {
+		t.Fatalf("report = %+v, want FAILED/E_DOWNLOAD", rpt)
 	}
 }

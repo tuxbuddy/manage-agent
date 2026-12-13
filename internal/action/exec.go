@@ -11,6 +11,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
 )
 
@@ -22,16 +23,19 @@ type ExecCmdAction struct {
 
 // ExecExecutor 在 agent 上执行 shell 命令，并把结果通过 Reporter 回传。
 // 这是旧 TCP 通道补齐 package_install / 通用排障命令的入口。
+// 执行前先过节点本地策略（manage-agent#29），拒绝时以
+// reason=denied_by_local_policy 回执。
 type ExecExecutor struct {
 	reporter upgrade.Reporter
+	policy   *policy.Engine
 	log      logx.Logger
 }
 
-func NewExecExecutor(reporter upgrade.Reporter, log logx.Logger) *ExecExecutor {
+func NewExecExecutor(reporter upgrade.Reporter, pol *policy.Engine, log logx.Logger) *ExecExecutor {
 	if log == nil {
 		log = logx.Nop()
 	}
-	return &ExecExecutor{reporter: reporter, log: log}
+	return &ExecExecutor{reporter: reporter, policy: pol, log: log}
 }
 
 func (e *ExecExecutor) Execute(ctx context.Context, taskID string, action ExecCmdAction) error {
@@ -42,6 +46,16 @@ func (e *ExecExecutor) Execute(ctx context.Context, taskID string, action ExecCm
 	timeout := time.Duration(action.TimeoutS) * time.Second
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
+	}
+	if d := e.policy.CheckCommand(command); !d.Allowed {
+		e.log.Warn("exec_cmd denied by local policy",
+			"task_id", taskID, "reason", d.Reason)
+		return e.report(ctx, taskID, upgrade.StatusError, upgrade.ReasonDeniedByPolicy, d.Message())
+	}
+	if d := e.policy.CheckTimeout(timeout); !d.Allowed {
+		e.log.Warn("exec_cmd denied by local policy",
+			"task_id", taskID, "reason", d.Reason)
+		return e.report(ctx, taskID, upgrade.StatusError, upgrade.ReasonDeniedByPolicy, d.Message())
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

@@ -16,8 +16,45 @@ type Config struct {
 	Collector         CollectorConfig    `yaml:"collector" json:"collector"`
 	Fingerprint       FingerprintConfig  `yaml:"fingerprint" json:"fingerprint"`
 	Taskrunner        TaskrunnerConfig   `yaml:"taskrunner" json:"taskrunner"`
+	Policy            PolicyConfig       `yaml:"policy" json:"policy"`
 	PluginsConfDir    string             `yaml:"plugins_conf_dir" json:"plugins_conf_dir,omitempty"`
 	ControlPlane      ControlPlaneConfig `yaml:"control_plane" json:"control_plane"`
+}
+
+// PolicyConfig 是节点本地策略（manage-agent#29）。
+//
+// 控制面下发的命令 / 运维动作在执行前先经本地策略裁决：不满足即拒绝并回执
+// DENIED_BY_LOCAL_POLICY，控制面据此区分「节点拒了」与「执行失败」。
+// 本地策略优先级高于控制面意志——控制面可以收紧，但不能放宽这里的限制。
+//
+// enable=false 时策略完全不参与裁决（历史行为）；enable=true 但配置本身
+// 非法（通配符语法错误、相对路径、负数超时等）时 fail closed：一律拒绝，
+// 并把原因写进日志与回执。
+type PolicyConfig struct {
+	// Enable 策略总开关。默认 false = 历史行为（不裁决）。
+	Enable bool `yaml:"enable" json:"enable"`
+	// Version 策略版本号，仅用于观测（心跳/日志可带出），不参与裁决。
+	Version string `yaml:"version" json:"version,omitempty"`
+	// DenyCommands 命令黑名单。命中任意一条即拒绝。匹配规则：
+	//   - 含 glob 元字符（* ? [）时按整条命令行做 glob 匹配（path.Match）；
+	//   - 纯文本时按前缀匹配（如 "mkfs" 拒绝 "mkfs.ext4 /dev/sda"）。
+	DenyCommands []string `yaml:"deny_commands" json:"deny_commands,omitempty"`
+	// AllowCommands 命令白名单。非空时，未命中白名单的命令一律拒绝
+	// （黑名单仍然优先于白名单）。空 = 不启用白名单语义。
+	AllowCommands []string `yaml:"allow_commands" json:"allow_commands,omitempty"`
+	// DenyActions 运维动作黑名单（按动作名精确匹配，如 upgrade / restart /
+	// package_install / config_push / config_fetch / file_pull / run_artifact /
+	// plugin_action，以及 HTTP 命令通道的 command）。
+	DenyActions []string `yaml:"deny_actions" json:"deny_actions,omitempty"`
+	// MaxTimeoutSec 单次执行的超时上限（秒）。控制面请求的 timeout 超过该值
+	// 即拒绝；0 = 不限制。
+	MaxTimeoutSec int `yaml:"max_timeout_sec" json:"max_timeout_sec,omitempty"`
+	// RestrictPaths 文件写入允许的绝对路径前缀白名单。非空时，落盘类动作
+	// （config_push 的 files）必须落在其中某个前缀之下。空 = 不限制写入范围。
+	RestrictPaths []string `yaml:"restrict_paths" json:"restrict_paths,omitempty"`
+	// DenyPaths 禁止读写的绝对路径前缀黑名单（对写与读同时生效，且优先于
+	// RestrictPaths）。用于保护 /etc/shadow、私钥等敏感路径。
+	DenyPaths []string `yaml:"deny_paths" json:"deny_paths,omitempty"`
 }
 
 // ControlPlaneConfig 启用后 agent 走 HTTP 协议直连 manage-service：
@@ -54,6 +91,9 @@ type ControlPlaneConfig struct {
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
 	CommandHostRoot string `yaml:"command_host_root" json:"command_host_root,omitempty"`
 
+	// Outbox 是命令/运维结果的本地持久化 Outbox（issue #3）。
+	Outbox OutboxConfig `yaml:"outbox" json:"outbox"`
+
 	// EnableOps 开启运维任务轮询（升级/重启/配置下发回取/物料执行/包安装）。
 	// 远程运维属于高危能力，默认关闭，需显式启用。
 	EnableOps bool `yaml:"enable_ops" json:"enable_ops,omitempty"`
@@ -86,6 +126,29 @@ type ControlPlaneConfig struct {
 	InventoryIntervalSec int `yaml:"inventory_interval_sec" json:"inventory_interval_sec,omitempty"`
 	// ArtifactDir 物料下载临时目录；缺省 <data_dir>/artifacts。
 	ArtifactDir string `yaml:"artifact_dir" json:"artifact_dir,omitempty"`
+}
+
+// OutboxConfig 控制命令/运维结果的本地持久化 Outbox（issue #3）。
+//
+// 结果先落盘再回传：回传成功前崩溃/断线，重启后由补发循环重投，
+// 按 (task_id, attempt, fencing_token) 幂等去重。所有字段可选，
+// 零值由 outbox.DefaultLimits 兜底。
+type OutboxConfig struct {
+	// Enable 总开关。默认 true（execute_commands / enable_ops 开启时生效）。
+	// 打开后数据库落在 <data_dir>/report_outbox.db（可用 db_path 覆盖）。
+	Enable bool `yaml:"enable" json:"enable"`
+	// DBPath SQLite 文件路径；空 = <data_dir>/report_outbox.db。
+	DBPath string `yaml:"db_path" json:"db_path,omitempty"`
+	// MaxEntries 条目总数上限；超出先淘汰最旧 acked。缺省 10000。
+	MaxEntries int `yaml:"max_entries" json:"max_entries,omitempty"`
+	// PendingCap 未投递条目上限；超出淘汰最旧 pending 并告警。缺省 2000。
+	PendingCap int `yaml:"pending_cap" json:"pending_cap,omitempty"`
+	// RetainAckedSec 已投递条目保留秒数（观测窗口）。缺省 3600。
+	RetainAckedSec int `yaml:"retain_acked_sec" json:"retain_acked_sec,omitempty"`
+	// ReplayIntervalSec 补发循环周期秒数。缺省 5，最小 2。
+	ReplayIntervalSec int `yaml:"replay_interval_sec" json:"replay_interval_sec,omitempty"`
+	// MaxSendAttempts 单条补发尝试上限，超过标记 exhausted 并告警。缺省 20。
+	MaxSendAttempts int `yaml:"max_send_attempts" json:"max_send_attempts,omitempty"`
 }
 
 // TaskrunnerConfig 控制 run_artifact 任务的本地落盘与清理策略。
@@ -175,8 +238,10 @@ func DefaultConfig() *Config {
 			CommandMaxOutputBytes:  256 << 10,
 			OpsPollIntervalSec:     10,
 			OpsApplyRoot:           "/",
-			MetricsIntervalSec:     60,
-			InventoryIntervalSec:   6 * 3600,
+			// 结果 Outbox 默认开启：结果先落盘再回传，断线/重启后补发。
+			Outbox:               OutboxConfig{Enable: true},
+			MetricsIntervalSec:   60,
+			InventoryIntervalSec: 6 * 3600,
 		},
 		LargeData: LargeDataConfig{
 			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们
