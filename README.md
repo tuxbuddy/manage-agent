@@ -4,6 +4,8 @@
 
 `manage-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它与 `gateway` 之间通过 TCP + mTLS 长连接保持双向通信，负责把本机指标 / 资产 / 事件推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
 
+> **产品定位**：**通用 Linux 系统观测 Agent**（TuxBuddy Manage 产品线节点面）——常驻系统采集（含 eBPF Sensor 内核观测）+ 受控系统运维。组织定位见 [TuxBuddy#8](https://github.com/TuxBuddy/TuxBuddy/issues/8)。
+
 ## 仓库结构与运行时标识
 
 - **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；子模块 `.../plugins/{sdk,os-monitor,sysinfo-collector,protocol}`，插件通过 `replace` 引用本地 sdk 与 protocol。
