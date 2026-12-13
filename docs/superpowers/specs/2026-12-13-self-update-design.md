@@ -40,10 +40,11 @@ manage-agent 目前有三条互不统口的升级路径：
 
 ### 2.2 非目标（本期明确不做）
 
-- 不改旧通道 ① ② 的行为与接口，不做三条通道的收口统一（另立一期）。因此 **P0 issue #4 中「旧通道校验可绕过」的部分在本期之后仍然存在**，见 §13。
+- 不改旧通道 ① ② 的行为与接口，不做三条通道的收口统一（另立一期）。因此 **P0 issue #4 中「旧通道校验可绕过」的部分在本期之后仍然存在**，见 §15。
 - 不做控制面侧的灰度批次编排（canary / 分批推进 / 自动闸门）。本期 agent 侧只提供"版本上限钉死"能力，批次编排留待控制面。
 - 不做插件（`plugins/*`）的独立升级与版本协商（对应 issue #6）。本期插件仍随主二进制分发。
 - 不做 A/B 双槽常驻。回滚采用「保留上一版二进制 + 启动期判定」的单槽方案。
+- 不支持容器（DaemonSet / docker）形态的自更新 —— 容器里二进制来自镜像，替换容器可写层会在 Pod 重建后丢失，判定与行为见 §8.6。
 
 ## 3. 总体方案
 
@@ -71,6 +72,8 @@ manage-agent 目前有三条互不统口的升级路径：
    │          → 写 blocked.json（该版本不再自动重试）→ 事件记 journal          │
    └──────────────────────────────────────────────────────────────────────────┘
 ```
+
+> 适用形态：systemd 直装的裸机 / VM。容器（DaemonSet）形态下二进制来自镜像，本方案不适用，判定与拒绝行为见 §8.6。
 
 ### 3.2 组件划分
 
@@ -236,7 +239,28 @@ manage-agent 目前有三条互不统口的升级路径：
 
 ### 8.5 与控制面 upgrade 任务的并发
 
-自更新与控制面 `upgrade` 任务都会替换同一个二进制。本期自更新使用文件锁 `<data_dir>/selfupdate/upgrade.lock`（flock）自保护；**旧通道 ① ② 本期不接入这把锁**，因此明确约束：**同一节点不得同时开启 `control_plane.allow_upgrade` 与 `self_update.enabled`**。把旧通道接入同一把锁列入 §13 的后续项。
+自更新与控制面 `upgrade` 任务都会替换同一个二进制。本期自更新使用文件锁 `<data_dir>/selfupdate/upgrade.lock`（flock）自保护；**旧通道 ① ② 本期不接入这把锁**，因此明确约束：**同一节点不得同时开启 `control_plane.allow_upgrade` 与 `self_update.enabled`**。把旧通道接入同一把锁列入 §15 的后续项。
+
+### 8.6 容器形态下必须拒绝自更新
+
+集群内节点以 privileged DaemonSet 承载（`manage/k8s/base/manage-agent.yaml`）：agent 二进制来自镜像内的 `/usr/local/bin/manage-agent`，而 `/opt/manage-agent` 是 hostPath 挂载的**数据目录**（`agent-root` 卷挂到 `/opt/manage-agent`），并不是二进制所在位置。因此在容器里：
+
+- 替换自身二进制只改到容器可写层，Pod 重建后即回到镜像版本 → 出现「报成功、实际回退」的假象；
+- 没有 systemd，`exit(0)` 由 kubelet 重建容器，同样回到镜像版本；
+- `.prev` 回滚点在容器重建后不存在，回滚语义失效。
+
+**判定规则**（`internal/selfupdate` 的 `detectContainer()`，纯函数、可单测）：命中任一即判定为容器形态 ——
+
+- `/.dockerenv` 存在；
+- `/run/.containerenv` 存在；
+- `/proc/1/cgroup` 含 `docker`、`kubepods`、`containerd`、`libpod` 之一；
+- 环境变量 `KUBERNETES_SERVICE_HOST` 非空。
+
+**行为**：容器形态下自更新通道**不执行替换**，只记一条 `deferred` 事件（detail 说明「容器形态，升级须走镜像滚动」），本轮直接跳过。
+
+配置项 `self_update.allow_in_container` 默认 `false`；即使显式置为 `true` 也只记警告并继续拒绝 —— 该形态下自更新没有正确语义，放开留给将来明确支持容器内自更新时再做。
+
+**结论**：本方案的有效目标形态是 **systemd 直装的裸机 / VM**（集群外那 19 台）；集群内 DaemonSet 节点的升级仍走镜像滚动（`manage` 仓 `scripts/rollout-agent-fleet.sh` 与 `kubectl rollout`）。
 
 ## 9. 状态、幂等与事件
 
@@ -285,13 +309,17 @@ self_update:
   min_free_mb: 200              # 下载前可用空间下限
   max_version: ""               # 可选，钉住版本上限（灰度人工闸门）
   allow_downgrade: false
+  allow_in_container: false     # 容器形态下自更新没有正确语义，恒拒绝（§8.6）
   health_check_timeout_sec: 120 # 升级后健康确认窗口
   max_boot_attempts: 2          # 超过即判定崩溃循环并回滚
   report_to_control_plane: true
   manifest_auth_token: ""       # 可选，作为 X-Agent-Token 拉清单
 ```
 
-配置热加载：agent 已有配置热更新机制（`internal/config`），`self_update` 段随配置刷新生效；`enabled` 从 false 改 true 无需重启。
+配置热加载：agent 的配置热更新走 `internal/config/apply.go` 的 `Applier`，**只有显式 `RegisterHot` 登记过的字段才会热生效**，未登记字段一律判为「需重启才生效」（`apply.go:98-107`，这是仓内既定安全默认值）。因此 `self_update` 段需要在接线时逐字段登记热生效回调（`self_update.enabled`、`self_update.channel`、`self_update.poll_interval_sec`、`self_update.max_version` 等）：
+
+- 登记为热生效的字段：控制面下发后立即改变运行态，无需重启；
+- 未登记的字段（如 `manifest_url`、`keys_file`）：控制面回执为 `PENDING_RESTART`，重启后生效 —— 这一点不得谎称已生效。
 
 ## 11. 接线与运行时序
 
@@ -342,9 +370,9 @@ self_update:
 
 ### 13.4 现网验收（M5）
 
-- k3s43 集群 1 个节点（DaemonSet 形态）先升，验证 systemd 拉起、健康确认、journal 落盘。
-- 1 台集群外 Kylin aarch64 裸机（systemd 形态）验证同一条链路，验证不依赖 SSH、不依赖控制面任务。
-- 故障注入：投放一个 sha256 不匹配的制品 → 断言拒绝升级、版本不变、journal 有 `verify_failed`；投放一个签名错误的条目 → 断言拒绝。
+- **1 台集群外 Kylin aarch64 裸机（systemd 形态）**验证完整链路：拉清单 → 下载 → 三重校验 → 替换 → systemd 拉起 → 健康确认 → journal 落盘；全程不依赖 SSH、不依赖控制面任务。
+- **k3s43 集群 1 个节点（DaemonSet 形态）**验证**拒绝路径**：断言不发生二进制替换、journal 出现 `deferred` 事件、镜像版本不变（见 §8.6）。
+- 故障注入：投放 sha256 不匹配的制品 → 断言拒绝升级、版本不变、journal 有 `verify_failed`；投放签名错误的条目 → 断言拒绝；投放非 ELF 文件 → 断言拒绝。
 
 ## 14. 分期里程碑
 
