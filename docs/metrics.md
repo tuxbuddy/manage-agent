@@ -220,7 +220,8 @@ Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id
   缺前缀摄取面 400 拒收）；条目字段与控制面 `Entry` 逐字段一致。`container`
   是控制面维度白名单之一，但 `/proc` 采集面拿不到容器归属 ⇒ 省略。
 - **排名由控制面重算**：节点侧只截断与组条目，不固化排名 ⇒ 两侧口径不分裂
-  （控制面摄取侧按 value 降序截断到 K=10，查询侧按「同节点 + 同时间点」排名，
+  （控制面摄取侧按 value 降序截断到 K=10；查询侧按 `(pid, comm, container)`
+  聚合窗口内样本，按窗口合计 Sum 降序排名、同值按 pid/comm 稳定排序，
   见 manage-service 的 TopK 查询）。
 - **`proc_key` 只在节点侧**：`pid:启动时刻` 用作 CPU 差分键——pid 复用后是
   另一个进程，不能沿用旧进程的 jiffies 基准（否则会算出荒谬的占用）；它
@@ -236,9 +237,9 @@ Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id
 | 上限 | 位置 | 配置 / 常量 | 缺省 | 作用 |
 | --- | --- | --- | --- | --- |
 | 每窗口每指标条数 | 节点侧 | `control_plane.process_top_k_top_n` | 10（硬上限 50） | 上报条数 |
-| 单快照条数 K | 控制面摄取 | `toptelemetry.DefaultTopK` | 10 | 超出按值降序截断并计 `over_k` |
+| 单快照条数 K | 控制面摄取 | `toptelemetry.DefaultTopK` | 10（单快照硬上限 200，超出计 `snapshot_truncated`） | 超出按值降序截断并计 `over_k` |
 | 序列基数 | 控制面摄取 | 单 agent 1000 / 全局 20000 | `DefaultMaxSeriesPerAgent` / `DefaultMaxSeriesGlobal` | 超限拒绝 / 淘汰最旧并计数 |
-| 每组返回条数 | 控制面查询 | `top_n` 参数 | 10（上限 50） | 查询结果有界；取数上限 10000 条时回 `truncated` |
+| 每次查询返回序列数 | 控制面查询 | `k` 参数（`toptelemetry.MaxQueryK`） | 10（上限 100） | 查询结果有界；窗口内取数上限 10000 点且**最新优先**，超出的旧点不参与聚合 |
 | 采集周期（秒） | 节点侧 | `control_plane.process_top_k_interval_sec` | 60（最小 30） | 与主机指标面分开周期 |
 | 单次扫描进程数 | 节点侧 | `control_plane.process_top_k_max_processes` | 4096 | 防 /proc 遍历风暴 |
 
