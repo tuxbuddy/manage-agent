@@ -86,6 +86,13 @@ var (
 		Help:      "主机与自监控样本上报控制面的累计次数，按结果划分。",
 	}, []string{"result"})
 
+	// ProcessTopKPushTotal 是进程级 Top-K 快照上报控制面的累计次数，按结果划分。
+	ProcessTopKPushTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "process_top_k_push_total",
+		Help:      "进程级 Top-K 快照上报控制面的累计次数，按结果划分。",
+	}, []string{"result"})
+
 	// MetricsPushPending 是上报失败暂存、待下轮重传的样本数。
 	MetricsPushPending = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: Namespace,
@@ -255,6 +262,7 @@ func allCollectors() []prometheus.Collector {
 		CommandsTotal, CommandDuration, CommandsRunning,
 		OpsTasksTotal, OpsTaskDuration,
 		MetricsPushTotal, MetricsPushPending,
+		ProcessTopKPushTotal,
 		InventoryUploadsTotal, InventoryDuration, InventoryLastSuccess,
 		SelfupdateRoundsTotal, SelfupdateUpdatesTotal,
 		TelemetryUploadDuration,

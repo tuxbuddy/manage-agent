@@ -205,6 +205,54 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	}
 }
 
+// runProcessTopKLoop 周期采集进程级 Top-K 快照并上报（Epic#12 §1「进程级
+// Top-K」，manage-service#54）。
+//
+// 独立周期（不与主机指标面同频）：进程级序列是控制面存储容量的主要增量之一
+// （1000 节点 × 2 指标 × Top-10 × 60s ⇒ 约 +2.9% 样本/日），一个较慢的周期
+// 已足够回答「谁在占资源」，不必跟主机指标同频倾泻。
+//
+// 上传失败不缓存重传：Top-K 是「当前占资源的快照」，过期后没有价值（下一轮
+// 就是新快照），缓存只会把过期快照写进控制面。
+func runProcessTopKLoop(ctx context.Context, client *Client, agentID func() uint64,
+	cfg config.ControlPlaneConfig, log logx.Logger,
+) {
+	interval := time.Duration(cfg.ProcessTopKIntervalSec) * time.Second
+	if interval < 30*time.Second {
+		interval = 60 * time.Second
+	}
+	collector := newProcessTopKCollector(cfg)
+	upload := func() {
+		id := agentID()
+		if id == 0 {
+			return
+		}
+		samples := collector.Collect(time.Now())
+		if len(samples) == 0 {
+			return
+		}
+		if err := client.UploadMetrics(ctx, id, samples); err != nil {
+			if ctx.Err() == nil {
+				log.Warn("upload process top-k failed", logx.ErrKey, err)
+			}
+			metrics.ProcessTopKPushTotal.WithLabelValues("error").Inc()
+			return
+		}
+		metrics.ProcessTopKPushTotal.WithLabelValues("success").Inc()
+	}
+	upload()
+	ticker := time.NewTicker(jitterInterval(interval))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			upload()
+		}
+	}
+}
+
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 	pluginServer *dc.Server,

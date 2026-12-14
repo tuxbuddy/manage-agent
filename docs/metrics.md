@@ -204,6 +204,36 @@ other`（未知状态折叠 `other`，基数不外溢）。
 `host_disk_used_bytes`、`host_disk_usage_percent`、`host_net_rx_bytes_total`、
 `host_net_tx_bytes_total`、`host_cpu_count`。
 
+### 进程级 Top-K（`control_plane.enable_process_top_k`，缺省 false）
+
+「谁在占资源」的资源视角：每个周期按 **CPU 占用百分比**与**常驻内存**各取
+Top-N 个进程，经控制台推送面送控制面（落 ClickHouse / 关系库，保留 720h）。
+
+| 指标 | 标签 | 说明 |
+| --- | --- | --- |
+| `process_top_cpu_pct` | `pid`、`comm`、`proc_key` | 单核口径的 CPU 占用百分比（100% = 一个核跑满，与 top 一致） |
+| `process_top_rss_kb` | `pid`、`comm`、`proc_key` | 常驻内存（KiB） |
+
+- **排名由控制面重算**：节点侧只截断与打标签，不固化排名 ⇒ 两侧口径不分裂
+  （控制面按「同节点 + 同时间点」的值降序排名，见 manage-service 的 TopK 查询）。
+- `proc_key` = `pid:启动时刻`：pid 复用时两个进程不会混成一条序列。
+- **首轮没有 CPU 值**：CPU 占用需要两次采样差分，第一轮只出内存榜。
+- **为什么走 /proc 而不是 eBPF**：进程级 Top-K 不依赖内核探针与特权，覆盖任意
+  Linux 发行版，与 ebpf-sensor 的内核事件面互补而非重叠。
+- **为什么不上本地抓取面**：进程维度进 label 会让抓取面基数爆炸（每进程一条
+  时间序列），且抓取面没有标签承载能力 ⇒ 只走推送面。
+
+高基数控制（全部在节点侧强制）：
+
+| 上限 | 配置 | 缺省 | 作用 |
+| --- | --- | --- | --- |
+| 每窗口每指标条数 | `control_plane.process_top_k_top_n` | 10（硬上限 50） | 控制面上报行数 |
+| 采集周期（秒） | `control_plane.process_top_k_interval_sec` | 60（最小 30） | 与主机指标面分开周期 |
+| 单次扫描进程数 | `control_plane.process_top_k_max_processes` | 4096 | 防 /proc 遍历风暴 |
+
+容量口径：1000 节点 × 2 指标 × Top-10 × 60s ≈ **+2.9% 样本/日**（相对
+《遥测存储设计》§4 的 11.52 亿样本/日基线）⇒ 默认关闭、按需开启。
+
 ### 旧 TCP 模式（legacy）
 
 | 指标 | 类型 | 标签 | 说明 |
