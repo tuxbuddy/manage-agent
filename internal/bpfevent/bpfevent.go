@@ -45,7 +45,10 @@ type EventKind struct {
 // 对应 #21/#22/#23），与 system-monitor 契约仓同批扩展；
 // blockio.error 为 #44 坏盘预警扩展（出现即告警的错误计数，非窗口归一化）；
 // disk.smart / memory.edac 为 #57–#59 硬件健康证据扩展（SMART 劣化与
-// EDAC 纠错计数，disk-health 插件经 data_type=42 产出）。
+// EDAC 纠错计数，disk-health 插件经 data_type=42 产出）；
+// cpu.throttling 为 manage-service#47 节流证据扩展（cgroup cpu.stat 的
+// nr_throttled/nr_periods 窗口占比，os-monitor 插件经 data_type=42 产出，
+// evidence-contract §4 已登记）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
@@ -65,6 +68,7 @@ var EventKinds = []EventKind{
 	{Kind: "sched.migrations", Unit: "count", Description: "CPU 迁移次数"},
 	{Kind: "disk.smart", Unit: "count", Description: "磁盘 SMART 劣化计数"},
 	{Kind: "memory.edac", Unit: "count", Description: "EDAC 内存纠错计数"},
+	{Kind: "cpu.throttling", Unit: "percent", Description: "CPU 节流占比（nr_throttled/nr_periods）"},
 }
 
 // KindOf 查 kind 对应的定义。

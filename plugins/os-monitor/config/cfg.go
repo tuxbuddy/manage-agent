@@ -39,9 +39,21 @@ type AppConfig struct {
 			Interval int `yaml:"interval"` // 磁盘使用率采集间隔
 		} `yaml:"usage"`
 		Util struct {
-			Interval int `yaml:"interval"` // 磁盘利用率采集间隔
+			Interval int `yaml:"interval"` // 磁盘IO采集间隔
 		} `yaml:"util"`
 	} `yaml:"disk"`
+
+	// Cgroup cgroup 观测面（manage-service#47 节流证据）。
+	Cgroup struct {
+		Throttle struct {
+			// Interval 节流证据采集间隔（秒）；缺省 60，负值显式关闭。
+			Interval int `yaml:"interval"`
+			// TopK 单轮发射的节流 cgroup 条数上限（0 → 包内默认 16）。
+			TopK int `yaml:"top_k"`
+			// MaxGroups 单轮扫描的 cgroup 目录上限（0 → 包内默认 512）。
+			MaxGroups int `yaml:"max_groups"`
+		} `yaml:"throttle"`
+	} `yaml:"cgroup"`
 }
 
 // NewAppConfig 从配置文件创建配置对象
@@ -63,6 +75,11 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.App.PushInterval == 0 {
 		cfg.App.PushInterval = 60
+	}
+	// 节流证据面（manage-service#47）缺省开启：60s 一轮；负值为显式关闭
+	//（0 无法与「配置文件缺该段」区分，按缺省处理，关闭用负值）。
+	if cfg.Cgroup.Throttle.Interval == 0 {
+		cfg.Cgroup.Throttle.Interval = 60
 	}
 
 	return &cfg, nil
