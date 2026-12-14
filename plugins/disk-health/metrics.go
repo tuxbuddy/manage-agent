@@ -28,7 +28,8 @@ type CollectResult struct {
 	Note    string // 附注（次要来源不可用、状态文件异常等）
 	Devices []DeviceResult
 	Kmsg    KmsgScan
-	StateOK bool // 趋势状态可用（可读或首跑可建）
+	EDAC    EDACResult // EDAC 内存纠错采集结论（issue #57）
+	StateOK bool       // 趋势状态可用（可读或首跑可建）
 }
 
 // metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。
@@ -130,6 +131,50 @@ func buildGroups(res *CollectResult) []*agent.MetricGroup {
 				StrValue: strPtr(truncTag(joined)),
 			})
 		}
+	}
+
+	// EDAC 内存纠错计数（issue #57）：按 mc 发计数（标签带 mc 与 dimm
+	// 列表），驱动提供逐条计数时再发 dimm 级；源缺失显式 unavailable +
+	// unsupported 质量标注（绝不发 0 计数冒充读数）。
+	if res.EDAC.Available {
+		for _, mc := range res.EDAC.MCs {
+			tags := map[string]string{"mc": mc.ID}
+			if len(mc.Dimms) > 0 {
+				labels := make([]string, 0, len(mc.Dimms))
+				for _, d := range mc.Dimms {
+					labels = append(labels, d.Label)
+				}
+				tags["dimms"] = truncTag(strings.Join(labels, "+"))
+			}
+			metrics = append(metrics,
+				&agent.Metric{Name: "disk_health.edac.ce_count", TsNs: now,
+					NumValue: fptr(float64(mc.CE)), Tags: tags},
+				&agent.Metric{Name: "disk_health.edac.ue_count", TsNs: now,
+					NumValue: fptr(float64(mc.UE)), Tags: cloneTags(tags)},
+			)
+			for _, d := range mc.Dimms {
+				if !d.HasCount {
+					continue
+				}
+				dtags := map[string]string{"mc": mc.ID, "dimm": d.Label}
+				metrics = append(metrics,
+					&agent.Metric{Name: "disk_health.edac.ce_count", TsNs: now,
+						NumValue: fptr(float64(d.CE)), Tags: dtags},
+					&agent.Metric{Name: "disk_health.edac.ue_count", TsNs: now,
+						NumValue: fptr(float64(d.UE)), Tags: cloneTags(dtags)},
+				)
+			}
+		}
+	} else {
+		reason := res.EDAC.Reason
+		if reason == "" {
+			reason = "EDAC 源未采集"
+		}
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.edac.unavailable", TsNs: now,
+			StrValue: strPtr(truncTag(reason)),
+			Tags:     map[string]string{"source": "edac", "quality": "unsupported"},
+		})
 	}
 
 	return []*agent.MetricGroup{{Name: "disk_health", Metrics: metrics}}

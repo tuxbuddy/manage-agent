@@ -66,10 +66,10 @@ func filterCandidateDisks(names []string) []string {
 	return out
 }
 
-// listCandidateDisks 枚举 /sys/block 中的候选整盘；枚举失败返回错误
-// （调用方据此走 unsupported 路径，不猜设备列表）。
-func listCandidateDisks() ([]string, error) {
-	entries, err := os.ReadDir("/sys/block")
+// listCandidateDisks 枚举 root（生产为 /sys/block）中的候选整盘；枚举
+// 失败返回错误（调用方据此走 unsupported 路径，不猜设备列表）。
+func listCandidateDisks(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
