@@ -11,6 +11,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 )
 
@@ -394,6 +395,58 @@ func TestFallbackDegradedAfterStarted(t *testing.T) {
 	p.flushPendingDegraded()
 	if got := len(offcpuPhases(em)); got != 2 {
 		t.Fatalf("flush 应幂等，实际相位数: %d", got)
+	}
+
+	// #65：无栈变体下每个窗口 stats 都带 stack_quality=unsupported + 原因，
+	// 且不发射 offcpu.stacks（无栈可报就不报，绝不伪造栈内容）。
+	p.emit(newWindow())
+	stats := lastRecord(em, "offcpu.stats")
+	if stats == nil {
+		t.Fatal("应发 offcpu.stats")
+	}
+	if stats["stack_quality"] != features.QualityUnsupported {
+		t.Fatalf("stack_quality = %v, want %s", stats["stack_quality"], features.QualityUnsupported)
+	}
+	if reason, _ := stats["stack_reason"].(string); !strings.Contains(reason, "kernel stack capture unsupported") {
+		t.Fatalf("stack_reason 应带原始加载失败原因: %q", reason)
+	}
+	if stats["stack_capture_enabled"] != false {
+		t.Fatalf("stack_capture_enabled = %v, want false", stats["stack_capture_enabled"])
+	}
+	if rec := lastRecord(em, "offcpu.stacks"); rec != nil {
+		t.Fatalf("无栈内核不得发射 offcpu.stacks（不伪造栈）: %+v", rec)
+	}
+}
+
+// lastRecord 按发射顺序取最后一条指定名的记录；不存在返回 nil。
+func lastRecord(em *fakeEmitter, name string) map[string]any {
+	var out map[string]any
+	for _, r := range em.records {
+		if r["record"] == name {
+			out = r
+		}
+	}
+	return out
+}
+
+// TestEmitStatsStackQualityValid 有栈（正常加载）时 stack_quality=valid、
+// stack_reason 为空——标注只在真降级时出现，不给正常路径加噪音。
+func TestEmitStatsStackQualityValid(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{em: em, interval: defaultInterval, threshold: defaultThreshold, agentID: "n", stacksOn: true}
+	p.emit(newWindow())
+	stats := lastRecord(em, "offcpu.stats")
+	if stats == nil {
+		t.Fatal("应发 offcpu.stats")
+	}
+	if stats["stack_quality"] != features.QualityValid {
+		t.Fatalf("stack_quality = %v, want %s", stats["stack_quality"], features.QualityValid)
+	}
+	if reason, _ := stats["stack_reason"].(string); reason != "" {
+		t.Fatalf("valid 时 stack_reason 应为空, got %q", reason)
+	}
+	if stats["stack_capture_enabled"] != true {
+		t.Fatalf("stack_capture_enabled = %v, want true", stats["stack_capture_enabled"])
 	}
 }
 

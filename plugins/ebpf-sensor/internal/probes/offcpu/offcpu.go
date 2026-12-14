@@ -25,6 +25,12 @@
 // Start 返回结构化 failed（双重原因）。Start 内绝不发状态记录、绝不静默；
 // 本探针无 BTF / 事件通道依赖。
 //
+// 降级语义（#65）：无栈内核上每个 offcpu.stats 窗口记录带
+// stack_quality=unsupported + stack_reason（原始加载失败原因），有栈时为
+// stack_quality=valid；栈缺失期间**不发射** offcpu.stacks（无栈可报就不报，
+// 绝不伪造栈内容），消费方据 stack_quality 即可区分「本窗口无阻塞栈数据」
+// 与「有阻塞栈但本窗口无超阈值样本」。
+//
 // 输出边界（诚实）：bpf-event/v1 尚无 offcpu kind（kind 扩展须走 #19 流程
 // 与 system-monitor 对齐），本探针仅输出 offcpu.stats / offcpu.top /
 // offcpu.stacks 本地记录，不伪造契约事件。
@@ -118,6 +124,10 @@ type Probe struct {
 	// pendingDegraded 是 Start 回退链记录、待首个聚合窗口发射的降级原因。
 	// 不能在 Start 内直接发：见 flushPendingDegraded 注释（相位时序回归）。
 	pendingDegraded string
+	// stackDegradeWhy 是回退到无栈变体的**持久**原因（#65 quality 标注）。
+	// pendingDegraded 只为首个窗口的 probe.status 一次性发射后即清空，而
+	// stack_quality/stack_reason 需要每个窗口都带上——故单独留一份不清理。
+	stackDegradeWhy string
 	closed          bool
 }
 
@@ -245,6 +255,7 @@ func (p *Probe) Start(ctx context.Context) error {
 	p.stacksOn = stacksOn
 	p.cleanup = cleanup
 	p.pendingDegraded = degradeWhy
+	p.stackDegradeWhy = degradeWhy
 	p.mu.Unlock()
 
 	go p.run(ctx)
@@ -770,6 +781,15 @@ func (p *Probe) emit(w window) {
 			waitCnt[name] = w.WaitCnt[i]
 		}
 	}
+	// #65：CONFIG_STACKTRACE 缺失（或栈图被拒）回退无栈变体时，栈这一维
+	// 显式标 unsupported + 原因——直方图/Top-K 仍是 valid 数据，绝不把
+	// 「没有栈」混成「栈没问题」，也绝不伪造栈内容。
+	stackQuality := features.QualityValid
+	stackReason := ""
+	if !p.stacksOn {
+		stackQuality = features.QualityUnsupported
+		stackReason = p.stackDegradeWhy
+	}
 	_ = p.em.EmitSensorRecord("offcpu.stats", map[string]any{
 		"probe":                 Name,
 		"window_start":          w.WindowStart.UTC().Format(timeLayout),
@@ -786,6 +806,8 @@ func (p *Probe) emit(w window) {
 		"stack_err":             w.StackErr,
 		"agg_full":              w.AggFull,
 		"stack_capture_enabled": p.stacksOn,
+		"stack_quality":         stackQuality,
+		"stack_reason":          stackReason,
 		"wait_ns":               waitNs,
 		"wait_count":            waitCnt,
 		"orphans_cleaned":       w.OrphansCleaned,
