@@ -35,6 +35,11 @@ const (
 	registerBackoffInit    = time.Second
 	registerBackoffMax     = 5 * time.Minute
 	errRegisterTokenAbsent = "register_token is required"
+
+	// 注册失败日志采样（issue #67）：前 registerBackoffLogEarly 档逐档 ERROR，
+	// 之后每 registerBackoffLogEvery 档一条，避免永久失败按轮刷屏。
+	registerBackoffLogEarly = 8
+	registerBackoffLogEvery = 4
 )
 
 // jitterInterval 返回 ±15% 抖动后的间隔：集群批量重启后各 agent 的轮询相位
@@ -147,8 +152,42 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		}
 	}
 
+	// 启动注册判定（issue #67）：
+	//   - state 缺身份（新装/损坏）→ 必须注册，指数退避阻塞至成功（原语义不变）；
+	//   - state 完整时，只有控制面确实做 mTLS 签发（control_plane.client_cert_issuer
+	//     非空）且本地还没有客户端证书，才为换证书重注册。绝不再以
+	//     register_token != "" 作为触发条件：release 控制面缺省禁用共享注册
+	//     令牌，存量配置里的共享 register_token 会 403，阻塞重注册会让心跳
+	//     永不启动（节点静默 offline）。补注册一律走后台，不阻塞身份恢复与
+	//     心跳；服务端真要求客户端证书时首心跳 401 经 ensureRegistered 兜底。
 	needRegister := state.AgentID == 0 || state.AgentToken == ""
-	if needRegister {
+	if !needRegister && needIssuedCertificate(cfg) {
+		needRegister = true
+	}
+	switch {
+	case !needRegister:
+		client.SetAgentToken(state.AgentToken)
+		log.Info("agent identity restored", "agent_id", state.AgentID)
+	case state.AgentID != 0 && strings.TrimSpace(state.AgentToken) != "":
+		// 已有有效身份（issue #67）：重注册只为换证书/刷新令牌，绝不能阻塞
+		// 心跳——退避重试放后台（reRegMu 去重，与 401 触发的 ensureRegistered
+		// 互斥）；失败（如共享令牌被服务端禁用 403）时沿用 state 里的身份
+		// 继续上报，而不是无限重试卡死启动。
+		client.SetAgentToken(state.AgentToken)
+		log.Info("agent identity restored", "agent_id", state.AgentID)
+		go func() {
+			if !reRegMu.TryLock() {
+				return
+			}
+			defer reRegMu.Unlock()
+			if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
+				log.Info("background register stopped before completion")
+			} else if err != nil {
+				log.Error("background register gave up; continuing with existing identity",
+					logx.ErrKey, err)
+			}
+		}()
+	default:
 		// 服务短暂不可用不再直接退出（此前 systemd 会立刻拉起，形成紧重启风暴），
 		// 指数退避重试直至成功或收到退出信号。
 		if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
@@ -156,30 +195,6 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("register: %w", err)
-		}
-	} else {
-		client.SetAgentToken(state.AgentToken)
-		log.Info("agent identity restored", "agent_id", state.AgentID)
-		if strings.TrimSpace(cfg.ClientCertFile) == "" && strings.TrimSpace(cfg.RegisterToken) != "" {
-			// 已有合法身份但从未持久化客户端证书（例如服务端启用了 mTLS 签发）：
-			// 后台补注册换取证书，**不阻塞身份恢复与心跳**（manage-agent#67）。
-			// release 模式缺省只收一次性注册令牌（onetime-only），共享 register_token
-			// 注册必被 403；旧实现把这条注册阻塞在心跳之前，agent 重启即卡死在
-			// registerWithBackoff 里——心跳永不启动、last_seen 冻结、节点静默
-			// offline（自升级与事件补报因是独立协程而不受影响，故障更隐蔽）。
-			// 语义不丢：服务端真要求客户端证书时，首心跳 401 会经 ensureRegistered
-			// 再触发注册；此处只是把「急取证书」从阻塞路径挪到后台。
-			go func() {
-				if !reRegMu.TryLock() {
-					return
-				}
-				defer reRegMu.Unlock()
-				if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
-					log.Info("background certificate registration stopped")
-				} else if err != nil {
-					log.Error("background certificate registration failed", logx.ErrKey, err)
-				}
-			}()
 		}
 	}
 
@@ -459,10 +474,32 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	}
 }
 
+// registerLogSampled 决定第 attempt 次注册失败是否打 ERROR 日志（issue #67）：
+// 前 registerBackoffLogEarly 档（≤128s，覆盖启动期可见性）逐档打，
+// 之后每 registerBackoffLogEvery 档打一条——注册被永久拒绝（如共享注册令牌
+// 在 release 控制面被禁用，403 一直重试）时不再按轮刷屏。
+func registerLogSampled(attempt int) bool {
+	return attempt <= registerBackoffLogEarly || attempt%registerBackoffLogEvery == 0
+}
+
+// needIssuedCertificate 判定是否需要「为换取服务端签发的客户端证书而重注册」。
+// 只在显式声明控制面做 mTLS 签发（control_plane.client_cert_issuer 非空）且
+// 本地尚无客户端证书时成立；register_token 是否配置不参与判定（issue #67）——
+// 共享注册令牌在 release 控制面被禁用，拿它当触发条件会把启动卡死在 403 重试里。
+func needIssuedCertificate(cfg config.ControlPlaneConfig) bool {
+	return strings.TrimSpace(cfg.ClientCertIssuer) != "" &&
+		strings.TrimSpace(cfg.ClientCertFile) == ""
+}
+
 // registerWithBackoff 以指数退避重试注册，直到成功或 quit 关闭。
 // stopped=true 表示因退出信号中止（不算失败）。
+//
+// 失败日志按退避档位采样（issue #67）：前 8 档（≤128s）逐档 ERROR，
+// 之后每 4 档一条——注册被服务端永久拒绝（如共享令牌已禁用 403）时，
+// 不再每轮刷一条 ERROR。
 func registerWithBackoff(quit <-chan struct{}, register func() error, log logx.Logger) (bool, error) {
 	delay := registerBackoffInit
+	attempt := 0
 	for {
 		err := register()
 		if err == nil {
@@ -472,8 +509,11 @@ func registerWithBackoff(quit <-chan struct{}, register func() error, log logx.L
 		if strings.Contains(err.Error(), errRegisterTokenAbsent) {
 			return false, err
 		}
-		log.Error("register failed; retrying with backoff",
-			"delay", delay, logx.ErrKey, err)
+		attempt++
+		if registerLogSampled(attempt) {
+			log.Error("register failed; retrying with backoff",
+				"delay", delay, "attempt", attempt, logx.ErrKey, err)
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-quit:

@@ -246,6 +246,12 @@ type ControlPlaneConfig struct {
 	ClientKeyFile        string `yaml:"client_key_file" json:"client_key_file,omitempty"`
 	InsecureSkipVerify   bool   `yaml:"insecure_skip_verify" json:"insecure_skip_verify,omitempty"`
 	HeartbeatIntervalSec int    `yaml:"heartbeat_interval_sec" json:"heartbeat_interval_sec,omitempty"`
+	// ClientCertIssuer 非空 = 显式声明控制面在注册时签发客户端证书（mTLS
+	// 签发端，issue #67）。只有此时才允许「state 已有身份仍为换证书重注册」；
+	// 缺省空 = 注册只在 state 缺身份时发生，register_token 是否配置不再触发
+	// 重注册（release 控制面缺省禁用共享注册令牌，强制重注册会 403 死锁、
+	// 心跳永不启动，节点静默 offline）。
+	ClientCertIssuer string `yaml:"client_cert_issuer" json:"client_cert_issuer,omitempty"`
 	// ApplyRepositories 为 true 时，agent 会把控制面下发的仓库配置文件落盘并执行刷新命令。
 	ApplyRepositories bool `yaml:"apply_repositories" json:"apply_repositories,omitempty"`
 	// RepoApplyRoot 是落盘根目录，测试时可指向临时目录；缺省 "/"。
