@@ -29,7 +29,11 @@ type CollectResult struct {
 	Devices []DeviceResult
 	Kmsg    KmsgScan
 	EDAC    EDACResult // EDAC 内存纠错采集结论（issue #57）
-	StateOK bool       // 趋势状态可用（可读或首跑可建）
+	Hwmon   HwmonResult // hwmon 采集结论（issue #58）
+	// PlatformRisks 是无法归属到磁盘的芯片温度越界（issue #58 判据 3，
+	// 指标以 scope=platform 进 disk_health.risk）。
+	PlatformRisks []PlatformRisk
+	StateOK       bool // 趋势状态可用（可读或首跑可建）
 }
 
 // metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。
@@ -174,6 +178,57 @@ func buildGroups(res *CollectResult) []*agent.MetricGroup {
 			Name: "disk_health.edac.unavailable", TsNs: now,
 			StrValue: strPtr(truncTag(reason)),
 			Tags:     map[string]string{"source": "edac", "quality": "unsupported"},
+		})
+	}
+
+	// hwmon 温度/电压/风扇（issue #58）：按芯片名 + 传感器名标签；
+	// 源缺失显式 unavailable + unsupported 标注（不伪造读数）。
+	if res.Hwmon.Available {
+		for _, chip := range res.Hwmon.Chips {
+			for _, t := range chip.Temps {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.temp_c", TsNs: now,
+					NumValue: fptr(float64(t.MilliC) / 1000),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": t.Label},
+				})
+			}
+			for _, v := range chip.Ins {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.voltage_v", TsNs: now,
+					NumValue: fptr(float64(v.Value) / 1000),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": v.Label},
+				})
+			}
+			for _, f := range chip.Fans {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.fan_rpm", TsNs: now,
+					NumValue: fptr(float64(f.Value)),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": f.Label},
+				})
+			}
+		}
+	} else {
+		reason := res.Hwmon.Reason
+		if reason == "" {
+			reason = "hwmon 源未采集"
+		}
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.hwmon.unavailable", TsNs: now,
+			StrValue: strPtr(truncTag(reason)),
+			Tags:     map[string]string{"source": "hwmon", "quality": "unsupported"},
+		})
+	}
+
+	// 平台芯片温度越界（issue #58 判据 3）：无磁盘归属的芯片以
+	// scope=platform 进 disk_health.risk（dev=芯片名，与磁盘条目可区分）。
+	for _, p := range res.PlatformRisks {
+		level := p.Level
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.risk", TsNs: now, StrValue: &level,
+			Tags: map[string]string{
+				"dev": p.Chip, "scope": "platform", "level": p.Level,
+				"mode": res.Mode, "reason": truncTag(p.Reason),
+			},
 		})
 	}
 

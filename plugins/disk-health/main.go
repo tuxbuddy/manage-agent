@@ -11,9 +11,11 @@
 //  2. SMART 不可达（USB 桥接 / RAID，issue 真实案例）→ 兜底有界扫描
 //     /dev/kmsg 的 blk_update_request: I/O error / Buffer I/O error 行；
 //  3. 双不可用 → status=unsupported + 结构化原因；
-//  4. 硬件旁路源（issue #57）：EDAC 内存纠错（/sys/devices/system/edac
-//     的 ce/ue 计数与 dimm 标签），独立于 SMART 降级链——源缺失显式
-//     unavailable + 结构化原因，绝不伪造 0 读数。
+//  4. 硬件旁路源（issue #57/#58）：EDAC 内存纠错（/sys/devices/system/edac
+//     的 ce/ue 计数与 dimm 标签）与 hwmon 温度/电压/风扇（/sys/class/hwmon），
+//     独立于 SMART 降级链——源缺失显式 unavailable + 结构化原因，绝不伪造
+//     读数；温度越界（temp*_max/temp*_crit 或保守缺省阈值）计入
+//     disk_health.risk（能归属到整盘的进该盘，平台芯片以 scope=platform）。
 //
 // 输出：disk_health 指标分组（risk 等级 + SMART 计数 + kmsg 计数 +
 // 采集状态），标签有界；趋势（较上次上升）用插件工作目录的状态文件，
@@ -105,11 +107,12 @@ func main() {
 // collectEnv 注入一轮采集的文件系统与命令面：单测用 fixture 树与假实现
 // 替换（见 collectAllEnv），生产用 defaultEnv（绝对路径 + 真实工具链）。
 type collectEnv struct {
-	blockRoot string                           // /sys/block
-	edacRoot  string                           // /sys/devices/system/edac
-	scanKmsg  func(cutoffUS int64) KmsgScan    // /dev/kmsg 扫描
-	uptime    func() (float64, error)          // /proc/uptime
-	smart     *smartCollector                  // smartctl / nvme-cli 探测结果
+	blockRoot string                        // /sys/block
+	edacRoot  string                        // /sys/devices/system/edac
+	hwmonRoot string                        // /sys/class/hwmon
+	scanKmsg  func(cutoffUS int64) KmsgScan // /dev/kmsg 扫描
+	uptime    func() (float64, error)       // /proc/uptime
+	smart     *smartCollector               // smartctl / nvme-cli 探测结果
 }
 
 // defaultEnv 是生产环境的采集面。
@@ -117,6 +120,7 @@ func defaultEnv() collectEnv {
 	return collectEnv{
 		blockRoot: "/sys/block",
 		edacRoot:  "/sys/devices/system/edac",
+		hwmonRoot: "/sys/class/hwmon",
 		scanKmsg:  scanKmsg,
 		uptime:    uptimeSeconds,
 		smart:     newSmartCollector(),
@@ -163,6 +167,15 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 		res.Note = joinNote(res.Note, "EDAC 源不可用（"+res.EDAC.Reason+"）")
 	}
 
+	// hwmon 温度/电压/风扇源（issue #58）：缺失显式附注（同 EDAC 口径）。
+	res.Hwmon = collectHwmon(env.hwmonRoot)
+	if res.Hwmon.Note != "" {
+		res.Note = joinNote(res.Note, "hwmon: "+res.Hwmon.Note)
+	}
+	if !res.Hwmon.Available {
+		res.Note = joinNote(res.Note, "hwmon 源不可用（"+res.Hwmon.Reason+"）")
+	}
+
 	// 枚举候选整盘。
 	disks, diskErr := listCandidateDisks(env.blockRoot)
 	if diskErr != nil {
@@ -172,6 +185,11 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 	if sc == nil {
 		sc = &smartCollector{}
 	}
+
+	// hwmon 温度越界 → 风险归属（issue #58 判据 3）：能归到整盘的进该盘
+	// assessInput.Temp，归不到的（CPU/主板等平台芯片）进平台风险。
+	tempByDev, platformRisks := hwmonRiskFindings(res.Hwmon, disks)
+	res.PlatformRisks = platformRisks
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	newState := stateFile{Devices: map[string]devState{}}
@@ -207,6 +225,7 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 			KmsgAvailable: res.Kmsg.Available,
 			Prev:          pv,
 			StateOK:       res.StateOK,
+			Temp:          tempByDev[dev],
 		})
 		if sd != nil && res.StateOK {
 			newState.Devices[dev] = nextState(sd, now)
