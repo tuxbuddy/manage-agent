@@ -820,13 +820,8 @@ func (p *Probe) emit(w window) {
 				"pid": t.PID, "comm": t.Comm,
 				"count": t.Count, "total_ns": t.TotalNS, "max_ns": t.MaxNS,
 			}
-			if p.cri != nil {
-				if cl := p.cri.Labels(t.PID); cl != nil {
-					for k, v := range cl {
-						entry[k] = v
-					}
-				}
-			}
+			// #61：Top 条目按自己的 pid 并入容器标签（未解析则不合入）。
+			probes.MergeContainerLabels(entry, p.cri, t.PID)
 			top = append(top, entry)
 		}
 		_ = p.em.EmitSensorRecord("offcpu.top", map[string]any{
@@ -851,7 +846,7 @@ func (p *Probe) emitStacks(w window, windowS float64) {
 	stacks := make([]map[string]any, 0, len(top))
 	var folded strings.Builder
 	for _, s := range top {
-		stacks = append(stacks, map[string]any{
+		entry := map[string]any{
 			"pid":           s.PID,
 			"comm":          s.Comm,
 			"wait_class":    waitClassName(s.WaitClass),
@@ -860,7 +855,10 @@ func (p *Probe) emitStacks(w window, windowS float64) {
 			"total_ns":      s.TotalNS,
 			"max_ns":        s.MaxNS,
 			"stack":         s.Stack,
-		})
+		}
+		// #61：阻塞栈条目按自己的 pid 并入容器标签（未解析则不合入）。
+		probes.MergeContainerLabels(entry, p.cri, s.PID)
+		stacks = append(stacks, entry)
 		fmt.Fprintf(&folded, "%s;%s %d\n", s.Comm, s.Stack, s.Count)
 	}
 	_ = p.em.EmitSensorRecord("offcpu.stacks", map[string]any{

@@ -697,3 +697,134 @@ func TestHotBucketRangeAndCumBounds(t *testing.T) {
 		t.Fatalf("设备数应 ≤%d，got %d", errCumMaxDev, n)
 	}
 }
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// blockioContainerFixture 返回 pid 4242 的容器标签（与 internal/cri 同键名）。
+func blockioContainerFixture() fixtureEnricher {
+	return fixtureEnricher{4242: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// TestSlowFieldsContainerLabels blockio.slow 记录按事件自带的 tgid 落容器标签。
+func TestSlowFieldsContainerLabels(t *testing.T) {
+	evt := SlowIOEvent{Dev: (254 << 20) | 1, Bytes: 4096, DeltaUS: 250000, Tgid: 4242, Dir: 1}
+
+	p := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p.SetContainerEnricher(blockioContainerFixture())
+	got := p.slowFields(evt)
+	if got["pid"] != uint32(4242) {
+		t.Fatalf("pid = %v", got["pid"])
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("blockio.slow 缺少容器键 %s: %v", k, got)
+		}
+	}
+
+	// 富化器缺席 → 事件字段照常，容器键整体缺席。
+	p2 := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	got2 := p2.slowFields(evt)
+	if len(got2) == 0 || got2["pid"] != uint32(4242) {
+		t.Fatalf("富化器缺席应照常产出记录: %v", got2)
+	}
+	if _, ok := got2["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %v", got2)
+	}
+
+	// 宿主进程（未解析）→ 同样不合入。
+	p3 := New(&fakeEmitter{}, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p3.SetContainerEnricher(fixtureEnricher{})
+	got3 := p3.slowFields(evt)
+	if _, ok := got3["container_id"]; ok {
+		t.Fatalf("未解析不得合入容器标签: %v", got3)
+	}
+}
+
+// TestEmitWindowTopSlowPidLabels blockio.latency 事件带每设备慢 IO Top-1 的
+// pid 与容器标签（#61：设备级聚合由此获得 pid 维度）。
+func TestEmitWindowTopSlowPidLabels(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p.SetContainerEnricher(blockioContainerFixture())
+
+	// 本窗口该设备 3 条慢 IO 全部来自 pid 4242（另一 pid 1 条，取 Top-1）。
+	dev := uint32((254 << 20) | 1)
+	p.observeSlow(dev, 4242)
+	p.observeSlow(dev, 4242)
+	p.observeSlow(dev, 4242)
+	p.observeSlow(dev, 7)
+
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	slots := make([]uint64, histolog.MaxSlots)
+	slots[12] = 20
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs: []devAgg{{
+			Dev: dev,
+			Agg: DevStats{Slots: slots, RdIos: 12, RdBytes: 49152},
+		}},
+		DevKeys:  []uint32{dev},
+		Counters: blockioBlkCounters{Issues: 12, Completes: 12},
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	if len(fe.histogram) != 1 {
+		t.Fatalf("应发射 1 条批次: %d", len(fe.histogram))
+	}
+	row := fe.histogram[0]
+	if row.labels["top_pid"] != uint32(4242) {
+		t.Fatalf("top_pid 应为 4242（3 > 1）: %v", row.labels)
+	}
+	if row.labels["top_slow_count"] != uint64(3) {
+		t.Fatalf("top_slow_count = %v", row.labels["top_slow_count"])
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := row.labels[k]; !ok {
+			t.Fatalf("blockio.latency 缺少容器键 %s: %v", k, row.labels)
+		}
+	}
+	// 快照已清零：下一窗口不再重复归因。
+	if tops := p.snapshotSlowTop(); len(tops) != 0 {
+		t.Fatalf("快照后应清零: %v", tops)
+	}
+}
+
+// TestEmitWindowTopSlowNoEnricher 富化器缺席：top_pid 维度仍在，容器键缺席。
+func TestEmitWindowTopSlowNoEnricher(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	dev := uint32((254 << 20) | 1)
+	p.observeSlow(dev, 4242)
+
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	slots := make([]uint64, histolog.MaxSlots)
+	slots[12] = 5
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs:        []devAgg{{Dev: dev, Agg: DevStats{Slots: slots, RdIos: 5}}},
+		DevKeys:     []uint32{dev},
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	row := fe.histogram[0]
+	if row.labels["top_pid"] != uint32(4242) {
+		t.Fatalf("top_pid 与富化无关，应保留: %v", row.labels)
+	}
+	if _, ok := row.labels["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %v", row.labels)
+	}
+}

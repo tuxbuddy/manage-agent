@@ -129,6 +129,27 @@ struct {
 	__type(value, __u64);
 } connect_start SEC(".maps");
 
+/* sock → 连接发起进程 tgid（#61 容器富化的 pid 抓手）。
+ * 只在**进程上下文**写入：newstate==TCP_SYN_SENT 由 connect(2) 置位，
+ * 此刻 current 即发起进程；重传发生在 softirq（current 是被打断的任意
+ * 任务），直接取 current 会把重传记到无关进程头上——绝不猜，故只记
+ * 连接发起者，重传时反查归属。被动 accept 的服务端连接不经过 SYN_SENT，
+ * 无发起者记录 → 不归属（如实计入 unattributed）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64); /* sock 指针 */
+	__type(value, __u32); /* tgid */
+} sock_owner SEC(".maps");
+
+/* 每 tgid 的可归属重传计数（窗口读取清零；LRU 有界，淘汰只损归属精度）。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32); /* tgid */
+	__type(value, __u64); /* 重传次数 */
+} retrans_by_tgid SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 64);
@@ -241,6 +262,20 @@ int BPF_PROG(tp_retrans, const struct sock *sk, const struct sk_buff *skb)
 	struct tcp_counters *c = counters();
 	if (c)
 		c->retrans++;
+	/* 归属计数（#61）：重传发生在 softirq，current 是被打断的任意任务，
+	 * 不可直接采信——反查连接发起者（进程上下文记录，见 sock_owner）。 */
+	__u64 skid = (__u64)sk;
+	__u32 *owner = bpf_map_lookup_elem(&sock_owner, &skid);
+	if (owner) {
+		__u32 tgid = *owner;
+		__u64 *n = bpf_map_lookup_elem(&retrans_by_tgid, &tgid);
+		if (n)
+			(*n)++;
+		else {
+			__u64 one = 1;
+			bpf_map_update_elem(&retrans_by_tgid, &tgid, &one, BPF_ANY);
+		}
+	}
 	bump_dest(sk);
 	sample_rtt(sk, c);
 	return 0;
@@ -255,6 +290,9 @@ int BPF_PROG(tp_state, const struct sock *sk, int oldstate, int newstate)
 	if (newstate == TCP_SYN_SENT) {
 		__u64 now = bpf_ktime_get_ns();
 		bpf_map_update_elem(&connect_start, &skid, &now, BPF_ANY);
+		/* connect(2) 进程上下文：此刻 current 即连接发起进程（#61）。 */
+		__u32 tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+		bpf_map_update_elem(&sock_owner, &skid, &tgid, BPF_ANY);
 		return 0;
 	}
 	if (oldstate == TCP_SYN_SENT) {
@@ -273,6 +311,7 @@ int BPF_PROG(tp_state, const struct sock *sk, int oldstate, int newstate)
 			}
 		} else if (newstate == TCP_CLOSE) {
 			bpf_map_delete_elem(&connect_start, &skid);
+			bpf_map_delete_elem(&sock_owner, &skid);
 			if (c)
 				c->connect_timeout++;
 		} else if (c) {
@@ -284,8 +323,10 @@ int BPF_PROG(tp_state, const struct sock *sk, int oldstate, int newstate)
 		/* 连接关闭时采样整条连接最新 srtt。 */
 		sample_rtt(sk, c);
 	}
-	if (newstate == TCP_CLOSE)
+	if (newstate == TCP_CLOSE) {
 		bpf_map_delete_elem(&connect_start, &skid);
+		bpf_map_delete_elem(&sock_owner, &skid);
+	}
 	return 0;
 }
 

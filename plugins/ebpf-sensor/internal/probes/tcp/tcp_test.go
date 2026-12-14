@@ -254,3 +254,103 @@ func mustHist(raw []byte) map[string]any {
 	}
 	return v.(map[string]any)
 }
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// tcpContainerFixture 返回 pid 4242 的容器标签（与 internal/cri 同键名）。
+func tcpContainerFixture() fixtureEnricher {
+	return fixtureEnricher{4242: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// retransWindow 构造带可归属重传 Top 的窗口快照。
+func retransWindow() windowStats {
+	end := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	return windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Counters:    tcpTcpCounters{Retrans: 9},
+		ConnectSlots: make([]uint64, histolog.MaxSlots),
+		RttSlots:     make([]uint64, histolog.MaxSlots),
+		RetransTop: []tgidCount{
+			{Tgid: 4242, Count: 6},
+			{Tgid: 7, Count: 3},
+		},
+		RetransAttributed:   9,
+		RetransUnattributed: 0,
+	}
+}
+
+// TestEmitWindowRetransTopLabels net.tcp_retrans 事件带可归属重传 Top-1 的
+// pid 与容器标签，artifact 的 retrans_top 逐条也带。
+func TestEmitWindowRetransTopLabels(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-t1")
+	p.SetContainerEnricher(tcpContainerFixture())
+
+	if err := p.emitWindow(retransWindow()); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	if len(fe.events) != 1 || len(fe.artifactRows) != 1 {
+		t.Fatalf("应各发射 1 条事件与产物: %d/%d", len(fe.events), len(fe.artifactRows))
+	}
+	ev := fe.events[0]
+	if err := bpfevent.ValidateEventMap(ev); err != nil {
+		t.Fatalf("带容器标签的事件未过契约校验: %v", err)
+	}
+	row := fe.artifactRows[0]
+	if row.labels["top_pid"] != uint32(4242) || row.labels["top_retrans"] != uint64(6) {
+		t.Fatalf("Top 维度错误: %v", row.labels)
+	}
+	if row.labels["retrans_attributed"] != uint64(9) {
+		t.Fatalf("retrans_attributed = %v", row.labels["retrans_attributed"])
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := row.labels[k]; !ok {
+			t.Fatalf("net.tcp_retrans 缺少容器键 %s: %v", k, row.labels)
+		}
+	}
+	top, ok := row.artifact["retrans_top"].([]map[string]any)
+	if !ok || len(top) != 2 {
+		t.Fatalf("retrans_top 形态错误: %v", row.artifact["retrans_top"])
+	}
+	if top[0]["tgid"] != uint32(4242) || top[0]["container_id"] == nil {
+		t.Fatalf("retrans_top[0] 应带 pid 与容器标签: %v", top[0])
+	}
+	// 未归属的 pid（7 不在 fixture）→ 条目仍在，但不合入容器键。
+	if _, ok := top[1]["container_id"]; ok {
+		t.Fatalf("未解析条目不得合入容器标签: %v", top[1])
+	}
+}
+
+// TestEmitWindowRetransTopNoEnricher 富化器缺席：top_pid 维度仍在，
+// 容器键整体缺席，事件照常产出。
+func TestEmitWindowRetransTopNoEnricher(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-t1")
+
+	st := retransWindow()
+	st.RetransUnattributed = 4 // 部分重传无归属（被动 accept 连接）→ 如实计数
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("富化器缺席时事件应照常产出: %v", err)
+	}
+	row := fe.artifactRows[0]
+	if row.labels["top_pid"] != uint32(4242) {
+		t.Fatalf("top_pid 与富化无关，应保留: %v", row.labels)
+	}
+	if row.labels["retrans_unattributed"] != uint64(4) {
+		t.Fatalf("未归属计数应透传: %v", row.labels)
+	}
+	if _, ok := row.labels["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %v", row.labels)
+	}
+}

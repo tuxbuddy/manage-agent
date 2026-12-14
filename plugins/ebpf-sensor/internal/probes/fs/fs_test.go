@@ -57,6 +57,7 @@ func encodeErrorEvent(t *testing.T, evt ErrorEvent) []byte {
 	bo.PutUint32(raw[12:16], evt.Line)
 	copy(raw[16:48], evt.Function)
 	copy(raw[48:64], evt.Comm)
+	bo.PutUint32(raw[64:68], evt.Tgid)
 	return raw
 }
 
@@ -65,7 +66,7 @@ func encodeErrorEvent(t *testing.T, evt ErrorEvent) []byte {
 func TestDecodeErrorEventLayout(t *testing.T) {
 	evt := ErrorEvent{
 		TsNS: 987654321, Dev: (8 << 20) | 1, Line: 1234,
-		Function: "ext4_check_descriptors", Comm: "mount",
+		Function: "ext4_check_descriptors", Comm: "mount", Tgid: 4242,
 	}
 	got, err := decodeErrorEvent(encodeErrorEvent(t, evt))
 	if err != nil {
@@ -340,5 +341,131 @@ func TestReadExt4ErrorCountsErrOnNonLinux(t *testing.T) {
 	if _, err := readExt4ErrorCounts(); err == nil {
 		// Linux 上若真有 /sys/fs/ext4 则跳过（本机可能挂了 ext4）。
 		t.Skip("host has /sys/fs/ext4; skip negative test")
+	}
+}
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// fsContainerFixture 返回 pid 4242 的容器标签（与 internal/cri 同键名）。
+func fsContainerFixture() fixtureEnricher {
+	return fixtureEnricher{4242: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// TestErrorFieldsContainerLabels fs.error 记录按触发任务 tgid 落容器标签。
+func TestErrorFieldsContainerLabels(t *testing.T) {
+	evt := ErrorEvent{Dev: (8 << 20) | 1, Line: 42, Function: "ext4_error", Comm: "kjournald", Tgid: 4242}
+
+	p := New(&fakeEmitter{}, 15*time.Second, "agent-b1")
+	p.SetContainerEnricher(fsContainerFixture())
+	got := p.errorFields(evt)
+	if got["tgid"] != uint32(4242) {
+		t.Fatalf("tgid = %v", got["tgid"])
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("fs.error 缺少容器键 %s: %v", k, got)
+		}
+	}
+
+	// 富化器缺席 → 记录照常产出，容器键整体缺席。
+	p2 := New(&fakeEmitter{}, 15*time.Second, "agent-b1")
+	got2 := p2.errorFields(evt)
+	if got2["tgid"] != uint32(4242) || got2["function"] != "ext4_error" {
+		t.Fatalf("富化器缺席应照常产出: %v", got2)
+	}
+	if _, ok := got2["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %v", got2)
+	}
+
+	// tgid=0（内核上下文读不到）→ 不合入，绝不把宿主进程猜成容器。
+	p3 := New(&fakeEmitter{}, 15*time.Second, "agent-b1")
+	p3.SetContainerEnricher(fsContainerFixture())
+	got3 := p3.errorFields(ErrorEvent{Tgid: 0, Comm: "kjournald"})
+	if _, ok := got3["container_id"]; ok {
+		t.Fatalf("tgid=0 不得合入容器标签: %v", got3)
+	}
+}
+
+// TestEmitWindowErrTopLabels fs.errors 窗口记录带错误最多的触发任务
+// top_pid 与容器标签（#61：窗口级聚合由此获得 pid 维度）。
+func TestEmitWindowErrTopLabels(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-b1")
+	p.SetContainerEnricher(fsContainerFixture())
+
+	// 本窗口 3 条明细来自 4242、1 条来自 7 → Top-1 = 4242。
+	p.observeErr(4242)
+	p.observeErr(4242)
+	p.observeErr(4242)
+	p.observeErr(7)
+
+	dev := uint32((8 << 20) | 1)
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		DevErrs:     map[uint32]uint64{dev: 4},
+		Counters:    fsFsCounters{Errors: 4, Emitted: 4},
+		SysfsDiff:   map[uint32]uint64{dev: 4},
+		SysfsReset:  map[uint32]bool{},
+		HadBaseline: true,
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	rec := fe.recordOf("fs.errors")
+	if rec == nil {
+		t.Fatal("应发射 fs.errors")
+	}
+	if rec["top_pid"] != uint32(4242) || rec["top_err_count"] != uint64(3) {
+		t.Fatalf("top 维度错误: %+v", rec)
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := rec[k]; !ok {
+			t.Fatalf("fs.errors 缺少容器键 %s: %v", k, rec)
+		}
+	}
+	// 快照已清零。
+	if pid, _ := p.takeErrTop(); pid != 0 {
+		t.Fatalf("takeErrTop 后应清零, got %d", pid)
+	}
+}
+
+// TestEmitWindowErrTopNoEnricher 富化器缺席：top_pid 仍在，容器键缺席。
+func TestEmitWindowErrTopNoEnricher(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-b1")
+	p.observeErr(4242)
+
+	dev := uint32((8 << 20) | 1)
+	end := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	st := windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		DevErrs:     map[uint32]uint64{dev: 1},
+		Counters:    fsFsCounters{Errors: 1, Emitted: 1},
+		SysfsDiff:   map[uint32]uint64{dev: 1},
+		SysfsReset:  map[uint32]bool{},
+		HadBaseline: true,
+	}
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	rec := fe.recordOf("fs.errors")
+	if rec["top_pid"] != uint32(4242) {
+		t.Fatalf("top_pid 与富化无关，应保留: %+v", rec)
+	}
+	if _, ok := rec["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %+v", rec)
 	}
 }

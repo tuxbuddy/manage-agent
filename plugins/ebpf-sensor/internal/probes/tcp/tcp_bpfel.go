@@ -59,6 +59,8 @@ const (
 	tcpMapHistConnect     = "hist_connect"
 	tcpMapHistRtt         = "hist_rtt"
 	tcpMapResetTuples     = "reset_tuples"
+	tcpMapRetransByTgid   = "retrans_by_tgid"
+	tcpMapSockOwner       = "sock_owner"
 	tcpMapTcpCounters     = "tcp_counters"
 	tcpProgTpReceiveReset = "tp_receive_reset"
 	tcpProgTpRetrans      = "tp_retrans"
@@ -118,12 +120,14 @@ type tcpProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type tcpMapSpecs struct {
-	ConnectStart *ebpf.MapSpec `ebpf:"connect_start"`
-	DestStats    *ebpf.MapSpec `ebpf:"dest_stats"`
-	HistConnect  *ebpf.MapSpec `ebpf:"hist_connect"`
-	HistRtt      *ebpf.MapSpec `ebpf:"hist_rtt"`
-	ResetTuples  *ebpf.MapSpec `ebpf:"reset_tuples"`
-	TcpCounters  *ebpf.MapSpec `ebpf:"tcp_counters"`
+	ConnectStart  *ebpf.MapSpec `ebpf:"connect_start"`
+	DestStats     *ebpf.MapSpec `ebpf:"dest_stats"`
+	HistConnect   *ebpf.MapSpec `ebpf:"hist_connect"`
+	HistRtt       *ebpf.MapSpec `ebpf:"hist_rtt"`
+	ResetTuples   *ebpf.MapSpec `ebpf:"reset_tuples"`
+	RetransByTgid *ebpf.MapSpec `ebpf:"retrans_by_tgid"`
+	SockOwner     *ebpf.MapSpec `ebpf:"sock_owner"`
+	TcpCounters   *ebpf.MapSpec `ebpf:"tcp_counters"`
 }
 
 // tcpVariableSpecs contains global variables before they are loaded into the kernel.
@@ -152,12 +156,14 @@ func (o *tcpObjects) Close() error {
 //
 // It can be passed to loadTcpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tcpMaps struct {
-	ConnectStart *ebpf.Map `ebpf:"connect_start"`
-	DestStats    *ebpf.Map `ebpf:"dest_stats"`
-	HistConnect  *ebpf.Map `ebpf:"hist_connect"`
-	HistRtt      *ebpf.Map `ebpf:"hist_rtt"`
-	ResetTuples  *ebpf.Map `ebpf:"reset_tuples"`
-	TcpCounters  *ebpf.Map `ebpf:"tcp_counters"`
+	ConnectStart  *ebpf.Map `ebpf:"connect_start"`
+	DestStats     *ebpf.Map `ebpf:"dest_stats"`
+	HistConnect   *ebpf.Map `ebpf:"hist_connect"`
+	HistRtt       *ebpf.Map `ebpf:"hist_rtt"`
+	ResetTuples   *ebpf.Map `ebpf:"reset_tuples"`
+	RetransByTgid *ebpf.Map `ebpf:"retrans_by_tgid"`
+	SockOwner     *ebpf.Map `ebpf:"sock_owner"`
+	TcpCounters   *ebpf.Map `ebpf:"tcp_counters"`
 }
 
 func (m *tcpMaps) Close() error {
@@ -167,6 +173,8 @@ func (m *tcpMaps) Close() error {
 		m.HistConnect,
 		m.HistRtt,
 		m.ResetTuples,
+		m.RetransByTgid,
+		m.SockOwner,
 		m.TcpCounters,
 	)
 }

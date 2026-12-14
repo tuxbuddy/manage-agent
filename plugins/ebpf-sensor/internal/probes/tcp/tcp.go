@@ -51,6 +51,7 @@ type Probe struct {
 	interval time.Duration
 	agentID  string
 	rep      features.Report
+	cri      probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
 
 	mu     sync.Mutex
 	objs   *tcpObjects
@@ -65,6 +66,9 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 	}
 	return &Probe{em: em, interval: interval, agentID: agentID}
 }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#61；Start 前调用）。
+func (p *Probe) SetContainerEnricher(e probes.ContainerEnricher) { p.cri = e }
 
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
@@ -273,7 +277,65 @@ func (p *Probe) collect(now time.Time) (windowStats, error) {
 			return st, fmt.Errorf("clear reset_tuples: %w", err)
 		}
 	}
+
+	// #61：可归属重传按 tgid 归集 Top-K（读后清空，窗口口径与 counters 一致）。
+	if err := p.drainRetransTop(objs, &st); err != nil {
+		return st, err
+	}
 	return st, nil
+}
+
+// retransTopK 是 net.tcp_retrans 事件标签/artifact 里重传 Top 的条数上限。
+const retransTopK = 5
+
+// drainRetransTop 读取并清零 retrans_by_tgid，产出 Top-K 与归属计数。
+// 批量查删优先（#52 口径），不可用回退逐键 Iterate+Delete。
+func (p *Probe) drainRetransTop(objs *tcpObjects, st *windowStats) error {
+	type entry struct {
+		tgid  uint32
+		count uint64
+	}
+	var all []entry
+	drained, err := probes.DrainBatch(objs.RetransByTgid, func(k uint32, v uint64) error {
+		all = append(all, entry{tgid: k, count: v})
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("clear retrans_by_tgid: %w", err)
+	}
+	if !drained {
+		var k uint32
+		var v uint64
+		iter := objs.RetransByTgid.Iterate()
+		for iter.Next(&k, &v) {
+			all = append(all, entry{tgid: k, count: v})
+		}
+		if err := iter.Err(); err != nil {
+			return fmt.Errorf("iterate retrans_by_tgid: %w", err)
+		}
+		for _, e := range all {
+			if err := objs.RetransByTgid.Delete(e.tgid); err != nil && !isKeyNotExist(err) {
+				return fmt.Errorf("clear retrans_by_tgid[%d]: %w", e.tgid, err)
+			}
+		}
+	}
+	for _, e := range all {
+		st.RetransAttributed += e.count
+		st.RetransTop = append(st.RetransTop, tgidCount{Tgid: e.tgid, Count: e.count})
+	}
+	sort.Slice(st.RetransTop, func(i, j int) bool {
+		if st.RetransTop[i].Count != st.RetransTop[j].Count {
+			return st.RetransTop[i].Count > st.RetransTop[j].Count
+		}
+		return st.RetransTop[i].Tgid < st.RetransTop[j].Tgid
+	})
+	if len(st.RetransTop) > retransTopK {
+		st.RetransTop = st.RetransTop[:retransTopK]
+	}
+	if st.Counters.Retrans > st.RetransAttributed {
+		st.RetransUnattributed = st.Counters.Retrans - st.RetransAttributed
+	}
+	return nil
 }
 
 // readHist 读取并清零一个 per-CPU 直方图 map。
@@ -317,6 +379,21 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"rtt_samples":      st.Counters.RttSamples,
 		"connect_samples":  st.Counters.ConnectSamples,
 		"dest_prefixes":    len(st.Dests),
+		// #61：可归属重传的 Top 进程与归属口径（未归属如实计数，不猜归属）。
+		"retrans_attributed":   st.RetransAttributed,
+		"retrans_unattributed": st.RetransUnattributed,
+	}
+	if len(st.RetransTop) > 0 {
+		labels["top_pid"] = st.RetransTop[0].Tgid
+		labels["top_retrans"] = st.RetransTop[0].Count
+		probes.MergeContainerLabels(labels, p.cri, st.RetransTop[0].Tgid)
+	}
+	// artifact 的 retrans_top 逐条按自己的 tgid 合并容器标签。
+	retransTop := retransTopJSON(st.RetransTop)
+	for _, e := range retransTop {
+		if pid, ok := e["tgid"].(uint32); ok {
+			probes.MergeContainerLabels(e, p.cri, pid)
+		}
 	}
 	artifact := map[string]any{
 		"probe":        Name,
@@ -324,6 +401,7 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"rtt_hist":     histSummaryOrEmpty(st.RttSlots),
 		"dest_top":     destTopJSON(st.Dests),
 		"resets":       resetJSON(st.Resets),
+		"retrans_top":  retransTop,
 	}
 	return p.em.EmitEventArtifactBatch(Kind, float64(st.Counters.Retrans),
 		bpfevent.EventOptions{Labels: labels}, "tcp.histograms", artifact)
@@ -341,6 +419,19 @@ type windowStats struct {
 	DestKeys               []tcpDestKey
 	Resets                 []resetTuple
 	ResetKeys              []tcpResetKey
+
+	// #61：可归属重传的按 tgid Top-K（连接发起者归属，见 tcp_kern.c
+	// sock_owner）与归属/未归属计数——未归属（被动 accept 的服务端连接、
+	// 探针挂载前已建立的连接、LRU 淘汰）如实计数，绝不猜归属。
+	RetransTop         []tgidCount
+	RetransAttributed  uint64
+	RetransUnattributed uint64
+}
+
+// tgidCount 是某 tgid 的窗口重传计数。
+type tgidCount struct {
+	Tgid  uint32
+	Count uint64
 }
 
 // destCount 是单目的前缀窗口计数。
@@ -453,6 +544,18 @@ func destTopJSON(dsts []destCount) []map[string]any {
 		out = append(out, map[string]any{
 			"dest":  formatDestKey(d.Key),
 			"count": d.Count,
+		})
+	}
+	return out
+}
+
+// retransTopJSON 渲染可归属重传的 tgid Top 列表（#61 容器富化的 pid 维度）。
+func retransTopJSON(top []tgidCount) []map[string]any {
+	out := make([]map[string]any, 0, len(top))
+	for _, t := range top {
+		out = append(out, map[string]any{
+			"tgid":  t.Tgid,
+			"count": t.Count,
 		})
 	}
 	return out

@@ -79,7 +79,7 @@ capabilities:
       side_effects: [bpf_program_load]
       risk_level: high          # net_path 模板：高危，需超管审批
       approval_required: true
-      map_kib_1cpu: 450
+      map_kib_1cpu: 978         # 含 #61 归属表 sock_owner + retrans_by_tgid
     - probe: oom_events
       capability: ebpf.oom
       mode: resident

@@ -206,3 +206,80 @@ func TestEnrichCacheBounds(t *testing.T) {
 		t.Fatalf("缓存应被限制在 %d 内，got %d", enrichCacheMax, n)
 	}
 }
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// oomContainerFixture 返回 pid 4242 的容器标签（与 internal/cri 同键名）。
+func oomContainerFixture() fixtureEnricher {
+	return fixtureEnricher{4242: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// TestHandleEventContainerLabels memory.oom 事件与 proc.exit 记录都按
+// victim pid 落容器标签；富化器缺席 / 未解析则整体缺席。
+func TestHandleEventContainerLabels(t *testing.T) {
+	const keys = "container_id/namespace/pod_name/pod_uid"
+
+	// 1) 可解析 → 事件与记录都带容器标签。
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-o1")
+	p.SetContainerEnricher(oomContainerFixture())
+	p.handleEvent(encodeEvent(t, ProbeEvent{Type: 1, Pid: 4242, TrigPid: 404, TrigComm: "alloc", CgroupID: 7}))
+	p.handleEvent(encodeEvent(t, ProbeEvent{Type: 2, Pid: 4242, Tgid: 4240, ExitCode: 9, Signal: 9, Abnormal: 1, Comm: "nginx"}))
+
+	if len(fe.events) != 1 {
+		t.Fatalf("应发射 1 条 memory.oom: %d", len(fe.events))
+	}
+	labels := fe.events[0]["labels"].(map[string]any)
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := labels[k]; !ok {
+			t.Fatalf("memory.oom 缺少容器键 %s（%s）: %v", k, keys, labels)
+		}
+	}
+	var exit map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "proc.exit" {
+			exit = r
+		}
+	}
+	if exit == nil {
+		t.Fatal("应有 proc.exit 记录")
+	}
+	if exit["container_id"] == nil || exit["namespace"] != "prod" {
+		t.Fatalf("proc.exit 缺少容器标签: %v", exit)
+	}
+
+	// 2) 富化器缺席 → 事件照常产出，容器键整体缺席（不崩、不猜）。
+	fe2 := &fakeEmitter{}
+	p2 := New(fe2, 15*time.Second, "agent-o1")
+	p2.handleEvent(encodeEvent(t, ProbeEvent{Type: 1, Pid: 4242, TrigPid: 404}))
+	if len(fe2.events) != 1 {
+		t.Fatalf("富化器缺席时事件应照常产出: %d", len(fe2.events))
+	}
+	l2 := fe2.events[0]["labels"].(map[string]any)
+	if _, ok := l2["container_id"]; ok {
+		t.Fatalf("富化器缺席不得出现容器键: %v", l2)
+	}
+	if l2["pid"] != uint32(4242) {
+		t.Fatalf("pid 与富化无关，应保留: %v", l2)
+	}
+
+	// 3) 宿主 pid（未解析）→ 同样不合入。
+	fe3 := &fakeEmitter{}
+	p3 := New(fe3, 15*time.Second, "agent-o1")
+	p3.SetContainerEnricher(oomContainerFixture())
+	p3.handleEvent(encodeEvent(t, ProbeEvent{Type: 1, Pid: 7}))
+	l3 := fe3.events[0]["labels"].(map[string]any)
+	if _, ok := l3["container_id"]; ok {
+		t.Fatalf("未解析不得合入容器标签: %v", l3)
+	}
+}

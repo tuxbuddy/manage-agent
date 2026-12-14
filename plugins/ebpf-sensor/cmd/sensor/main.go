@@ -351,15 +351,25 @@ func runProbes(opts probeOptions) int {
 	for _, n := range names {
 		switch n {
 		case "sched":
-			run = append(run, sched.New(em, interval, probes.HostnameResourceID()))
+			pb := sched.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "blockio":
-			run = append(run, blockio.New(em, interval, slowIO, probes.HostnameResourceID()))
+			pb := blockio.New(em, interval, slowIO, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "fs":
-			run = append(run, fs.New(em, interval, probes.HostnameResourceID()))
+			pb := fs.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "tcp":
-			run = append(run, tcp.New(em, interval, probes.HostnameResourceID()))
+			pb := tcp.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "oom":
-			run = append(run, oom.New(em, interval, probes.HostnameResourceID()))
+			pb := oom.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "reclaim":
 			pb := reclaim.New(em, interval, probes.HostnameResourceID())
 			pb.SetContainerEnricher(resolver)
@@ -376,6 +386,9 @@ func runProbes(opts probeOptions) int {
 			pb := offcpu.New(em, interval, offcpuThreshold, probes.HostnameResourceID())
 			// direct-reclaim 归因提示：仅当 reclaim 探针同进程运行时标注可对照。
 			pb.SetReclaimActive(containsProbe(names, "reclaim"))
+			// #61：补 offcpu 分支漏接的容器富化（SetContainerEnricher 此前
+			// 定义了却从未注入）。
+			pb.SetContainerEnricher(resolver)
 			run = append(run, pb)
 		case "profile":
 			// On-CPU 火焰图：按需诊断（无 BPF 残留，时限到期自动卸载）。
