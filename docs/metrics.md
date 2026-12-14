@@ -91,6 +91,7 @@ Grafana 面板：导入 [dashboards/manage-agent.json](dashboards/manage-agent.j
 
 `op` 为有界枚举：`register / heartbeat / repository_configs / repository_ack /
 plugin_data / command_poll / command_result / ops_poll / ops_result / inventory /
+diagnosis_poll / diagnosis_result / k8s_resources /
 metrics_push / topk_push / artifact_download / artifact_upload / other`（新增端点必须先在
 `metrics.CPOp` 登记，未登记一律折叠 `other`）；`result ∈ {success, error}`。
 

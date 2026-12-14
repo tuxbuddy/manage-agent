@@ -29,6 +29,9 @@ func TestCPOp(t *testing.T) {
 		{"POST", "/api/v1/agents/42/inventory", "inventory"},
 		{"POST", "/api/v1/agents/42/metrics", "metrics_push"},
 		{"POST", "/api/v1/agents/42/topk", "topk_push"},
+		{"GET", "/api/v1/agents/42/diagnosis-tasks?limit=3", "diagnosis_poll"},
+		{"POST", "/api/v1/agents/42/diagnosis-tasks/9/result", "diagnosis_result"},
+		{"POST", "/api/v1/agents/42/k8s-resources", "k8s_resources"},
 		{"GET", "/api/v1/agents/42/artifacts/3/download", "artifact_download"},
 		{"POST", "/api/v1/agents/42/artifacts", "artifact_upload"},
 		// 未登记的端点必须折叠为 other，而不是把路径本身带进指标。

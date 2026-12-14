@@ -243,6 +243,13 @@ func CPOp(method, path string) string {
 		return "ops_poll"
 	case "inventory":
 		return "inventory"
+	case "diagnosis-tasks":
+		if len(segs) >= 4 && segs[3] == "result" {
+			return "diagnosis_result"
+		}
+		return "diagnosis_poll"
+	case "k8s-resources":
+		return "k8s_resources"
 	case "metrics":
 		return "metrics_push"
 	case "topk":
