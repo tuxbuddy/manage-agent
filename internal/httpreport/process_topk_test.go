@@ -1,6 +1,7 @@
 package httpreport
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,15 +40,23 @@ func writeProc(t *testing.T, root string, pid uint64, comm string,
 	}
 }
 
-// samplesByMetric 按指标名筛出样本。
-func samplesByMetric(samples []MetricSample, metric string) []MetricSample {
-	out := make([]MetricSample, 0, len(samples))
-	for _, s := range samples {
+// snapshotByMetric 按指标名取快照。
+func snapshotByMetric(snaps []TopKSnapshot, metric string) (TopKSnapshot, bool) {
+	for _, s := range snaps {
 		if s.Metric == metric {
-			out = append(out, s)
+			return s, true
 		}
 	}
-	return out
+	return TopKSnapshot{}, false
+}
+
+func mustSnapshot(t *testing.T, snaps []TopKSnapshot, metric string) TopKSnapshot {
+	t.Helper()
+	s, ok := snapshotByMetric(snaps, metric)
+	if !ok {
+		t.Fatalf("missing snapshot %s (got %d snapshots)", metric, len(snaps))
+	}
+	return s
 }
 
 // TestProcessTopKTruncatesToTopN Top-N 截断：超过 N 个进程时只出 N 条，
@@ -61,23 +70,25 @@ func TestProcessTopKTruncatesToTopN(t *testing.T) {
 
 	c := &processTopKCollector{procRoot: root, topN: 2, maxProcs: 100,
 		lastCPU: map[string]uint64{}}
-	samples := c.Collect(time.Now())
-	rss := samplesByMetric(samples, MetricProcessTopRSS)
-	if len(rss) != 2 {
-		t.Fatalf("rss samples = %d, want 2", len(rss))
+	rss := mustSnapshot(t, c.Collect(time.Now()), MetricProcessTopRSS)
+	if len(rss.Entries) != 2 {
+		t.Fatalf("rss entries = %d, want 2", len(rss.Entries))
 	}
-	if rss[0].Value != 160 || rss[1].Value != 120 {
-		t.Fatalf("rss values = %v/%v, want 160/120", rss[0].Value, rss[1].Value)
+	if rss.Entries[0].Value != 160 || rss.Entries[1].Value != 120 {
+		t.Fatalf("rss values = %v/%v, want 160/120", rss.Entries[0].Value, rss.Entries[1].Value)
 	}
-	if rss[0].Tags["pid"] != "4" || rss[1].Tags["pid"] != "2" {
-		t.Fatalf("rss pids = %s/%s, want 4/2", rss[0].Tags["pid"], rss[1].Tags["pid"])
+	if rss.Entries[0].PID != 4 || rss.Entries[1].PID != 2 {
+		t.Fatalf("rss pids = %d/%d, want 4/2", rss.Entries[0].PID, rss.Entries[1].PID)
 	}
-	if rss[0].Tags["comm"] != "d" {
-		t.Fatalf("comm = %q, want d", rss[0].Tags["comm"])
+	if rss.Entries[0].Comm != "d" {
+		t.Fatalf("comm = %q, want d", rss.Entries[0].Comm)
+	}
+	if rss.TS == 0 {
+		t.Fatal("snapshot ts = 0, want observation time")
 	}
 }
 
-// TestProcessTopKCPUUsesDelta CPU 榜需要两次采样的差分：首轮无基准 ⇒ 无 CPU 样本；
+// TestProcessTopKCPUUsesDelta CPU 榜需要两次采样的差分：首轮无基准 ⇒ 无 CPU 快照；
 // 第二轮按 jiffies 差分出百分比（单核口径）。
 func TestProcessTopKCPUUsesDelta(t *testing.T) {
 	root := t.TempDir()
@@ -87,48 +98,49 @@ func TestProcessTopKCPUUsesDelta(t *testing.T) {
 		lastCPU: map[string]uint64{}}
 	base := time.Now()
 	first := c.Collect(base)
-	if got := samplesByMetric(first, MetricProcessTopCPU); len(got) != 0 {
-		t.Fatalf("first round cpu samples = %d, want 0 (无差分基准)", len(got))
+	if _, ok := snapshotByMetric(first, MetricProcessTopCPU); ok {
+		t.Fatal("first round has cpu snapshot, want none (无差分基准)")
 	}
-	if got := samplesByMetric(first, MetricProcessTopRSS); len(got) != 1 {
-		t.Fatalf("first round rss samples = %d, want 1", len(got))
+	if got := mustSnapshot(t, first, MetricProcessTopRSS); len(got.Entries) != 1 {
+		t.Fatalf("first round rss entries = %d, want 1", len(got.Entries))
 	}
 
 	// 10 秒内累计 100 jiffies（USER_HZ=100）⇒ 单核占用 10%。
 	writeProc(t, root, 7, "cpu", 200, 0, 100, 10)
 	second := c.Collect(base.Add(10 * time.Second))
-	cpu := samplesByMetric(second, MetricProcessTopCPU)
-	if len(cpu) != 1 {
-		t.Fatalf("second round cpu samples = %d, want 1", len(cpu))
+	cpu := mustSnapshot(t, second, MetricProcessTopCPU)
+	if len(cpu.Entries) != 1 {
+		t.Fatalf("second round cpu entries = %d, want 1", len(cpu.Entries))
 	}
-	if cpu[0].Value < 9.9 || cpu[0].Value > 10.1 {
-		t.Fatalf("cpu pct = %v, want ~10", cpu[0].Value)
+	if cpu.Entries[0].Value < 9.9 || cpu.Entries[0].Value > 10.1 {
+		t.Fatalf("cpu pct = %v, want ~10", cpu.Entries[0].Value)
 	}
-	if cpu[0].Tags["pid"] != "7" {
-		t.Fatalf("cpu pid = %q, want 7", cpu[0].Tags["pid"])
+	if cpu.Entries[0].PID != 7 {
+		t.Fatalf("cpu pid = %d, want 7", cpu.Entries[0].PID)
 	}
 }
 
-// TestProcessTopKProcKeySeparatesPIDReuse pid 复用时 proc_key 必须不同，
-// 否则两个进程会被混成一条时间序列。
-func TestProcessTopKProcKeySeparatesPIDReuse(t *testing.T) {
+// TestProcessTopKPProcKeyGuardsPIDReuse pid 复用（同 pid、不同启动时刻）时
+// 差分键必须区分：新进程没有基准 ⇒ 本轮不出 CPU 值，而不是拿旧进程的
+// jiffies 差分出一个荒谬的大数。
+func TestProcessTopKPProcKeyGuardsPIDReuse(t *testing.T) {
 	root := t.TempDir()
-	writeProc(t, root, 42, "old", 0, 0, 100, 10)
+	writeProc(t, root, 42, "old", 100, 0, 100, 10)
 	c := &processTopKCollector{procRoot: root, topN: 5, maxProcs: 100,
 		lastCPU: map[string]uint64{}}
-	first := samplesByMetric(c.Collect(time.Now()), MetricProcessTopRSS)
-	// 同一 pid，启动时刻不同（进程已退出并被复用）。
-	writeProc(t, root, 42, "new", 0, 0, 999, 10)
-	second := samplesByMetric(c.Collect(time.Now()), MetricProcessTopRSS)
-	if len(first) != 1 || len(second) != 1 {
-		t.Fatalf("rss samples = %d/%d, want 1/1", len(first), len(second))
+	c.Collect(time.Now())
+
+	// 同一 pid 被复用：启动时刻不同、jiffies 陡增（若按 pid 做键会算出
+	// 荒谬的 CPU 占用）。
+	writeProc(t, root, 42, "new", 500000, 0, 999, 10)
+	second := c.Collect(time.Now().Add(10 * time.Second))
+	if _, ok := snapshotByMetric(second, MetricProcessTopCPU); ok {
+		t.Fatal("pid 复用后仍出 CPU 值：差分键未区分启动时刻")
 	}
-	if first[0].Tags["proc_key"] == second[0].Tags["proc_key"] {
-		t.Fatalf("proc_key 未区分 pid 复用：%s", first[0].Tags["proc_key"])
-	}
-	if first[0].Tags["proc_key"] != "42:100" || second[0].Tags["proc_key"] != "42:999" {
-		t.Fatalf("proc_key = %s / %s, want 42:100 / 42:999",
-			first[0].Tags["proc_key"], second[0].Tags["proc_key"])
+	// 内存榜不受差分影响，仍然出榜。
+	rss := mustSnapshot(t, second, MetricProcessTopRSS)
+	if len(rss.Entries) != 1 || rss.Entries[0].Comm != "new" {
+		t.Fatalf("rss entries = %+v, want 1 条 comm=new", rss.Entries)
 	}
 }
 
@@ -140,9 +152,9 @@ func TestProcessTopKScansAtMostMaxProcesses(t *testing.T) {
 	}
 	c := &processTopKCollector{procRoot: root, topN: 10, maxProcs: 2,
 		lastCPU: map[string]uint64{}}
-	rss := samplesByMetric(c.Collect(time.Now()), MetricProcessTopRSS)
-	if len(rss) != 2 {
-		t.Fatalf("rss samples = %d, want 2 (maxProcs=2)", len(rss))
+	rss := mustSnapshot(t, c.Collect(time.Now()), MetricProcessTopRSS)
+	if len(rss.Entries) != 2 {
+		t.Fatalf("rss entries = %d, want 2 (maxProcs=2)", len(rss.Entries))
 	}
 }
 
@@ -170,7 +182,7 @@ func TestProcessTopKNoProcRoot(t *testing.T) {
 	c := &processTopKCollector{procRoot: filepath.Join(t.TempDir(), "missing"),
 		topN: 5, maxProcs: 10, lastCPU: map[string]uint64{}}
 	if got := c.Collect(time.Now()); len(got) != 0 {
-		t.Fatalf("samples = %d, want 0", len(got))
+		t.Fatalf("snapshots = %d, want 0", len(got))
 	}
 }
 
@@ -195,5 +207,31 @@ func TestParseProcStatCommWithSpaces(t *testing.T) {
 	}
 	if entry.rssKB != 256 {
 		t.Fatalf("rssKB = %d, want 256 (64 页 × 4 KiB)", entry.rssKB)
+	}
+}
+
+// TestProcessTopKContractShape 上报形态必须与控制面 toptelemetry 的快照契约
+// 逐字段对齐：metric 带保留前缀 topk.、条目只有 pid/comm/value，且不夹带
+// 控制面维度白名单（pid/comm/container）之外的字段。
+func TestProcessTopKContractShape(t *testing.T) {
+	for _, metric := range []string{MetricProcessTopCPU, MetricProcessTopRSS} {
+		if !strings.HasPrefix(metric, "topk.") {
+			t.Fatalf("metric %q 缺少控制面保留前缀 topk.", metric)
+		}
+	}
+
+	snap := TopKSnapshot{Metric: MetricProcessTopCPU, TS: 1700000000,
+		Entries: []TopKEntry{{PID: 7, Comm: "cpu", Value: 10.5}}}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"metric":"topk.process.cpu_pct","ts":1700000000,` +
+		`"entries":[{"pid":7,"comm":"cpu","value":10.5}]}`
+	if string(raw) != want {
+		t.Fatalf("payload = %s\nwant    = %s", raw, want)
+	}
+	if strings.Contains(string(raw), "proc_key") || strings.Contains(string(raw), "tags") {
+		t.Fatalf("payload 带了契约之外的维度字段: %s", raw)
 	}
 }

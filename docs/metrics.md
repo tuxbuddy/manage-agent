@@ -207,29 +207,40 @@ other`（未知状态折叠 `other`，基数不外溢）。
 ### 进程级 Top-K（`control_plane.enable_process_top_k`，缺省 false）
 
 「谁在占资源」的资源视角：每个周期按 **CPU 占用百分比**与**常驻内存**各取
-Top-N 个进程，经控制台推送面送控制面（落 ClickHouse / 关系库，保留 720h）。
+Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id/topk`
+送控制面（落指标面 `metric_samples`：启用 ClickHouse 时走镜像面，否则关系库；
+保留 720h）。
 
-| 指标 | 标签 | 说明 |
+| 指标（快照 `metric` 字段） | 条目字段 | 说明 |
 | --- | --- | --- |
-| `process_top_cpu_pct` | `pid`、`comm`、`proc_key` | 单核口径的 CPU 占用百分比（100% = 一个核跑满，与 top 一致） |
-| `process_top_rss_kb` | `pid`、`comm`、`proc_key` | 常驻内存（KiB） |
+| `topk.process.cpu_pct` | `pid`、`comm`、`value` | 单核口径的 CPU 占用百分比（100% = 一个核跑满，与 top 一致） |
+| `topk.process.rss_kb` | `pid`、`comm`、`value` | 常驻内存（KiB） |
 
-- **排名由控制面重算**：节点侧只截断与打标签，不固化排名 ⇒ 两侧口径不分裂
-  （控制面按「同节点 + 同时间点」的值降序排名，见 manage-service 的 TopK 查询）。
-- `proc_key` = `pid:启动时刻`：pid 复用时两个进程不会混成一条序列。
+- **契约对齐**：指标名必带控制面保留前缀 `topk.`（`toptelemetry.MetricPrefix`，
+  缺前缀摄取面 400 拒收）；条目字段与控制面 `Entry` 逐字段一致。`container`
+  是控制面维度白名单之一，但 `/proc` 采集面拿不到容器归属 ⇒ 省略。
+- **排名由控制面重算**：节点侧只截断与组条目，不固化排名 ⇒ 两侧口径不分裂
+  （控制面摄取侧按 value 降序截断到 K=10，查询侧按「同节点 + 同时间点」排名，
+  见 manage-service 的 TopK 查询）。
+- **`proc_key` 只在节点侧**：`pid:启动时刻` 用作 CPU 差分键——pid 复用后是
+  另一个进程，不能沿用旧进程的 jiffies 基准（否则会算出荒谬的占用）；它
+  **不进上报契约**，控制面序列键是 `(agent, metric, pid, comm, container)`。
 - **首轮没有 CPU 值**：CPU 占用需要两次采样差分，第一轮只出内存榜。
 - **为什么走 /proc 而不是 eBPF**：进程级 Top-K 不依赖内核探针与特权，覆盖任意
   Linux 发行版，与 ebpf-sensor 的内核事件面互补而非重叠。
 - **为什么不上本地抓取面**：进程维度进 label 会让抓取面基数爆炸（每进程一条
   时间序列），且抓取面没有标签承载能力 ⇒ 只走推送面。
 
-高基数控制（全部在节点侧强制）：
+高基数控制（节点侧 + 控制面双侧强制）：
 
-| 上限 | 配置 | 缺省 | 作用 |
-| --- | --- | --- | --- |
-| 每窗口每指标条数 | `control_plane.process_top_k_top_n` | 10（硬上限 50） | 控制面上报行数 |
-| 采集周期（秒） | `control_plane.process_top_k_interval_sec` | 60（最小 30） | 与主机指标面分开周期 |
-| 单次扫描进程数 | `control_plane.process_top_k_max_processes` | 4096 | 防 /proc 遍历风暴 |
+| 上限 | 位置 | 配置 / 常量 | 缺省 | 作用 |
+| --- | --- | --- | --- | --- |
+| 每窗口每指标条数 | 节点侧 | `control_plane.process_top_k_top_n` | 10（硬上限 50） | 上报条数 |
+| 单快照条数 K | 控制面摄取 | `toptelemetry.DefaultTopK` | 10 | 超出按值降序截断并计 `over_k` |
+| 序列基数 | 控制面摄取 | 单 agent 1000 / 全局 20000 | `DefaultMaxSeriesPerAgent` / `DefaultMaxSeriesGlobal` | 超限拒绝 / 淘汰最旧并计数 |
+| 每组返回条数 | 控制面查询 | `top_n` 参数 | 10（上限 50） | 查询结果有界；取数上限 10000 条时回 `truncated` |
+| 采集周期（秒） | 节点侧 | `control_plane.process_top_k_interval_sec` | 60（最小 30） | 与主机指标面分开周期 |
+| 单次扫描进程数 | 节点侧 | `control_plane.process_top_k_max_processes` | 4096 | 防 /proc 遍历风暴 |
 
 容量口径：1000 节点 × 2 指标 × Top-10 × 60s ≈ **+2.9% 样本/日**（相对
 《遥测存储设计》§4 的 11.52 亿样本/日基线）⇒ 默认关闭、按需开启。
