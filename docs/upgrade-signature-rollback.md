@@ -77,10 +77,16 @@ signature_invalid | sha256_mismatch` 并写结构化日志；HTTP 通道回执
  "rollback_md5":"...","replaced_at":1700000000,"state":"pending"}
 ```
 
+- **安装目录的可写窗口**：gateway 模式下 `/opt/manage-agent` 被 `chattr +i` 锁住
+  （`protect.Protect`），而回滚点、`upgrade-pending.json`、审计流水都要写进这个目录。
+  所以 `selfupdate.Swapper`、`selfupdate.Journal.Append`、`upgrade.SavePending/RemovePending`、
+  `config.Applier.persist`（配置落盘也在安装目录）的写入都走 `protect.WithWriteWindow`：**门锁着才开窗**（`lsattr -d` 判定带 `i` 才
+  `chattr -i` → 写 → `chattr +i` 恢复），普通目录上是纯 no-op —— 这也避免了无条件 `+i`
+  把 HTTP 模式下本就可写的安装目录意外锁上。
 - **替换路径上的失败当场恢复**：rename 失败、替换后摘要复核不符 →
   立即用回滚点覆盖回当前版本并复核摘要，节点不停留在中间状态；
   回执 `replace_failed`（含 rolled back 说明）。
-- **下次启动对账**（任务通道在首次 Execute、HTTP 通道在 ops 轮询启动时）：
+- **下次启动对账**（`cmd/manage-agent` 启动路径 `reconcileLegacyUpgrades`，另任务通道在首次 Execute、HTTP 通道在 ops 轮询启动时也会兜一次）：
   - 当前二进制 == pending 目标 → 新版本已成功运行，确认升级，清除 pending；
   - 当前二进制 == 回滚点 → 升级没有留存，标记 `rolled_back`；
   - 当前二进制不可读 → 自动恢复回滚点；
@@ -104,8 +110,11 @@ signature_invalid | sha256_mismatch` 并写结构化日志；HTTP 通道回执
 
 ## 7. 已知差距
 
-- 任务通道的启动期对账由「首次升级任务」或 HTTP 通道的 ops 循环触发；
-  若新版本二进制启动即崩溃且不再收到任务，agent 侧无法自愈（需要
-  supervisor 侧的健康检查，或后续在 `cmd/manage-agent` 启动路径接入
-  `upgrade.ReconcilePending`）。
+- ~~任务通道的启动期对账由「首次升级任务」或 HTTP 通道的 ops 循环触发~~ **已补齐**：
+  `cmd/manage-agent/reconcile.go` 的 `reconcileLegacyUpgrades` 在进程启动早期
+  （配置加载后、任何对外服务之前）对账两条通道的状态目录 —— 任务通道
+  （二进制同目录）与 HTTP 运维通道（`<data_dir>/upgrade`）。回滚发生时立即
+  退出让 supervisor 用恢复后的旧版本重新拉起；pending 在退出前已标记
+  `rolled_back`，因此不会出现「每次启动都回滚一次」的循环。对账失败只记
+  日志、不挡启动（状态文件损坏时不阻塞 agent）。
 - 任务通道当前无版本号比较（以 md5 为幂等键），版本语义由控制面保证。

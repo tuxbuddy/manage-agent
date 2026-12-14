@@ -67,9 +67,6 @@ type LoopConfig struct {
 	Arch string
 	// FS 是文件系统能力（测试可注入）；缺省用真实文件系统。
 	FS FileSystem
-	// UnprotectDir / ProtectDir 是安装目录的写权限窗口开关（chattr +i）。
-	UnprotectDir func(dir string) error
-	ProtectDir   func(dir string) error
 	// Settings 承载可热生效的参数；为 nil 时用 cfg 里的静态值。
 	Settings *Settings
 }
@@ -127,8 +124,8 @@ func NewLoop(cfg LoopConfig, log logx.Logger) *Loop {
 		// 下载与拉清单共用同一个 HTTP 客户端：CA 与 TLS 策略必须一致，
 		// 否则会出现"清单能拉、制品拉不到"的分裂行为。
 		dl: &Downloader{Client: client, Timeout: cfg.DownloadTimeout, MinFreeMB: cfg.MinFreeMB},
-		swapper: &Swapper{ExecPath: cfg.ExecPath, PrevPath: cfg.PrevPath,
-			Unprotect: cfg.UnprotectDir, Protect: cfg.ProtectDir},
+		// 窗口用 Swapper 的默认条件式实现（门锁着才开）。
+		swapper:  &Swapper{ExecPath: cfg.ExecPath, PrevPath: cfg.PrevPath, Log: log},
 		fs:       cfg.FS,
 		settings: settings,
 	}

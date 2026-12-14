@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +109,49 @@ func TestSelfUpdateSelfCheck(t *testing.T) {
 	cfg2.DataDir = filepath.Join(t.TempDir(), "not-a-dir")
 	if err := selfUpdateSelfCheck(cfg2, "", nil); err == nil {
 		t.Fatal("expected unwritable data dir to fail the self check")
+	}
+}
+
+// gateFS 是 selfupdate.FileSystem 的最小测试替身。
+type gateFS struct {
+	files map[string]bool
+	env   map[string]string
+}
+
+func (f gateFS) Exists(path string) bool { return f.files[path] }
+func (f gateFS) ReadFile(path string) ([]byte, error) {
+	return nil, os.ErrNotExist
+}
+func (f gateFS) Getenv(key string) string { return f.env[key] }
+
+// TestSelfUpdateContainerGate 覆盖容器形态闸门：
+// 裸机不拦截、不记事件；容器形态拦截并记 deferred 事件（规格 §8.6）。
+func TestSelfUpdateContainerGate(t *testing.T) {
+	journal := &selfupdate.Journal{Path: filepath.Join(t.TempDir(), "journal.jsonl")}
+
+	if selfUpdateContainerGate(gateFS{}, journal, logx.Nop()) {
+		t.Fatal("bare metal must not be blocked")
+	}
+	events, err := journal.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("bare metal must not write events, got %+v", events)
+	}
+
+	container := gateFS{files: map[string]bool{"/.dockerenv": true}}
+	if !selfUpdateContainerGate(container, journal, logx.Nop()) {
+		t.Fatal("container environment must be blocked")
+	}
+	events, err = journal.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Event != selfupdate.EventDeferred {
+		t.Fatalf("expected one deferred event, got %+v", events)
+	}
+	if !strings.Contains(events[0].Detail, "container environment") {
+		t.Fatalf("detail should explain the container reason, got %q", events[0].Detail)
 	}
 }
