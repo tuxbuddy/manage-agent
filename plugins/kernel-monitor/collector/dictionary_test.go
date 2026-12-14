@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/io"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/kernel"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/net"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/config"
@@ -153,6 +154,38 @@ func emittedNames(t *testing.T) map[string]bool {
 
 	// tcp_memory：水位四件套
 	add(net.BuildTcpMemoryMetrics(58, 374220, 1))
+
+	// io（#72）：临时目录夹具覆盖四个文件的全部导出字段
+	ioRoot := t.TempDir()
+	writeKV := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(ioRoot, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	statToks := make([]string, 0, len(io.StatFields))
+	for i, f := range io.StatFields {
+		statToks = append(statToks, fmt.Sprintf("%s=%d", f, i+1))
+	}
+	writeKV("io.stat", "8:0 "+strings.Join(statToks, " ")+"\n")
+	maxToks := make([]string, 0, len(io.MaxFields))
+	for i, f := range io.MaxFields {
+		maxToks = append(maxToks, fmt.Sprintf("%s=%d", f, (i+1)*100))
+	}
+	writeKV("io.max", "8:0 "+strings.Join(maxToks, " ")+"\n")
+	writeKV("io.cost.qos", "ctrl enable=1 target=50000000 grp=cost.model\n"+
+		"rpct=0.000 rlat=70000 wpct=0.000 wlat=70000 min=10000 max=4000000\n")
+	modelToks := make([]string, 0, len(io.ModelFields))
+	for i, f := range io.ModelFields {
+		modelToks = append(modelToks, fmt.Sprintf("%s=%d", f, (i+1)*10))
+	}
+	writeKV("io.cost.model", "ctrl none\n8:0 "+strings.Join(modelToks, " ")+"\n")
+	ioTask := io.NewIOTask(cfg)
+	ioTask.Root = ioRoot
+	ioMetrics, err := ioTask.Collect(1)
+	if err != nil {
+		t.Fatalf("io Collect: %v", err)
+	}
+	add(ioMetrics)
 
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true

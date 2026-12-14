@@ -5,6 +5,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/logger"
 
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/io"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/kernel"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/net"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/task"
@@ -54,6 +55,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 	}
 	if cfg.Net.TcpMemory.Interval > 0 {
 		tasks = append(tasks, net.NewTcpMemoryTask(cfg))
+	}
+
+	// cgroup io 控制面（#72）
+	if cfg.IO.Interval > 0 {
+		tasks = append(tasks, io.NewIOTask(cfg))
 	}
 
 	return &Manager{cfg: cfg, Tasks: tasks}

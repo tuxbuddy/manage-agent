@@ -67,4 +67,7 @@ func TestNewAppConfig_Defaults(t *testing.T) {
 	if cfg.App.TickInterval != DefaultTickInterval || cfg.App.PushInterval != DefaultPushInterval {
 		t.Errorf("app defaults wrong: %+v", cfg.App)
 	}
+	if cfg.IO.TopK != DefaultIOTopK || cfg.IO.MaxGroups != DefaultIOMaxGroups {
+		t.Errorf("io defaults wrong: %+v", cfg.IO)
+	}
 }

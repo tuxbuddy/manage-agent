@@ -48,6 +48,16 @@ type AppConfig struct {
 		} `yaml:"tcp_memory"`
 	} `yaml:"net"`
 
+	// IO cgroup io 控制面（#72：io.max 限速参数 / io.stat 计数 / io.cost 成本信号）。
+	IO struct {
+		Interval int `yaml:"interval"` // 采集间隔（秒）；<=0 关闭
+		// TopK 单轮发射的 cgroup 上限（按 io 活跃度降序截断，0 → 包内默认 16）：
+		// cgroup 标签基数的硬上限，与 #69 归属引擎未接入前的基数纪律一致。
+		TopK int `yaml:"top_k"`
+		// MaxGroups 单轮扫描的 cgroup 目录上限（0 → 包内默认 512）。
+		MaxGroups int `yaml:"max_groups"`
+	} `yaml:"io"`
+
 	// Filters 逐采集器字段过滤（#76），缺省不过滤（各采集器自带默认白名单
 	// 的见各自 New 构造函数：配置 included 覆盖默认白名单，excluded 叠加）。
 	Filters map[string]matcher.FilterSpec `yaml:"filters"`
@@ -78,6 +88,12 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.App.PushInterval == 0 {
 		cfg.App.PushInterval = DefaultPushInterval
+	}
+	if cfg.IO.TopK <= 0 {
+		cfg.IO.TopK = DefaultIOTopK
+	}
+	if cfg.IO.MaxGroups <= 0 {
+		cfg.IO.MaxGroups = DefaultIOMaxGroups
 	}
 	return &cfg, nil
 }

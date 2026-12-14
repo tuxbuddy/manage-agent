@@ -37,10 +37,11 @@ func TestNewManager_AllEnabled(t *testing.T) {
 	cfg.Net.Sockstat.Interval = 10
 	cfg.Net.Netstat.Interval = 30
 	cfg.Net.TcpMemory.Interval = 10
+	cfg.IO.Interval = 30
 
 	mgr := NewManager(cfg)
-	if len(mgr.Tasks) != 6 {
-		t.Fatalf("expected 6 tasks, got %d", len(mgr.Tasks))
+	if len(mgr.Tasks) != 7 {
+		t.Fatalf("expected 7 tasks, got %d", len(mgr.Tasks))
 	}
 	names := map[string]bool{}
 	for _, tk := range mgr.Tasks {
@@ -48,7 +49,7 @@ func TestNewManager_AllEnabled(t *testing.T) {
 	}
 	for _, want := range []string{
 		"vmstat", "buddyinfo", "memory_events",
-		"sockstat", "netstat", "tcp_memory",
+		"sockstat", "netstat", "tcp_memory", "io_control",
 	} {
 		if !names[want] {
 			t.Errorf("missing task %q", want)
@@ -59,7 +60,7 @@ func TestNewManager_AllEnabled(t *testing.T) {
 func TestNewManager_SelectiveEnable(t *testing.T) {
 	cfg := makeCfg()
 	cfg.Kernel.Vmstat.Interval = 10
-	cfg.Kernel.MemoryEvents.Interval = 30
+	cfg.IO.Interval = 30
 	mgr := NewManager(cfg)
 	if len(mgr.Tasks) != 2 {
 		t.Errorf("expected 2 tasks, got %d", len(mgr.Tasks))

@@ -34,6 +34,15 @@ net:
     # TCP 内存水位采集间隔（秒）；<=0 关闭
     interval: 10
 
+# cgroup io 控制面（#72：io.max 限速参数 / io.stat 计数 / io.cost 成本信号）
+io:
+  # 采集间隔（秒）；<=0 关闭
+  interval: 30
+  # 单轮发射的 cgroup 上限（按 io 活跃度降序截断，根恒在）——cgroup 标签基数硬上限
+  top_k: 16
+  # 单轮扫描的 cgroup 目录上限（防目录爆炸的有界扫描）
+  max_groups: 512
+
 # 字段 include/exclude 过滤（#76），缺省时各采集器用代码内默认白名单精简集。
 # key = 采集器名（vmstat / memory_events / sockstat / netstat）；
 # 匹配的是源文件里的字段名（vmstat: nr_free_pages；netstat: ActiveOpens；
