@@ -312,6 +312,11 @@ Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id
 必须有字典行（新增指标忘补字典行即红），字典里的每行也必须能被采集器产出
 （指标下线忘删行即红）。**采集面每个新指标 PR 必须带字典行。**
 
+**meta 回填（#76 D3-A）**：`scripts/sync-metrics-meta.sh` 把本字典转换为
+控制面 `PUT /api/v1/metrics/meta/:metric` 的回填载荷（JSONL，逐字段对齐
+上表「metricMeta 消费」列），本脚本只生成本地载荷、不发请求不持凭据——
+消费与执行留给运维侧（登录态/令牌由调用方注入）。
+
 ### 字段过滤器（include/exclude）
 
 插件配置节 `filters`（key = 采集任务名）按正则裁剪指标名，控制动态字段
