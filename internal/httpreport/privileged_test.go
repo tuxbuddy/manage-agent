@@ -68,6 +68,76 @@ func TestCheckHostCommandEmptyLine(t *testing.T) {
 	}
 }
 
+// TestCheckHostCommandBuiltinForms issue #60：控制面 11 个内置命令渲染后
+// 的 argv 形态必须全部通过特权面闸门（Render 对参数值统一加单引号，
+// 匹配按去引号后的形态）。表格即跨仓契约——manage-service
+// internal/app/command/builtin.go 的渲染结果与此对齐。
+func TestCheckHostCommandBuiltinForms(t *testing.T) {
+	allow := defaultHostCommandPatterns
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"ping", "ping -c 4 '10.60.226.43'"},
+		{"tail", "tail -n '200' '/var/log/syslog'"},
+		{"tail nested dir", "tail -n '100' '/var/log/nginx/access.log'"},
+		{"df", "df -h"},
+		{"uptime", "uptime"},
+		{"free", "free -h"},
+		{"hostname", "hostname"},
+		{"uname", "uname -a"},
+		{"os-release", "head -n 5 /etc/os-release"},
+		{"cpu top", "ps aux --sort=-%cpu"},
+		{"listening ports", "ss -nutlp"},
+		{"ethtool", "ethtool -S 'eth0'"},
+		{"auditctl rule", "auditctl -w '/etc/hosts' -p wa -k 'ocm_file_change'"},
+		{"auditctl list", "auditctl -l"},
+		{"aureport", "aureport -k --start recent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := checkHostCommand(tc.line, allow, nil)
+			if !d.Allowed {
+				t.Fatalf("builtin form %q must pass the gate, got %+v", tc.line, d)
+			}
+		})
+	}
+}
+
+// TestCheckHostCommandNewlineBypass issue #60 复核：换行是 sh 的命令分隔符
+// 而 Fields 也按换行切 token——`df -h\nid` 会以 3 token 命中 `df -* *`
+// 却执行两条命令。换行/回车一律拒绝（控制面多段命令已拆成单行 action）。
+func TestCheckHostCommandNewlineBypass(t *testing.T) {
+	allow := defaultHostCommandPatterns
+	for _, line := range []string{"df -h\nid", "uptime\rreboot", "df -h\n\nid"} {
+		if d := checkHostCommand(line, allow, nil); d.Allowed {
+			t.Fatalf("line-break command %q must be denied: %+v", line, d)
+		}
+	}
+}
+
+// TestCheckHostCommandQuoteHandling 引号只影响白名单匹配形态：元字符闸门
+// 在原始 token 上执行（引号藏不住 `;$()`），路径穿越 Clean 后前缀不再命中。
+func TestCheckHostCommandQuoteHandling(t *testing.T) {
+	allow := defaultHostCommandPatterns
+	// 引号内的元字符照样拒（闸门扫原始 token）。
+	if d := checkHostCommand("ping -c 4 '$(id)'", allow, nil); d.Allowed {
+		t.Fatalf("metachar inside quotes must be denied: %+v", d)
+	}
+	if d := checkHostCommand("tail -n 1 '/var/log/$(reboot)'", allow, nil); d.Allowed {
+		t.Fatalf("metachar inside quoted path must be denied: %+v", d)
+	}
+	// 路径穿越：Clean 出前缀目录即拒。
+	if d := checkHostCommand("tail -n 1 /var/log/../../etc/shadow", allow, nil); d.Allowed {
+		t.Fatalf("path traversal must be denied: %+v", d)
+	}
+	// 未闭合引号不做剥离，按原 token 匹配（不放宽）：`'/var/log/x` 不再
+	// 具备 /var/log/ 前缀，白名单不命中。
+	if d := checkHostCommand("tail -n 1 '/var/log/x", allow, nil); d.Allowed {
+		t.Fatalf("unbalanced quote token must be denied: %+v", d)
+	}
+}
+
 // TestCommandWorker_HostPlaneWhitelist 验收：特权执行只接受白名单内的
 // 命令；白名单外的命令以结构化 denied 回执且不会真正启动进程。
 func TestCommandWorker_HostPlaneWhitelist(t *testing.T) {

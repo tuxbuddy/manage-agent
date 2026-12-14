@@ -15,14 +15,22 @@
 
 1. **白名单匹配**：命令行按空白切 token，与模式逐 token 对齐（单 token
    glob，token 数必须相等）。内置集合只覆盖只读诊断（df / free / uptime /
-   dmesg / tail、cat 限 /var/log/* / journalctl / ps / systemctl 只读子命令 /
-   ip / ss / lsblk / mount / uname / hostname / date）。
+   dmesg / tail、cat 限只读目录前缀 / journalctl / ps / systemctl 只读子命令 /
+   ip / ss / ping / ethtool -S / auditctl / aureport / head / lsblk / mount /
+   uname / hostname / date）。目录前缀形态（`/var/log/*` 等）按前缀匹配
+   且 token 先 `path.Clean`——嵌套子路径放行、`..` 穿越拒绝（issue #60）。
 2. **扩展与收紧**：`control_plane.command_host_allow` 追加放行形态，
    `control_plane.command_host_deny` 命中即拒（优先于白名单）。
 3. **元字符硬闸**：任何 token 含 `; | & \` $ > < ( )` 一律拒绝——管道、
-   顺序执行、命令替换、重定向这些提权链形态在进入匹配之前就被挡掉。
+   顺序执行、命令替换、重定向这些提权链形态在进入匹配之前就被挡掉；
+   换行/回车同样一律拒绝（sh 按换行分隔命令，`df -h\nid` 会绕过 token
+   对齐，issue #60 复核封死）。控制面渲染的参数带单引号，白名单按
+   **去引号后**的 argv 形态匹配（`dequoteToken`）——去引号只影响匹配，
+   元字符闸门仍扫原始 token，引号藏不住 `;$()`。
 4. **默认拒绝**：未命中白名单的命令以结构化回执拒绝
-   （`denied` + `DENIED_BY_HOST_WHITELIST: <原因>`），绝不执行。
+   （`denied` + `DENIED_BY_HOST_WHITELIST: <原因>`，原因里写清改哪个配置
+   `control_plane.command_host_allow`、由谁改（节点管理员经配置下发）），
+   绝不执行。
 5. **审计**：允许与拒绝都写结构化日志（`privileged command audit`,
    `plane=host`, 含 action_id / command / allowed / reason），叠加节点本地
    策略（manage-agent#29）与 `execute_commands` 总开关，构成 Capability
@@ -48,6 +56,13 @@
   （`dmesg | grep -i fail`）、命令替换（`cat $(find / -name shadow)`）、
   重定向（`df > /etc/passwd`）、`&&` 链全部被元字符硬闸拒绝；token 数
   不匹配的变体被白名单拒绝；deny 模式优先于 allow。
+- `TestCheckHostCommandBuiltinForms`（issue #60）：控制面 11 个内置命令
+  渲染后的 argv 形态（含 Render 的单引号参数）逐条过闸门——两仓跨仓
+  契约，改任一侧内置模板/白名单都会让对侧测试变红。
+- `TestCheckHostCommandNewlineBypass`（issue #60）：`df -h\nid` 这类
+  换行分隔的双命令被硬闸拒绝（换行是 sh 命令分隔符，曾可绕过 token 对齐）。
+- `TestCheckHostCommandQuoteHandling`（issue #60）：引号内元字符仍拒、
+  `/var/log/../../etc/shadow` 穿越 Clean 后拒、未闭合引号不放宽。
 - `TestCommandWorker_HostPlaneWhitelist`：特权面上白名单外的命令得到
   结构化 `denied` 回执且进程未启动；白名单内命令通过闸门。
 - `TestPluginControllerSurfaceCannotExecuteCommands`：采集面控制接口
