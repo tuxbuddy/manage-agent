@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/container"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/cpu"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/disk"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/memory"
@@ -153,6 +154,13 @@ func emittedNames(t *testing.T) map[string]bool {
 		t.Fatalf("BuildFlowMetrics: %v", err)
 	}
 	add(flowMetrics)
+
+	// 容器维度指标（#69）：发射名集合由 container.MetricDictionary 锁定、
+	// 由其 task_test 对账发射路径；这里并入字典双向对账（新增容器指标
+	// 必须同时进 MetricDictionary 与 docs/metrics-help.csv）。
+	for _, name := range container.MetricDictionary {
+		got[name] = true
+	}
 
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出；名字集中定义在 manager.go）
 	got[MetricCollectorDuration] = true
