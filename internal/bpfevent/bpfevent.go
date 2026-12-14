@@ -43,7 +43,9 @@ type EventKind struct {
 // EventKinds 是共享的 kind 命名表（顺序与 system-monitor 侧一致）。
 // 首批四类 + P1 扩展（VFS/页缓存、直接内存回收、内核丢包定位、中断/软中断/唤醒，
 // 对应 #21/#22/#23），与 system-monitor 契约仓同批扩展；
-// blockio.error 为 #44 坏盘预警扩展（出现即告警的错误计数，非窗口归一化）。
+// blockio.error 为 #44 坏盘预警扩展（出现即告警的错误计数，非窗口归一化）；
+// disk.smart / memory.edac 为 #57–#59 硬件健康证据扩展（SMART 劣化与
+// EDAC 纠错计数，disk-health 插件经 data_type=42 产出）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
@@ -61,6 +63,8 @@ var EventKinds = []EventKind{
 	{Kind: "irq.softirq", Unit: "microseconds", Description: "软中断耗时"},
 	{Kind: "sched.wakeup_latency", Unit: "nanoseconds", Description: "进程唤醒延迟"},
 	{Kind: "sched.migrations", Unit: "count", Description: "CPU 迁移次数"},
+	{Kind: "disk.smart", Unit: "count", Description: "磁盘 SMART 劣化计数"},
+	{Kind: "memory.edac", Unit: "count", Description: "EDAC 内存纠错计数"},
 }
 
 // KindOf 查 kind 对应的定义。

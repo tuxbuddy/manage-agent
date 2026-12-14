@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"time"
 
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
@@ -33,7 +34,9 @@ type CollectResult struct {
 	// PlatformRisks 是无法归属到磁盘的芯片温度越界（issue #58 判据 3，
 	// 指标以 scope=platform 进 disk_health.risk）。
 	PlatformRisks []PlatformRisk
-	StateOK       bool // 趋势状态可用（可读或首跑可建）
+	// Lookback 是 kmsg 兜底扫描的时间窗口（证据 window 用，issue #59）。
+	Lookback time.Duration
+	StateOK  bool // 趋势状态可用（可读或首跑可建）
 }
 
 // metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。

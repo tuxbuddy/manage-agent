@@ -102,6 +102,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "push metric data failed: %v\n", err)
 		os.Exit(1)
 	}
+
+	// Evidence Contract v0 证据面（issue #59）：坏盘/EDAC 预警与源缺席记录
+	// 按 data_type=42 推送（控制面 bpftelemetry 摄取，可按 resource_id 查回）。
+	// 无 findings 时不发帧（指标面已承载健康状态）。
+	evidence := buildEvidence(&res, nodeResourceID(), time.Now())
+	if err := pushEvidence(PluginName, PluginVersion, evidence); err != nil {
+		fmt.Fprintf(os.Stderr, "push evidence failed: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 // collectEnv 注入一轮采集的文件系统与命令面：单测用 fixture 树与假实现
@@ -136,6 +145,7 @@ func collectAll(ctx context.Context, lookback time.Duration, statePath string, s
 // 风险评估 → 趋势状态）；env 注入文件系统与命令面。
 func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, statePath string, smartTimeout time.Duration) CollectResult {
 	var res CollectResult
+	res.Lookback = lookback
 
 	// 趋势状态：首跑（文件不存在）= 可建基线；损坏 = 本轮无趋势并附注。
 	prev, stateErr := loadState(statePath)
