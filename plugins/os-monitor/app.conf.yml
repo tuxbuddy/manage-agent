@@ -30,6 +30,16 @@ net:
     # 网络流量采集间隔（秒）
     interval: 10
 
+# cgroup 配置（cpu.throttling 节流证据，manage-service#47）
+cgroup:
+  throttle:
+    # 节流证据采集间隔（秒）；负值关闭该证据面
+    interval: 60
+    # 单轮发射的节流 cgroup 条数上限（按节流增量降序截断）
+    top_k: 16
+    # 单轮扫描的 cgroup 目录上限（防目录爆炸的有界扫描）
+    max_groups: 512
+
 # 磁盘配置
 disk:
   usage:

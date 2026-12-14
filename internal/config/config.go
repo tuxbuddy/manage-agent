@@ -23,6 +23,41 @@ type Config struct {
 	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
 	Persistence       PersistenceConfig  `yaml:"persistence" json:"persistence"`
 	Edge              EdgeConfig         `yaml:"edge" json:"edge"`
+	K8s               K8sConfig          `yaml:"k8s" json:"k8s"`
+}
+
+// K8sConfig 节点侧 K8s 元数据采集与上报（manage-service#40）：
+//
+//   - container.instance：本地 CRI socket 只读列举（无集群凭据）；
+//   - k8s.node：可选 Node API 只读读取——凭据（Bearer token 文件）只在
+//     节点侧读取，绝不回传控制面、绝不入库；server 缺省为空 = 未配置，
+//     k8s.node 以结构化 unsupported 上报（不静默缺席）。
+//
+// 整体缺省开启（采集只读、无凭据、逐项降级）；node_api.server 缺省关闭。
+type K8sConfig struct {
+	// Enabled 总开关（缺省 true；显式 enabled: false 关闭整环）。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// ReportIntervalSec 上报周期（缺省 300s；<30s 按 30s 兜底）。
+	ReportIntervalSec int `yaml:"report_interval_sec" json:"report_interval_sec"`
+	// CRISocket CRI socket 路径；空 = 自动探测常见路径（containerd/crio/k3s）。
+	CRISocket string `yaml:"cri_socket" json:"cri_socket,omitempty"`
+	// NodeAPI 可选 Node 对象读取（凭据文件引用，见 K8sNodeAPIConfig）。
+	NodeAPI K8sNodeAPIConfig `yaml:"node_api" json:"node_api"`
+}
+
+// K8sNodeAPIConfig k8s.node 的可选只读 API 访问（凭据只在节点侧）：
+// Server 为空 = 未配置（结构化 unsupported）；TokenFile 是 Bearer token
+// 所在文件路径（典型：ServiceAccount token 挂载），凭据本身不进任何
+// 上报负载与控制面存储。
+type K8sNodeAPIConfig struct {
+	// Server API 基址（如 https://127.0.0.1:6443 或 kubelet 端点）。
+	Server string `yaml:"server" json:"server,omitempty"`
+	// NodeName 目标节点名（空 = 系统 hostname）。
+	NodeName string `yaml:"node_name" json:"node_name,omitempty"`
+	// TokenFile Bearer token 凭据文件路径（节点侧只读）。
+	TokenFile string `yaml:"token_file" json:"token_file,omitempty"`
+	// CAFile 自定义 CA 证书（https 自签场景；空 = 系统根）。
+	CAFile string `yaml:"ca_file" json:"ca_file,omitempty"`
 }
 
 // PersistenceConfig 集中声明节点侧三套本地持久化/排队机制的容量、保留期与
@@ -287,6 +322,19 @@ type ControlPlaneConfig struct {
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
 	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。
 	MetricsIntervalSec int `yaml:"metrics_interval_sec" json:"metrics_interval_sec,omitempty"`
+	// EnableProcessTopK 开启进程级 Top-K 快照上报（Epic#12 §1「进程级 Top-K」，
+	// manage-service#54）：每个周期按 CPU 占用与常驻内存各取 Top-N 个进程，
+	// 经既有 metrics 上报链路送控制面（落 ClickHouse / 关系库）。
+	// 缺省 false——进程级序列是控制面存储容量的主要增量之一（1000 节点约
+	// +2.9% 样本/日），按需开启而非默认倾泻。
+	EnableProcessTopK bool `yaml:"enable_process_top_k" json:"enable_process_top_k,omitempty"`
+	// ProcessTopKTopN 每窗口每指标的 Top-N 条数；缺省 10，硬上限 50。
+	ProcessTopKTopN int `yaml:"process_top_k_top_n" json:"process_top_k_top_n,omitempty"`
+	// ProcessTopKIntervalSec 进程级 Top-K 采集周期；缺省 60 秒，最小 30 秒。
+	// 与主机指标面分开周期：进程级序列不需要跟主机指标同频。
+	ProcessTopKIntervalSec int `yaml:"process_top_k_interval_sec" json:"process_top_k_interval_sec,omitempty"`
+	// ProcessTopKMaxProcesses 单次扫描的 /proc 进程数上限；缺省 4096。
+	ProcessTopKMaxProcesses int `yaml:"process_top_k_max_processes" json:"process_top_k_max_processes,omitempty"`
 	// EnableInventory 开启软件包/补丁/插件/系统参数清单上报。
 	EnableInventory bool `yaml:"enable_inventory" json:"enable_inventory,omitempty"`
 	// InventoryIntervalSec 清单上报周期；缺省 6 小时，最小 5 分钟。
@@ -450,6 +498,11 @@ func DefaultConfig() *Config {
 			Outbox:               OutboxConfig{Enable: true},
 			MetricsIntervalSec:   60,
 			InventoryIntervalSec: 6 * 3600,
+			// 进程级 Top-K 默认关闭（容量增量），参数给齐默认值便于显式开启。
+			EnableProcessTopK:       false,
+			ProcessTopKTopN:         10,
+			ProcessTopKIntervalSec:  60,
+			ProcessTopKMaxProcesses: 4096,
 		},
 		SelfUpdate: SelfUpdateConfig{
 			// 默认关闭：升级是高危能力，必须显式开启。
@@ -500,6 +553,12 @@ func DefaultConfig() *Config {
 			// 本地计划默认关闭：离线自治需显式声明才启用。
 			Enabled:                 false,
 			OfflineFailureThreshold: 3,
+		},
+		K8s: K8sConfig{
+			// 采集缺省开启（只读、无凭据、逐项降级为结构化 unsupported）；
+			// node_api.server 缺省为空 = k8s.node 不带集群身份。
+			Enabled:           true,
+			ReportIntervalSec: 300,
 		},
 	}
 }

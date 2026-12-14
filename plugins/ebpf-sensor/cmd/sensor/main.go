@@ -422,6 +422,11 @@ func errString(err error) string {
 // newCRIResolver 构建容器元数据富化器（#15）：检测本地 CRI socket，
 // 有则建立 gRPC Lister + 短 TTL 缓存；无/失败输出 cri.status 并返回
 // 禁用态 Resolver（探针侧自动省略容器标签）。第二返回值释放连接（幂等）。
+//
+// #63：CRI 可用时再尝试挂载 BPF 侧 pid→cgroup id 记录器（事件 pid 属
+// 初始 pid namespace，私有 pid namespace 拓扑下直接读 /proc 整体失效）；
+// 挂载失败不致命，降级为直接读 /proc（宿主拓扑依旧正确），如实记进
+// cri.status 的 pid_source。
 func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
 	noop := func() {}
 	sock := cri.DetectSocket(nil)
@@ -439,12 +444,26 @@ func newCRIResolver(em *emit.Emitter) (*cri.Resolver, func()) {
 		return cri.New("", nil, 0, 0, 0), noop
 	}
 	r := cri.New(sock, lister, 0, 0, 0)
-	_ = em.EmitSensorRecord("cri.status", map[string]any{
+	pidSource := "proc-direct"
+	var indexErr string
+	if stop, ierr := r.AttachBPFIndex(); ierr == nil {
+		pidSource = "bpf-cgroup-id"
+		prev := closeFn
+		closeFn = func() { stop(); prev() }
+	} else {
+		indexErr = ierr.Error()
+	}
+	status := map[string]any{
 		"enabled": true, "socket": sock,
+		"pid_source":      pidSource,
 		"refresh_after_s": r.RefreshAfter.Seconds(),
 		"entry_ttl_s":     r.EntryTTL.Seconds(),
 		"negative_ttl_s":  r.NegativeTTL.Seconds(),
-	})
+	}
+	if indexErr != "" {
+		status["pid_source_error"] = indexErr
+	}
+	_ = em.EmitSensorRecord("cri.status", status)
 	return r, closeFn
 }
 

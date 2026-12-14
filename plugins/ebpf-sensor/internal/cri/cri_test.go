@@ -43,6 +43,14 @@ func TestParseCgroupRef(t *testing.T) {
 			"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 			"", "docker", true,
 		},
+		{
+			// kind 实测（kubelet systemd 驱动）：pod UID 内连字符被转成下划线，
+			// 路径带 /kubelet.slice 前缀（#63 现场 cgroup 行）。
+			"cgroupv2 kind kubelet slice underscore uid",
+			"0::/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod632ae3d4_d7f5_4fb0_8a4f_ded92e4b3a71.slice/cri-containerd-5c6e3712585ed4e67066caafb030f124f892f299e947338839496d11937e8c59.scope",
+			"5c6e3712585ed4e67066caafb030f124f892f299e947338839496d11937e8c59",
+			"632ae3d4-d7f5-4fb0-8a4f-ded92e4b3a71", "containerd", true,
+		},
 		{"host process", "0::/system.slice/sshd.service", "", "", "", false},
 		{"root", "0::/", "", "", "", false},
 		{"empty", "", "", "", "", false},

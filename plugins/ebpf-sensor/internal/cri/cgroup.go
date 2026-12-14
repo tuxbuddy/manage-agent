@@ -32,12 +32,15 @@ type ContainerRef struct {
 // cgroup v2 systemd 形态：
 //   0::/kubepods.slice/kubepods-pod<uid>.slice/cri-containerd-<id>.scope
 //   0::/kubepods.slice/kubepods-besteffort-pod<uid>.slice/crio-<id>.scope
+// kind（kubelet systemd 驱动）实测 UID 内的连字符被转成下划线：
+//   kubelet-kubepods-burstable-pod632ae3d4_d7f5_4fb0_8a4f_ded92e4b3a71.slice
+// —— 因此 UID 字符类同时接受 - 与 _，解析后再归一化回连字符。
 var reV2ContainerScope = regexp.MustCompile(`(cri-containerd|crio|docker)-([0-9a-f]{64})\.scope`)
-var rePodUID = regexp.MustCompile(`kubepods[^/]*-pod([0-9a-f-]{36})\.slice`)
+var rePodUID = regexp.MustCompile(`kubepods[^/]*-pod([0-9a-f_-]{36})\.slice`)
 
 // cgroup v1 形态（docker 驱动）：…/kubepods/pod<uid>/<64hex> 或 /docker/<64hex>。
 var reV1PathContainer = regexp.MustCompile(`(?:^|/)([0-9a-f]{64})(?:\.scope)?$`)
-var reV1PodDir = regexp.MustCompile(`(?:^|/)pod([0-9a-f-]{36})(?:$|/)`)
+var reV1PodDir = regexp.MustCompile(`(?:^|/)pod([0-9a-f_-]{36})(?:$|/)`)
 
 // reAnyContainerID 兜底匹配 cgroup 路径任意位置的 64-hex 容器 ID。
 var reAnyContainerID = regexp.MustCompile(`([0-9a-f]{64})`)
@@ -79,14 +82,20 @@ func ParseCgroupRef(line string) (ContainerRef, bool) {
 		return ContainerRef{}, false
 	}
 	if m := rePodUID.FindStringSubmatch(line); m != nil {
-		ref.PodUID = m[1]
+		ref.PodUID = normalizePodUID(m[1])
 	} else if m := reV1PodDir.FindStringSubmatch(line); m != nil {
-		ref.PodUID = m[1]
+		ref.PodUID = normalizePodUID(m[1])
 	}
 	if ref.ID == "" {
 		return ContainerRef{}, false
 	}
 	return ref, true
+}
+
+// normalizePodUID 把 cgroup 路径里被 systemd 驱动转义的下划线还原为连字符
+// （pod UID 是 uuid，只含 hex 与连字符，路径中的 _ 必为转义产物）。
+func normalizePodUID(uid string) string {
+	return strings.ReplaceAll(uid, "_", "-")
 }
 
 func runtimeName(scope string) string {
