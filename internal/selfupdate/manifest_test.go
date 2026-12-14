@@ -53,7 +53,8 @@ func TestReleaseValidate(t *testing.T) {
 		{"non base64 signature", func(r *Release) { r.Signature = "!!!!" }, true},
 		{"missing key id", func(r *Release) { r.KeyID = "" }, true},
 		{"missing url", func(r *Release) { r.URL = "" }, true},
-		{"http url", func(r *Release) { r.URL = "http://dl.example.com/a" }, true},
+		{"http url allowed", func(r *Release) { r.URL = "http://dl.example.com/a" }, false},
+		{"ftp url", func(r *Release) { r.URL = "ftp://dl.example.com/a" }, true},
 		{"missing version", func(r *Release) { r.Version = "" }, true},
 	}
 	for _, c := range cases {

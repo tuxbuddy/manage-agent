@@ -15,6 +15,12 @@ type State struct {
 	AgentToken string `json:"agent_token"`
 }
 
+// LoadState 读取持久化身份，供外部装配使用（例如自升级事件补报）。
+// cfgStateFile 为空时回退 <data_dir>/http-agent-state.json；文件不存在返回 (nil, nil)。
+func LoadState(cfgStateFile, dataDir string) (*State, error) {
+	return loadState(resolveStatePath(cfgStateFile, dataDir))
+}
+
 func resolveStatePath(cfgStateFile, dataDir string) string {
 	if path := strings.TrimSpace(cfgStateFile); path != "" {
 		return path

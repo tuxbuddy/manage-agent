@@ -203,6 +203,11 @@ func run() error {
 	// HTTP 运维通道的对账见 internal/httpreport（runOpsLoop），两者幂等。
 	reconcileTaskUpgradePending(cfg, log)
 
+	// 自升级事件补报（M4）：journal 落本地是硬要求，补报只是把它送到控制面，
+	// 断网期间由 journal + 偏移重放兜底，服务端按事件 id 去重。排在对账之后
+	// 起，使对账新写出的事件也进入补报窗口。
+	startSelfUpdateReporter(selfUpdateCtx, cfg, log)
+
 	// HTTP 控制面模式：注册 / 心跳 / 仓库配置全部走 HTTP，不建立 TCP 帧连接。
 	// 插件管理器在 HTTP 模式下同样运行：清单上报与控制面 plugin_action 都依赖它。
 	if cfg.ControlPlane.Enabled {

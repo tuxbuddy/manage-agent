@@ -110,8 +110,12 @@ func (r Release) Validate() error {
 	return nil
 }
 
-// validateReleaseURL 要求 https 且带 host；清单里的地址是唯一允许的下载来源，
-// 因此协议与形态都要收紧。
+// validateReleaseURL 要求 http(s) 且带 host；清单里的地址是唯一允许的下载来源。
+//
+// 有意放行 http：完整性不依赖传输层 —— sha256 必填 + 条目级 ed25519 签名
+// （三重校验）已经把「改清单条目」和「改制品字节」两条篡改路径都堵死，
+// 传输协议不是信任锚；而现网控制面本来就是 http
+// （manage/docs/agent-fleet-upgrade.md），只认 https 会让清单在现网不可用。
 func validateReleaseURL(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return errors.New("release: url is required")
@@ -120,8 +124,8 @@ func validateReleaseURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("release: url is invalid: %w", err)
 	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("release: url scheme must be https, got %q", u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("release: url scheme must be http(s), got %q", u.Scheme)
 	}
 	if u.Host == "" {
 		return errors.New("release: url host is required")

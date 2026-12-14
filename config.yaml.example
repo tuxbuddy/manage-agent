@@ -223,10 +223,11 @@ self_update:
   max_version: ""             # 版本上限（人工灰度闸门）
   allow_downgrade: false
   allow_in_container: false   # 容器形态恒拒绝，此项仅为将来预留
-  # 预留项：当前未接线（健康确认走「启动自检 + 启动次数」；事件上报端点属 M4，尚未落地）
+  # 预留项：当前未接线（健康确认走「启动自检 + 启动次数」）
   health_check_timeout_sec: 120
   max_boot_attempts: 2        # 超过即判定崩溃循环并自动回滚
-  report_to_control_plane: true
+  report_to_control_plane: true  # 把 journal 事件补报给控制面（需 control_plane.enabled；journal 本地先写，补报按偏移重放）
+
 
 # 本地指标面（Prometheus 拉取式 /metrics）。
 # 与 control_plane.enable_metrics（把主机样本推给控制台「整机监控」页）互补：
