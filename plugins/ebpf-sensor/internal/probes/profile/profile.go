@@ -8,6 +8,11 @@
 //     的 ELF 符号表（.symtab/.dynsym + /proc/<pid>/maps，见 usersym.go），
 //     解析为 func+0xOFF；表不可读（权限 / strip / 非 ELF）则逐帧回退十六进制，
 //     symbolization 字段如实标注，绝不伪造符号；
+//   - strip 后无 symtab 但有 GNU Build ID 的文件，按该键在本进程内查外部
+//     符号源（debuginfo.go：本地 /usr/lib/debug 的 .build-id 布局优先，
+//     debuginfod 需 -profile-debuginfod 显式开启、默认零外呼），命中即以
+//     user=debuginfo 进火焰图；未命中保持 raw-address + debuginfo_quality
+//     如实降级，绝不伪造符号；
 //   - 全机采样（-profile-pid=-1）涉及任意进程，用户态帧保持原始十六进制。
 //
 // 严格时限（#16 硬要求）：采样时长默认 60s、硬上限 300s，到期自动关闭全部
@@ -92,6 +97,9 @@ type Probe struct {
 	// usersyms 是目标进程（-profile-pid）的用户态 ELF 符号表；nil = 未启用/
 	// 加载失败（逐帧回退十六进制）。Start 时构建一次，此后只读。
 	usersyms *userSymTable
+	// debuginfo 是 Build ID → 外部符号源配置（epic#15 验收②）：New 时从
+	// 包级配置快照（SetDebuginfoOptions），测试可直接覆盖。
+	debuginfo debuginfoOptions
 
 	mu      sync.Mutex
 	sink    StackSink
@@ -113,14 +121,15 @@ func New(em probes.Emitter, interval time.Duration, freq int, duration time.Dura
 		duration = MaxDuration
 	}
 	return &Probe{
-		em:       em,
-		interval: interval,
-		freq:     normalizeFreq(freq),
-		duration: duration,
-		pid:      pid,
-		cgroup:   strings.TrimSpace(cgroup),
-		agentID:  agentID,
-		ksyms:    ksym.Shared(),
+		em:        em,
+		interval:  interval,
+		freq:      normalizeFreq(freq),
+		duration:  duration,
+		pid:       pid,
+		cgroup:    strings.TrimSpace(cgroup),
+		agentID:   agentID,
+		ksyms:     ksym.Shared(),
+		debuginfo: currentDebuginfo(),
 	}
 }
 
@@ -178,8 +187,9 @@ func (p *Probe) Start(ctx context.Context) error {
 	// 用户态符号表（#16 栈符号化）：只在 -profile-pid 单进程模式下构建，
 	// 启动时一次性完成。读 maps / 解析 ELF 任一失败都不致命——表保持 nil，
 	// foldChain 逐帧回退十六进制并在 symbolization 字段如实标注。
+	// strip 二进制按 Build ID 查 debuginfo（epic#15 验收②，见 debuginfo.go）。
 	if p.pid > 0 {
-		p.usersyms, _ = loadUserSymTable(p.pid)
+		p.usersyms, _ = loadUserSymTable(p.pid, p.debuginfo)
 	}
 
 	sink, err := newSystemSampler(p.freq, p.pid, p.cgroup)
@@ -312,13 +322,15 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 	}
 	// #62：GNU Build ID 的索引与质量标注（缺失显式 unsupported，不静默）。
 	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
+	// epic#15 验收②：Build ID → debuginfo 符号源的质量标注与来源清单。
+	debuginfoQuality, debuginfoReason := p.usersyms.DebuginfoQuality()
 	_ = p.em.EmitSensorRecord("profile.artifact", map[string]any{
-		"probe":        Name,
-		"agent_id":     p.agentID,
-		"artifact_ref": fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
-		"kind":         "on-cpu",
-		"freq_hz":      p.freq,
-		"duration_s":   p.duration.Seconds(),		// 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
+		"probe":             Name,
+		"agent_id":          p.agentID,
+		"artifact_ref":      fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
+		"kind":              "on-cpu",
+		"freq_hz":           p.freq,
+		"duration_s":        p.duration.Seconds(), // 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
 		"actual_duration_s": actual.Seconds(),
 		"pid":               p.pid,
 		"cgroup":            p.cgroup,
@@ -329,9 +341,13 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 		"truncated_lines":   truncatedLines,
 		"symbolization":     p.usersyms.symbolizationLabel(),
 		// #62：GNU Build ID 索引与质量标注（strip 二进制据此关联符号源）。
-		"build_ids":         p.usersyms.BuildIDList(),
-		"build_id_quality":  buildIDQuality,
-		"build_id_reason":   buildIDReason,
+		"build_ids":        p.usersyms.BuildIDList(),
+		"build_id_quality": buildIDQuality,
+		"build_id_reason":  buildIDReason,
+		// epic#15 验收②：按 Build ID 命中的 debuginfo 来源与降级标注。
+		"debuginfo_sources": p.usersyms.DebuginfoSources(),
+		"debuginfo_quality": debuginfoQuality,
+		"debuginfo_reason":  debuginfoReason,
 		"bytes":             buf.Len(),
 		"folded":            buf.String(),
 	})
@@ -353,6 +369,9 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 	// #62：Build ID 一并进 comment（pprof 消费方据此关联符号源）与记录字段。
 	buildIDs := p.usersyms.BuildIDList()
 	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
+	// epic#15 验收②：debuginfo 来源与质量标注同口径上报。
+	debuginfoSources := p.usersyms.DebuginfoSources()
+	debuginfoQuality, debuginfoReason := p.usersyms.DebuginfoQuality()
 	comment := "ebpf-sensor profile_oncpu; symbolization: " + p.usersyms.symbolizationLabel()
 	if len(buildIDs) > 0 {
 		ids := make([]string, 0, len(buildIDs))
@@ -360,6 +379,13 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 			ids = append(ids, fmt.Sprintf("%s=%v", e["path"], e["build_id"]))
 		}
 		comment += "; build_ids: " + strings.Join(ids, ",")
+	}
+	if len(debuginfoSources) > 0 {
+		srcs := make([]string, 0, len(debuginfoSources))
+		for _, e := range debuginfoSources {
+			srcs = append(srcs, fmt.Sprintf("%s=%v", e["path"], e["source"]))
+		}
+		comment += "; debuginfo: " + strings.Join(srcs, ",")
 	}
 	raw, err := encodePprof(capped, pprofMeta{
 		Freq:          p.freq,
@@ -409,6 +435,10 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		"build_ids":         buildIDs,
 		"build_id_quality":  buildIDQuality,
 		"build_id_reason":   buildIDReason,
+		// epic#15 验收②：debuginfo 来源与降级标注（与 profile.artifact 同口径）。
+		"debuginfo_sources": debuginfoSources,
+		"debuginfo_quality": debuginfoQuality,
+		"debuginfo_reason":  debuginfoReason,
 		"pprof":             base64.StdEncoding.EncodeToString(gz.Bytes()),
 	})
 }

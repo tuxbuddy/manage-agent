@@ -16,9 +16,10 @@ package profile
 // GNU Build ID（manage-agent#62）：每个映射文件另解析 .note.gnu.build-id
 // （节头被剥离时回退扫 PT_NOTE 段），得到 path → build_id 索引并随
 // profile.artifact / profile.pprof 上报——strip 后的二进制（无 symtab 但有
-// Build ID）据此与外部符号源（debuginfod / 本地 debuginfo 按 build-id 键）
-// 关联；Build ID 缺失时 build_id_quality 显式标 unsupported + 原因，
-// 不静默降级。
+// Build ID）的符号化在本文件内按该键查外部符号源（见 debuginfo.go：本地
+// debuginfo 搜索路径优先、debuginfod 显式开启才外呼），命中即以
+// user=debuginfo 进火焰图；Build ID 缺失时 build_id_quality 显式标
+// unsupported + 原因，不静默降级。
 //
 // 诚实边界（与 internal/ksym 同一套原则）：
 //   - 任何一步读不到（无权限看 /proc/<pid>/maps、二进制被 strip 掉 symtab、
@@ -73,6 +74,12 @@ type userSymTable struct {
 	// buildIDs 是 path → GNU Build ID（#62）。与符号表**独立**收集：strip 后
 	// 的文件没有符号也照样留下 Build ID，供外部符号源（按 build-id 键）关联。
 	buildIDs map[string]string
+	// debuginfoSources 是 path → 外部 debuginfo 来源（epic#15 验收②）：
+	// 仅「本进程无符号、按 Build ID 命中」的文件才入表，值形如
+	// "local:/usr/lib/debug" / "debuginfod:<url>"。
+	debuginfoSources map[string]string
+	// debuginfo 是本次建表的 debuginfo 查询统计（DebuginfoQuality 用）。
+	debuginfo debuginfoOutcome
 }
 
 // parseProcMaps 解析 /proc/<pid>/maps 文本，只保留可执行且带文件路径的映射。
@@ -147,18 +154,24 @@ func vaddrToFileOffset(loads []loadSegment, v uint64) (uint64, bool) {
 	return 0, false
 }
 
-// elfSymbols 解析单个 ELF 的 .symtab 与 .dynsym，提取函数符号并换算为文件偏移。
-// 没有 PT_LOAD 或一个函数符号都没有都视为「不可符号化」（返回错误，调用方回退）。
+// elfSymbols 打开 path 并解析其函数符号（.symtab/.dynsym）。
 func elfSymbols(path string) ([]userSymbol, error) {
 	f, err := openELF(path)
 	if err != nil {
 		return nil, fmt.Errorf("usersym: open %s: %w", path, err)
 	}
 	defer f.Close()
+	return elfSymbolsOf(f, path)
+}
 
+// elfSymbolsOf 解析已打开 ELF 的 .symtab 与 .dynsym，提取函数符号并换算为
+// 文件偏移（name 仅用于错误信息）。没有 PT_LOAD 或一个函数符号都没有都视为
+// 「不可符号化」（返回错误，调用方回退）。外部 debuginfo 文件同样走这里——
+// debuginfod 拉回的字节经 elf.NewFile 打开后即是一个 *elf.File。
+func elfSymbolsOf(f *elf.File, name string) ([]userSymbol, error) {
 	loads := elfLoadSegments(f)
 	if len(loads) == 0 {
-		return nil, fmt.Errorf("usersym: %s: no PT_LOAD segment", path)
+		return nil, fmt.Errorf("usersym: %s: no PT_LOAD segment", name)
 	}
 
 	var out []userSymbol
@@ -187,7 +200,7 @@ func elfSymbols(path string) ([]userSymbol, error) {
 		add(syms)
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("usersym: %s: no function symbols (stripped?)", path)
+		return nil, fmt.Errorf("usersym: %s: no function symbols (stripped?)", name)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].fileOff != out[j].fileOff {
@@ -279,7 +292,12 @@ func elfBuildIDPath(path string) (string, bool, error) {
 // loadUserSymTable 为 pid 构建用户态符号表（探针启动时调用一次）。
 // 有可符号化文件**或**有 Build ID 即算成功：strip 后的二进制没有符号表，
 // 但 Build ID 仍要留下（#62 关联符号源）；两者皆无才回退 nil 表。
-func loadUserSymTable(pid int) (*userSymTable, error) {
+//
+// epic#15 验收②：本进程无符号（strip）且带 Build ID 的文件，按 Build ID
+// 查外部符号源（opts，见 debuginfo.go：本地 debuginfo 优先、debuginfod
+// 显式开启才外呼），命中即并入 files（来源记入 debuginfoSources）；未命中
+// 保持 raw-address 回退，统计进 debuginfo（DebuginfoQuality 如实标注）。
+func loadUserSymTable(pid int, opts debuginfoOptions) (*userSymTable, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("usersym: invalid pid %d", pid)
 	}
@@ -291,9 +309,12 @@ func loadUserSymTable(pid int) (*userSymTable, error) {
 	if len(maps) == 0 {
 		return nil, fmt.Errorf("usersym: pid %d has no executable file mapping", pid)
 	}
+	opts = opts.normalized()
 
 	files := make(map[string][]userSymbol, len(maps))
 	buildIDs := make(map[string]string, len(maps))
+	sources := make(map[string]string, len(maps))
+	outcome := debuginfoOutcome{debuginfodEnabled: opts.debuginfod}
 	seen := make(map[string]bool, len(maps))
 	var lastErr error
 	for _, m := range maps {
@@ -303,17 +324,44 @@ func loadUserSymTable(pid int) (*userSymTable, error) {
 		seen[m.path] = true
 		// Build ID 与符号表独立收集：文件被 strip（elfSymbols 报错）时
 		// Build ID 照样入表，二者互不牵连。
-		if id, ok, idErr := elfBuildIDPath(m.path); ok {
+		var id string
+		if bid, ok, idErr := elfBuildIDPath(m.path); ok {
+			id = bid
 			buildIDs[m.path] = id
 		} else if idErr != nil {
 			lastErr = idErr
 		}
 		syms, err := elfSymbols(m.path)
-		if err != nil {
-			lastErr = err // 单个文件不可读不算整体失败（其余文件仍可用）
+		if err == nil {
+			files[m.path] = syms
 			continue
 		}
-		files[m.path] = syms
+		lastErr = err // 单个文件不可读不算整体失败（其余文件仍可用）
+		// strip 回退：按 Build ID 查外部 debuginfo（本地 → debuginfod）。
+		if id == "" {
+			continue // 无关联键可查（build_id_quality 已如实标注）
+		}
+		outcome.needed++
+		f, origin, miss := opts.openBuildID(id)
+		if f == nil {
+			outcome.misses++
+			outcome.lastMiss = miss
+			continue
+		}
+		dsyms, derr := elfSymbolsOf(f, m.path)
+		_ = f.Close()
+		if derr != nil || len(dsyms) == 0 {
+			outcome.misses++
+			if derr != nil {
+				outcome.lastMiss = derr.Error()
+			} else {
+				outcome.lastMiss = "debuginfo has no function symbols"
+			}
+			continue
+		}
+		files[m.path] = dsyms
+		sources[m.path] = origin
+		outcome.resolved++
 	}
 	if len(files) == 0 && len(buildIDs) == 0 {
 		if lastErr == nil {
@@ -321,7 +369,13 @@ func loadUserSymTable(pid int) (*userSymTable, error) {
 		}
 		return nil, lastErr
 	}
-	return &userSymTable{maps: maps, files: files, buildIDs: buildIDs}, nil
+	return &userSymTable{
+		maps:             maps,
+		files:            files,
+		buildIDs:         buildIDs,
+		debuginfoSources: sources,
+		debuginfo:        outcome,
+	}, nil
 }
 
 // Resolve 把用户态 PC 解析为 "func" 或 "func+0xOFF"。
@@ -371,13 +425,24 @@ func (t *userSymTable) Resolve(pc uint64) (string, bool) {
 }
 
 // symbolizationLabel 是 profile.artifact 里 symbolization 字段的如实标注。
-// 表存在但没有任何可符号化文件（全部被 strip、只剩 Build ID）时仍标
-// raw-address——Build ID 只是关联键，不冒充符号。
+// 表存在但没有任何可符号化文件（全部被 strip、只剩 Build ID、debuginfo
+// 也未命中）时仍标 raw-address——Build ID 只是关联键，不冒充符号。
+// 按 Build ID 命中外部 debuginfo 的文件标 user=debuginfo（与本进程
+// elf-symtab 并存时标 user=elf-symtab+debuginfo）。
 func (t *userSymTable) symbolizationLabel() string {
 	if t == nil || len(t.files) == 0 {
 		return "kernel=kallsyms, user=raw-address"
 	}
-	return "kernel=kallsyms, user=elf-symtab"
+	symtab := len(t.files) - len(t.debuginfoSources)
+	di := len(t.debuginfoSources)
+	switch {
+	case symtab > 0 && di > 0:
+		return "kernel=kallsyms, user=elf-symtab+debuginfo"
+	case di > 0:
+		return "kernel=kallsyms, user=debuginfo"
+	default:
+		return "kernel=kallsyms, user=elf-symtab"
+	}
 }
 
 // BuildIDList 返回 path → GNU Build ID 的列表形态（按 path 升序，确定性输出），
@@ -412,4 +477,52 @@ func (t *userSymTable) BuildIDQuality() (quality string, reason string) {
 		return features.QualityUnsupported, "no .note.gnu.build-id in mapped ELFs"
 	}
 	return features.QualityValid, ""
+}
+
+// DebuginfoSources 返回 path → 外部 debuginfo 来源的列表形态（按 path 升序），
+// 供 profile.artifact / profile.pprof 的 debuginfo_sources 字段上报：命中过
+// 的文件才有条目，缺席即事实（未命中 / 无需查询）。
+func (t *userSymTable) DebuginfoSources() []map[string]any {
+	out := make([]map[string]any, 0)
+	if t == nil || len(t.debuginfoSources) == 0 {
+		return out
+	}
+	paths := make([]string, 0, len(t.debuginfoSources))
+	for p := range t.debuginfoSources {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		out = append(out, map[string]any{
+			"path":     p,
+			"build_id": t.buildIDs[p],
+			"source":   t.debuginfoSources[p],
+		})
+	}
+	return out
+}
+
+// DebuginfoQuality 是 Build ID → debuginfo 符号源维度的质量标注
+// （epic#15 验收②：降级必须如实标注，绝不静默）：
+//   - 表都没建起来（全机采样 / maps 读不到）→ unsupported + 该原因；
+//   - 没有「带 Build ID 但本进程无符号」的文件需要外部符号源 → valid
+//     （无需查询；无 Build ID 的 strip 文件由 build_id_quality 单独标注）；
+//   - 需要查询的文件全部从 debuginfo 解析出符号 → valid；
+//   - 有未命中的 → unsupported + 原因（本地未找到 / debuginfod 关闭或失败，
+//     附最近一次未命中详情与 debuginfod 是否开启）。
+func (t *userSymTable) DebuginfoQuality() (quality string, reason string) {
+	if t == nil {
+		return features.QualityUnsupported, "user mappings not loaded (whole-machine sampling or /proc/<pid>/maps unreadable)"
+	}
+	o := t.debuginfo
+	if o.needed == 0 || o.misses == 0 {
+		return features.QualityValid, ""
+	}
+	diState := "disabled"
+	if o.debuginfodEnabled {
+		diState = "enabled"
+	}
+	return features.QualityUnsupported, fmt.Sprintf(
+		"%d/%d stripped files unresolved by debuginfo (%d resolved; last miss: %s; debuginfod %s)",
+		o.misses, o.needed, o.resolved, o.lastMiss, diState)
 }

@@ -157,11 +157,11 @@ func TestLoadUserSymTableMapsUnreadable(t *testing.T) {
 	readProcMaps = func(pid int) ([]byte, error) {
 		return nil, fmt.Errorf("permission denied")
 	}
-	if tbl, err := loadUserSymTable(4242); err == nil || tbl != nil {
+	if tbl, err := loadUserSymTable(4242, debuginfoOptions{}); err == nil || tbl != nil {
 		t.Fatalf("maps 不可读应返回错误与 nil 表: tbl=%v err=%v", tbl, err)
 	}
 	// 非法 pid 直接拒绝，不发起 IO。
-	if _, err := loadUserSymTable(-1); err == nil {
+	if _, err := loadUserSymTable(-1, debuginfoOptions{}); err == nil {
 		t.Fatal("pid<0 应报错")
 	}
 }
@@ -172,7 +172,7 @@ func TestLoadUserSymTableNoExecutableMapping(t *testing.T) {
 	readProcMaps = func(pid int) ([]byte, error) {
 		return []byte("7ffd00000000-7ffd00021000 rw-p 00000000 00:00 0 [stack]\n"), nil
 	}
-	if _, err := loadUserSymTable(1); err == nil {
+	if _, err := loadUserSymTable(1, debuginfoOptions{}); err == nil {
 		t.Fatal("无可执行文件映射应报错")
 	}
 }
@@ -185,7 +185,7 @@ func TestELFUnreadableFallsBack(t *testing.T) {
 		return []byte("00400000-00452000 r-xp 00000000 00:00 1 /nonexistent/binary\n"), nil
 	}
 	openELF = func(name string) (*elf.File, error) { return nil, fmt.Errorf("EACCES") }
-	if tbl, err := loadUserSymTable(1); err == nil || tbl != nil {
+	if tbl, err := loadUserSymTable(1, debuginfoOptions{}); err == nil || tbl != nil {
 		t.Fatalf("ELF 不可读应回退: tbl=%v err=%v", tbl, err)
 	}
 }
@@ -458,7 +458,7 @@ func TestLoadUserSymTableFixture(t *testing.T) {
 	defer func() { readProcMaps = orig }()
 	readProcMaps = func(pid int) ([]byte, error) { return []byte(line), nil }
 
-	tbl, err := loadUserSymTable(1)
+	tbl, err := loadUserSymTable(1, debuginfoOptions{})
 	if err != nil {
 		t.Fatalf("loadUserSymTable: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestLoadUserSymTableStrippedBuildID(t *testing.T) {
 	defer func() { readProcMaps = orig }()
 	readProcMaps = func(pid int) ([]byte, error) { return []byte(line), nil }
 
-	tbl, err := loadUserSymTable(1)
+	tbl, err := loadUserSymTable(1, debuginfoOptions{})
 	if err != nil {
 		t.Fatalf("只剩 Build ID 的二进制也应建表: %v", err)
 	}

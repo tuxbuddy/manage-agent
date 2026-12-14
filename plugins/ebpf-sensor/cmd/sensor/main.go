@@ -87,6 +87,9 @@ func main() {
 	profileDuration := flag.Duration("profile-duration", 60*time.Second, "On-CPU 采样时长（硬上限 300s，到期自动卸载）")
 	profilePID := flag.Int("profile-pid", -1, "On-CPU 采样目标 PID（-1 = 全机；与 -profile-cgroup 互斥）")
 	profileCgroup := flag.String("profile-cgroup", "", "On-CPU 采样目标 cgroup 目录（cgroup v2 绝对路径或相对 /sys/fs/cgroup 的子路径；与 -profile-pid 互斥）")
+	profileDebugDirs := flag.String("profile-debug-dirs", "/usr/lib/debug", "Build ID → 本地 debuginfo 搜索根（逗号分隔；.build-id/xx/yyyy.debug 布局，profile 探针 strip 符号化，epic#15 验收②）")
+	profileDebuginfod := flag.Bool("profile-debuginfod", false, "显式开启 debuginfod 拉取符号（默认关闭：离线环境零外呼；单次请求 5s 超时有界）")
+	profileDebuginfodURL := flag.String("profile-debuginfod-url", "https://debuginfod.elfutils.org", "debuginfod 服务基址（-profile-debuginfod 开启时生效，可指内网镜像）")
 	policyFile := flag.String("policy-file", "", "节点本地策略 YAML（#29）；指定后 -probe 启动前执行 CheckAction(\"diagnosis.probe\")，拒绝时记录 DENIED_BY_LOCAL_POLICY 审计并以退出码 3 拒绝")
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
 	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
@@ -123,18 +126,21 @@ func main() {
 		runDoctor(*detectTimeout)
 	case *probeList != "":
 		exitCode = runProbes(probeOptions{
-			list:            *probeList,
-			interval:        *interval,
-			slowIO:          *slowIO,
-			slowFsync:       *slowFsync,
-			ttl:             *ttl,
-			mapBudget:       *mapBudget,
-			offcpuThreshold: *offcpuThreshold,
-			profileDuration: *profileDuration,
-			profileFreq:     *profileFreq,
-			profilePID:      *profilePID,
-			profileCgroup:   *profileCgroup,
-			policyFile:      *policyFile,
+			list:                 *probeList,
+			interval:             *interval,
+			slowIO:               *slowIO,
+			slowFsync:            *slowFsync,
+			ttl:                  *ttl,
+			mapBudget:            *mapBudget,
+			offcpuThreshold:      *offcpuThreshold,
+			profileDuration:      *profileDuration,
+			profileFreq:          *profileFreq,
+			profilePID:           *profilePID,
+			profileCgroup:        *profileCgroup,
+			profileDebugDirs:     *profileDebugDirs,
+			profileDebuginfod:    *profileDebuginfod,
+			profileDebuginfodURL: *profileDebuginfodURL,
+			policyFile:           *policyFile,
 		})
 	default:
 		fmt.Fprintln(os.Stderr, "未选择模式：使用 -doctor 查看能力报告，或 -probe <列表> 常驻运行探针")
@@ -216,7 +222,12 @@ type probeOptions struct {
 	profileFreq     int
 	profilePID      int
 	profileCgroup   string
-	policyFile      string
+	// Build ID → debuginfo 符号源（epic#15 验收②）：本地搜索根逗号分隔、
+	// debuginfod 显式开启 + 基址；默认离线安全（零外呼）。
+	profileDebugDirs     string
+	profileDebuginfod    bool
+	profileDebuginfodURL string
+	policyFile           string
 }
 
 // runProbes 按能力探测结果启动所选探针，阻塞至信号或 TTL 到期。
@@ -242,6 +253,11 @@ func runProbes(opts probeOptions) int {
 		fmt.Fprintln(os.Stderr, "-profile-pid 与 -profile-cgroup 互斥（perf 事件无法同时按任务与 cgroup 过滤）")
 		return 2
 	}
+
+	// epic#15 验收②：Build ID → debuginfo 符号源配置（默认离线安全——
+	// 本地 /usr/lib/debug 搜索、debuginfod 关闭零外呼）。
+	profile.SetDebuginfoOptions(splitComma(opts.profileDebugDirs),
+		opts.profileDebuginfod, opts.profileDebuginfodURL, 0)
 
 	det := features.NewDetector()
 	ctx, cancel := signalContext()
@@ -424,6 +440,17 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// splitComma 拆分逗号分隔列表（去空白、丢空项；空输入返回 nil → 走默认值）。
+func splitComma(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // newCRIResolver 构建容器元数据富化器（#15）：检测本地 CRI socket，
