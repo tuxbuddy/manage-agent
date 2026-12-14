@@ -310,14 +310,15 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 			truncatedLines++
 		}
 	}
+	// #62：GNU Build ID 的索引与质量标注（缺失显式 unsupported，不静默）。
+	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
 	_ = p.em.EmitSensorRecord("profile.artifact", map[string]any{
 		"probe":        Name,
 		"agent_id":     p.agentID,
 		"artifact_ref": fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
 		"kind":         "on-cpu",
 		"freq_hz":      p.freq,
-		"duration_s":   p.duration.Seconds(),
-		// 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
+		"duration_s":   p.duration.Seconds(),		// 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
 		"actual_duration_s": actual.Seconds(),
 		"pid":               p.pid,
 		"cgroup":            p.cgroup,
@@ -327,6 +328,10 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 		"folded_lines":      len(lines),
 		"truncated_lines":   truncatedLines,
 		"symbolization":     p.usersyms.symbolizationLabel(),
+		// #62：GNU Build ID 索引与质量标注（strip 二进制据此关联符号源）。
+		"build_ids":         p.usersyms.BuildIDList(),
+		"build_id_quality":  buildIDQuality,
+		"build_id_reason":   buildIDReason,
 		"bytes":             buf.Len(),
 		"folded":            buf.String(),
 	})
@@ -345,12 +350,23 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		}
 		capped[line] = folded[line]
 	}
+	// #62：Build ID 一并进 comment（pprof 消费方据此关联符号源）与记录字段。
+	buildIDs := p.usersyms.BuildIDList()
+	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
+	comment := "ebpf-sensor profile_oncpu; symbolization: " + p.usersyms.symbolizationLabel()
+	if len(buildIDs) > 0 {
+		ids := make([]string, 0, len(buildIDs))
+		for _, e := range buildIDs {
+			ids = append(ids, fmt.Sprintf("%s=%v", e["path"], e["build_id"]))
+		}
+		comment += "; build_ids: " + strings.Join(ids, ",")
+	}
 	raw, err := encodePprof(capped, pprofMeta{
 		Freq:          p.freq,
 		TimeNanos:     begin.UnixNano(),
 		DurationNanos: actual.Nanoseconds(),
 		SampleCap:     foldedMaxLines,
-		Comment:       "ebpf-sensor profile_oncpu; symbolization: " + p.usersyms.symbolizationLabel(),
+		Comment:       comment,
 	})
 	if err != nil {
 		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
@@ -390,6 +406,9 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		"stacks":            len(capped),
 		"truncated_stacks":  len(lines) - len(capped),
 		"symbolization":     p.usersyms.symbolizationLabel(),
+		"build_ids":         buildIDs,
+		"build_id_quality":  buildIDQuality,
+		"build_id_reason":   buildIDReason,
 		"pprof":             base64.StdEncoding.EncodeToString(gz.Bytes()),
 	})
 }

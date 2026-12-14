@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 )
 
@@ -205,13 +207,29 @@ func TestReadProcMapsSelf(t *testing.T) {
 
 // ---- 真实 ELF 解析（自带 fixture，不依赖宿主机二进制格式） ----
 
+// elfFixture 是 writeELFFixtureOpts 的选项（#62 Build ID 用例复用同一套
+// fixture 构造）：
+//   - buildID 非 nil → 追加 GNU Build ID note；
+//   - strip          → 省略 .symtab/.strtab（模拟 strip 后只剩 Build ID 的二进制）；
+//   - noteSegment    → note 走 PT_NOTE 程序头而非 .note.gnu.build-id 节
+//     （模拟节头被剥离的形态，覆盖 elfBuildID 的段扫描回退路径）。
+type elfFixture struct {
+	buildID     []byte
+	strip       bool
+	noteSegment bool
+}
+
 // writeELFFixture 生成一个最小但完全合法的 ELF64：1 个 PT_LOAD + .symtab/.strtab。
 // go test 链接的测试二进制带 -s（无 .symtab），宿主平台又各不相同（macOS 是
 // Mach-O），因此用 fixture 才能在任何平台稳定验证 ELF 解析与 vaddr→文件偏移换算。
 //
-// 布局：Ehdr(64) Phdr(56) … .text@0x200(0x100) .symtab .strtab .shstrtab Shdrs
+// 布局：Ehdr(64) Phdr(56) … .text@0x200(0x100) [.symtab .strtab] [note] .shstrtab Shdrs
 // PT_LOAD: p_offset=0x200, p_vaddr=0x400000 ⇒ 文件偏移 = vaddr - 0x400000 + 0x200。
 func writeELFFixture(t *testing.T) string {
+	return writeELFFixtureOpts(t, elfFixture{})
+}
+
+func writeELFFixtureOpts(t *testing.T, opt elfFixture) string {
 	t.Helper()
 
 	const (
@@ -219,11 +237,30 @@ func writeELFFixture(t *testing.T) string {
 		textOff   = 0x200
 		textSize  = 0x100
 		textVaddr = 0x400000
-		shnum     = 5
 		shentsize = 64
 	)
+	if opt.noteSegment && opt.buildID == nil {
+		t.Fatal("noteSegment 需要同时给出 buildID")
+	}
 	strtab := []byte("\x00foo\x00bar\x00baz\x00qux\x00")
-	shstrtab := []byte("\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00")
+
+	// 节名表按需组装（顺序即节头表顺序，0 号恒为 NULL）。
+	noteInSection := opt.buildID != nil && !opt.noteSegment
+	names := []string{".text"}
+	if !opt.strip {
+		names = append(names, ".symtab", ".strtab")
+	}
+	if noteInSection {
+		names = append(names, ".note.gnu.build-id")
+	}
+	names = append(names, ".shstrtab")
+	shstrtab := []byte{0}
+	for _, n := range names {
+		shstrtab = append(shstrtab, n...)
+		shstrtab = append(shstrtab, 0)
+	}
+	shnum := uint16(len(names) + 1)
+	shstrndx := uint16(len(names)) // .shstrtab 恒为最后一个节
 
 	// 符号（index 0 必须是全零 null 符号）。
 	type sym struct {
@@ -253,12 +290,31 @@ func writeELFFixture(t *testing.T) string {
 		return 0
 	}
 
-	symtabOff := textOff + textSize
-	strtabOff := symtabOff + 24*len(syms)
-	shstrtabOff := strtabOff + len(strtab)
-	shoff := (shstrtabOff + len(shstrtab) + 7) &^ 7
+	// 顺序布局：.text → [.symtab .strtab] → [note] → .shstrtab → Shdrs（8 对齐）。
+	noteLen := 0
+	if opt.buildID != nil {
+		noteLen = 16 + len(opt.buildID) // note 头 12 + name "GNU\0" 4 + desc
+	}
+	cursor := textOff + textSize
+	symtabOff := cursor
+	if !opt.strip {
+		cursor += 24 * len(syms)
+	}
+	strtabOff := cursor
+	if !opt.strip {
+		cursor += len(strtab)
+	}
+	noteOff := cursor
+	cursor += noteLen
+	shstrtabOff := cursor
+	cursor += len(shstrtab)
+	shoff := (cursor + 7) &^ 7
 
-	buf := make([]byte, shoff+shnum*shentsize)
+	phnum := 1
+	if opt.noteSegment {
+		phnum = 2
+	}
+	buf := make([]byte, shoff+int(shnum)*shentsize)
 	bo := binary.LittleEndian
 
 	// ELF 头。
@@ -270,10 +326,10 @@ func writeELFFixture(t *testing.T) string {
 	bo.PutUint64(buf[40:48], uint64(shoff)) // e_shoff
 	bo.PutUint16(buf[52:54], 64)            // e_ehsize
 	bo.PutUint16(buf[54:56], 56)            // e_phentsize
-	bo.PutUint16(buf[56:58], 1)             // e_phnum
+	bo.PutUint16(buf[56:58], uint16(phnum)) // e_phnum
 	bo.PutUint16(buf[58:60], shentsize)     // e_shentsize
 	bo.PutUint16(buf[60:62], shnum)         // e_shnum
-	bo.PutUint16(buf[62:64], 4)             // e_shstrndx
+	bo.PutUint16(buf[62:64], shstrndx)      // e_shstrndx
 
 	// PT_LOAD。
 	ph := buf[phoff : phoff+56]
@@ -286,22 +342,47 @@ func writeELFFixture(t *testing.T) string {
 	bo.PutUint64(ph[40:48], textSize)  // p_memsz
 	bo.PutUint64(ph[48:56], 0x1000)    // p_align
 
-	// .symtab。
-	for i, s := range syms {
-		e := buf[symtabOff+i*24 : symtabOff+(i+1)*24]
-		if s.name != "" {
-			bo.PutUint32(e[0:4], nameOff(strtab, s.name))
-			e[4] = (1 << 4) | 2     // STB_GLOBAL | STT_FUNC
-			bo.PutUint16(e[6:8], 1) // shndx = .text
-		}
-		bo.PutUint64(e[8:16], s.value)
-		bo.PutUint64(e[16:24], s.size)
+	// PT_NOTE（noteSegment 形态：节头剥离时 elfBuildID 走段扫描回退）。
+	if opt.noteSegment {
+		pn := buf[phoff+56 : phoff+112]
+		bo.PutUint32(pn[0:4], 4) // p_type = PT_NOTE
+		bo.PutUint32(pn[4:8], 4) // p_flags = PF_R
+		bo.PutUint64(pn[8:16], uint64(noteOff))
+		bo.PutUint64(pn[32:40], uint64(noteLen))
+		bo.PutUint64(pn[40:48], uint64(noteLen))
+		bo.PutUint64(pn[48:56], 4)
 	}
-	copy(buf[strtabOff:], strtab)
+
+	// .symtab / .strtab（strip 形态不写）。
+	if !opt.strip {
+		for i, s := range syms {
+			e := buf[symtabOff+i*24 : symtabOff+(i+1)*24]
+			if s.name != "" {
+				bo.PutUint32(e[0:4], nameOff(strtab, s.name))
+				e[4] = (1 << 4) | 2     // STB_GLOBAL | STT_FUNC
+				bo.PutUint16(e[6:8], 1) // shndx = .text
+			}
+			bo.PutUint64(e[8:16], s.value)
+			bo.PutUint64(e[16:24], s.size)
+		}
+		copy(buf[strtabOff:], strtab)
+	}
 	copy(buf[shstrtabOff:], shstrtab)
 
-	// 节头：0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=.shstrtab。
-	shdr := func(idx int, name string, typ uint32, flags uint64, addr, off, size uint64,
+	// GNU Build ID note（节形态写进 .note.gnu.build-id，段形态只落字节供
+	// PT_NOTE 程序头引用——两条路径共用同一段 note 数据）。
+	if opt.buildID != nil {
+		nb := buf[noteOff : noteOff+noteLen]
+		bo.PutUint32(nb[0:4], 4)                        // namesz（"GNU\0"）
+		bo.PutUint32(nb[4:8], uint32(len(opt.buildID))) // descsz
+		bo.PutUint32(nb[8:12], ntGNUBuildID)            // type = NT_GNU_BUILD_ID
+		copy(nb[12:16], "GNU\x00")
+		copy(nb[16:], opt.buildID)
+	}
+
+	// 节头：0=NULL，其余按 names 顺序（.text [.symtab .strtab] [note] .shstrtab）。
+	idx := 1
+	shdr := func(name string, typ uint32, flags uint64, addr, off, size uint64,
 		link, info uint32, align, entsize uint64) {
 		e := buf[shoff+idx*shentsize : shoff+(idx+1)*shentsize]
 		bo.PutUint32(e[0:4], nameOff(shstrtab, name))
@@ -314,11 +395,21 @@ func writeELFFixture(t *testing.T) string {
 		bo.PutUint32(e[44:48], info)
 		bo.PutUint64(e[48:56], align)
 		bo.PutUint64(e[56:64], entsize)
+		idx++
 	}
-	shdr(1, ".text", 1 /*SHT_PROGBITS*/, 6 /*ALLOC|EXEC*/, textVaddr, textOff, textSize, 0, 0, 16, 0)
-	shdr(2, ".symtab", 2 /*SHT_SYMTAB*/, 0, 0, uint64(symtabOff), uint64(24*len(syms)), 3, 1, 8, 24)
-	shdr(3, ".strtab", 3 /*SHT_STRTAB*/, 0, 0, uint64(strtabOff), uint64(len(strtab)), 0, 0, 1, 0)
-	shdr(4, ".shstrtab", 3 /*SHT_STRTAB*/, 0, 0, uint64(shstrtabOff), uint64(len(shstrtab)), 0, 0, 1, 0)
+	shdr(".text", 1 /*SHT_PROGBITS*/, 6 /*ALLOC|EXEC*/, textVaddr, textOff, textSize, 0, 0, 16, 0)
+	if !opt.strip {
+		// .symtab 的 sh_link 指向 .strtab（本布局恒为 3 号节）。
+		shdr(".symtab", 2 /*SHT_SYMTAB*/, 0, 0, uint64(symtabOff), uint64(24*len(syms)), 3, 1, 8, 24)
+		shdr(".strtab", 3 /*SHT_STRTAB*/, 0, 0, uint64(strtabOff), uint64(len(strtab)), 0, 0, 1, 0)
+	}
+	if noteInSection {
+		shdr(".note.gnu.build-id", 7 /*SHT_NOTE*/, 0, 0, uint64(noteOff), uint64(noteLen), 0, 0, 4, 0)
+	}
+	shdr(".shstrtab", 3 /*SHT_STRTAB*/, 0, 0, uint64(shstrtabOff), uint64(len(shstrtab)), 0, 0, 1, 0)
+	if idx != int(shnum) {
+		t.Fatalf("节头数不一致: 写了 %d, 声明 %d", idx-1, shnum-1)
+	}
 
 	path := filepath.Join(t.TempDir(), "fixture.so")
 	if err := os.WriteFile(path, buf, 0o600); err != nil {
@@ -395,5 +486,167 @@ func TestLoadUserSymTableFixture(t *testing.T) {
 	}
 	if got := tbl.symbolizationLabel(); got != "kernel=kallsyms, user=elf-symtab" {
 		t.Fatalf("label = %q", got)
+	}
+}
+
+// ---- GNU Build ID（#62） ----
+
+// fixtureBuildID 是 20 字节样例 Build ID（GNU 惯例 sha1 长度）。
+func fixtureBuildID() []byte {
+	b := make([]byte, 20)
+	for i := range b {
+		b[i] = byte(i + 1)
+	}
+	return b
+}
+
+// fixtureBuildIDHex 是 fixtureBuildID 的十六进制形态。
+const fixtureBuildIDHex = "0102030405060708090a0b0c0d0e0f1011121314"
+
+// noteBytes 手工拼一条 ELF note（4 字节对齐），覆盖 parseBuildIDNotes 的字节级解析。
+func noteBytes(bo binary.ByteOrder, typ uint32, name string, desc []byte) []byte {
+	nameb := append([]byte(name), 0)
+	var hdr [12]byte
+	bo.PutUint32(hdr[0:4], uint32(len(nameb)))
+	bo.PutUint32(hdr[4:8], uint32(len(desc)))
+	bo.PutUint32(hdr[8:12], typ)
+	buf := append([]byte{}, hdr[:]...)
+	buf = append(buf, nameb...)
+	for len(buf)%4 != 0 {
+		buf = append(buf, 0)
+	}
+	buf = append(buf, desc...)
+	for len(buf)%4 != 0 {
+		buf = append(buf, 0)
+	}
+	return buf
+}
+
+func TestParseBuildIDNotes(t *testing.T) {
+	le := binary.LittleEndian
+	id := fixtureBuildID()
+
+	data := noteBytes(le, ntGNUBuildID, "GNU", id)
+	if got, ok := parseBuildIDNotes(le, data); !ok || got != fixtureBuildIDHex {
+		t.Fatalf("parseBuildIDNotes = (%q, %v), want %q", got, ok, fixtureBuildIDHex)
+	}
+
+	// 大端 note：字节序跟随 ELF 头，不硬编码小端。
+	be := binary.BigEndian
+	if got, ok := parseBuildIDNotes(be, noteBytes(be, ntGNUBuildID, "GNU", id)); !ok || got != fixtureBuildIDHex {
+		t.Fatalf("大端解析 = (%q, %v), want %q", got, ok, fixtureBuildIDHex)
+	}
+
+	// 类型 / name 不对 → 不命中（绝不把别的 note 当 Build ID）。
+	if _, ok := parseBuildIDNotes(le, noteBytes(le, 1, "GNU", id)); ok {
+		t.Fatal("非 NT_GNU_BUILD_ID 不应命中")
+	}
+	if _, ok := parseBuildIDNotes(le, noteBytes(le, ntGNUBuildID, "FOO", id)); ok {
+		t.Fatal("非 GNU name 不应命中")
+	}
+
+	// 截断与损坏输入：不命中且不越界。
+	for _, bad := range [][]byte{
+		nil,
+		{1, 2, 3},
+		append([]byte{}, data[:len(data)-1]...), // desc 被截断
+	} {
+		if _, ok := parseBuildIDNotes(le, bad); ok {
+			t.Fatalf("损坏输入不应命中: %x", bad)
+		}
+	}
+	// 声称超长 namesz → 判失败而不是按声明长度越界读。
+	huge := []byte{0xff, 0xff, 0xff, 0x7f, 4, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0}
+	if _, ok := parseBuildIDNotes(le, huge); ok {
+		t.Fatal("越界 namesz 应判失败")
+	}
+}
+
+// TestELFBUILDIDSection 节形态：.note.gnu.build-id 直接解析出 hex。
+func TestELFBUILDIDSection(t *testing.T) {
+	path := writeELFFixtureOpts(t, elfFixture{buildID: fixtureBuildID()})
+	id, ok, err := elfBuildIDPath(path)
+	if err != nil {
+		t.Fatalf("elfBuildIDPath: %v", err)
+	}
+	if !ok || id != fixtureBuildIDHex {
+		t.Fatalf("节形态 Build ID = (%q, %v), want %q", id, ok, fixtureBuildIDHex)
+	}
+}
+
+// TestELFBUILDIDSegmentFallback 节头剥离形态：note 只在 PT_NOTE 段里，
+// elfBuildID 走段扫描回退仍要解析出来。
+func TestELFBUILDIDSegmentFallback(t *testing.T) {
+	path := writeELFFixtureOpts(t, elfFixture{buildID: fixtureBuildID(), noteSegment: true})
+	id, ok, err := elfBuildIDPath(path)
+	if err != nil {
+		t.Fatalf("elfBuildIDPath: %v", err)
+	}
+	if !ok || id != fixtureBuildIDHex {
+		t.Fatalf("PT_NOTE 回退 Build ID = (%q, %v), want %q", id, ok, fixtureBuildIDHex)
+	}
+}
+
+// TestELFBUILDIDMissing 没有 note 的 ELF → ok=false 且无错误
+// （缺 Build ID 不是 IO 错误，由 BuildIDQuality 显式标注）。
+func TestELFBUILDIDMissing(t *testing.T) {
+	path := writeELFFixture(t)
+	id, ok, err := elfBuildIDPath(path)
+	if err != nil {
+		t.Fatalf("elfBuildIDPath: %v", err)
+	}
+	if ok {
+		t.Fatalf("无 note 的 fixture 不应报 Build ID: %q", id)
+	}
+}
+
+// TestLoadUserSymTableStrippedBuildID #62 判据 2：strip 后只剩 Build ID 的
+// 二进制也要建表（build_ids 可关联符号源），符号解析逐帧回退十六进制、
+// symbolization 如实标 raw-address，绝不冒充 elf-symtab。
+func TestLoadUserSymTableStrippedBuildID(t *testing.T) {
+	path := writeELFFixtureOpts(t, elfFixture{buildID: fixtureBuildID(), strip: true})
+	const mapStart = 0x7f0000000000
+	line := fmt.Sprintf("%x-%x r-xp 00000200 00:00 0 %s\n", mapStart, mapStart+0x1000, path)
+
+	orig := readProcMaps
+	defer func() { readProcMaps = orig }()
+	readProcMaps = func(pid int) ([]byte, error) { return []byte(line), nil }
+
+	tbl, err := loadUserSymTable(1)
+	if err != nil {
+		t.Fatalf("只剩 Build ID 的二进制也应建表: %v", err)
+	}
+	ids := tbl.BuildIDList()
+	if len(ids) != 1 || ids[0]["path"] != path || ids[0]["build_id"] != fixtureBuildIDHex {
+		t.Fatalf("build_ids = %v", ids)
+	}
+	if q, reason := tbl.BuildIDQuality(); q != features.QualityValid || reason != "" {
+		t.Fatalf("BuildIDQuality = (%q, %q), want valid", q, reason)
+	}
+	if got := tbl.symbolizationLabel(); got != "kernel=kallsyms, user=raw-address" {
+		t.Fatalf("symbolization = %q（无符号不得标 elf-symtab）", got)
+	}
+	// 无符号表：PC 解析必须回退，绝不编造符号名。
+	if s, ok := tbl.Resolve(mapStart + 0x10); ok {
+		t.Fatalf("strip 后不应解析出符号: %q", s)
+	}
+}
+
+// TestBuildIDQualityUnsupported #62 判据 3：无 Build ID 显式 unsupported + 原因。
+func TestBuildIDQualityUnsupported(t *testing.T) {
+	var nilTbl *userSymTable
+	if q, reason := nilTbl.BuildIDQuality(); q != features.QualityUnsupported || reason == "" {
+		t.Fatalf("nil 表 = (%q, %q), want unsupported + 原因", q, reason)
+	}
+	if ids := nilTbl.BuildIDList(); len(ids) != 0 {
+		t.Fatalf("nil 表 build_ids 应为空: %v", ids)
+	}
+	// 有符号但没有 Build ID：同样 unsupported，原因指名 .note.gnu.build-id。
+	tbl := &userSymTable{files: map[string][]userSymbol{"/x": {{name: "f"}}}}
+	if q, reason := tbl.BuildIDQuality(); q != features.QualityUnsupported || !strings.Contains(reason, ".note.gnu.build-id") {
+		t.Fatalf("无 Build ID = (%q, %q)", q, reason)
+	}
+	if ids := tbl.BuildIDList(); len(ids) != 0 {
+		t.Fatalf("无 Build ID 时 build_ids 应为空: %v", ids)
 	}
 }
