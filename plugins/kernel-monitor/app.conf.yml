@@ -1,0 +1,48 @@
+# kernel-monitor 配置文件（内核压力面插件，manage-agent#70/#72）
+
+# 应用配置
+app:
+  # 采集间隔（秒）
+  tick_interval: 10
+  # 推送间隔（秒）
+  push_interval: 60
+  # 日志级别: debug, info, warn, error
+  log_level: "info"
+
+# 内核内存压力面（#70：vmstat/buddyinfo/memory.events）
+kernel:
+  vmstat:
+    # /proc/vmstat 采集间隔（秒）；<=0 关闭
+    interval: 10
+  buddyinfo:
+    # /proc/buddyinfo 采集间隔（秒）；<=0 关闭
+    interval: 30
+  memory_events:
+    # 根 cgroup memory.events 采集间隔（秒）；<=0 关闭
+    #（逐容器维度待 #69 归属引擎接入）
+    interval: 30
+
+# 内核网络压力面（#70：sockstat/netstat/tcp_memory）
+net:
+  sockstat:
+    # /proc/net/sockstat 采集间隔（秒）；<=0 关闭
+    interval: 10
+  netstat:
+    # /proc/net/netstat（Tcp/TcpExt 核心段）采集间隔（秒）；<=0 关闭
+    interval: 30
+  tcp_memory:
+    # TCP 内存水位采集间隔（秒）；<=0 关闭
+    interval: 10
+
+# 字段 include/exclude 过滤（#76），缺省时各采集器用代码内默认白名单精简集。
+# key = 采集器名（vmstat / memory_events / sockstat / netstat）；
+# 匹配的是源文件里的字段名（vmstat: nr_free_pages；netstat: ActiveOpens；
+# sockstat: tcp.mem 形态 <proto>.<field> 小写）。
+# included 配置后**覆盖**默认白名单（全集显式开：included: [".*"]）；
+# excluded 命中即拒绝（优先于 included）；坏正则 fail-open（仅打日志）。
+# filters:
+#   vmstat:
+#     included: ["^nr_free_pages$", "^pgfault$", "^pgmajfault$"]  # 精简到最小集
+#     excluded: ["^pgscan_"]                                      # 或在默认集上再裁
+#   netstat:
+#     excluded: ["^PruneCalled$", "^OfoPruned$"]

@@ -1,0 +1,157 @@
+package collector
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/task"
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/config"
+	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+)
+
+// fakeTask 是可注入 Manager 的假采集任务。
+type fakeTask struct {
+	task.BaseTask
+	metrics []*agent.Metric
+	err     error
+}
+
+func (f *fakeTask) DoCollect(time.Time) ([]*agent.Metric, error) { return f.metrics, f.err }
+
+func makeCfg() *config.AppConfig { return &config.AppConfig{} }
+
+func TestNewManager_AllDisabled(t *testing.T) {
+	mgr := NewManager(makeCfg())
+	if len(mgr.Tasks) != 0 {
+		t.Errorf("expected 0 tasks with zero intervals, got %d", len(mgr.Tasks))
+	}
+}
+
+func TestNewManager_AllEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Kernel.Vmstat.Interval = 10
+	cfg.Kernel.Buddyinfo.Interval = 30
+	cfg.Kernel.MemoryEvents.Interval = 30
+	cfg.Net.Sockstat.Interval = 10
+	cfg.Net.Netstat.Interval = 30
+	cfg.Net.TcpMemory.Interval = 10
+
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 6 {
+		t.Fatalf("expected 6 tasks, got %d", len(mgr.Tasks))
+	}
+	names := map[string]bool{}
+	for _, tk := range mgr.Tasks {
+		names[tk.GetName()] = true
+	}
+	for _, want := range []string{
+		"vmstat", "buddyinfo", "memory_events",
+		"sockstat", "netstat", "tcp_memory",
+	} {
+		if !names[want] {
+			t.Errorf("missing task %q", want)
+		}
+	}
+}
+
+func TestNewManager_SelectiveEnable(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Kernel.Vmstat.Interval = 10
+	cfg.Kernel.MemoryEvents.Interval = 30
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 2 {
+		t.Errorf("expected 2 tasks, got %d", len(mgr.Tasks))
+	}
+}
+
+// TestManager_Collect_SuccessSelfObs 成功路径：duration + success=1，无 error。
+func TestManager_Collect_SuccessSelfObs(t *testing.T) {
+	ft := &fakeTask{
+		BaseTask: task.BaseTask{Name: "vmstat", Interval: 1},
+		metrics:  []*agent.Metric{{Name: "kernel_monitor.vmstat.nr_free_pages"}},
+	}
+	mgr := &Manager{cfg: makeCfg(), Tasks: []task.ITask{ft}}
+
+	got := selfObsByName(t, mgr.Collect(), "vmstat")
+	if d, ok := got[MetricCollectorDuration]; !ok || d.NumValue == nil || *d.NumValue < 0 {
+		t.Errorf("duration missing/negative: %+v", d)
+	}
+	if s, ok := got[MetricCollectorSuccess]; !ok || s.NumValue == nil || *s.NumValue != 1 {
+		t.Errorf("success should be 1: %+v", s)
+	}
+	if _, ok := got[MetricCollectorError]; ok {
+		t.Errorf("no error sample expected on success")
+	}
+}
+
+// TestManager_Collect_FailureSelfObs 失败路径（如数据源缺失 unsupported）：
+// success=0 + error 文本 + duration 仍在。
+func TestManager_Collect_FailureSelfObs(t *testing.T) {
+	ft := &fakeTask{
+		BaseTask: task.BaseTask{Name: "io_control", Interval: 1},
+		err:      fmt.Errorf("io unsupported: no cgroup io controller files"),
+	}
+	mgr := &Manager{cfg: makeCfg(), Tasks: []task.ITask{ft}}
+
+	got := selfObsByName(t, mgr.Collect(), "io_control")
+	if s, ok := got[MetricCollectorSuccess]; !ok || *s.NumValue != 0 {
+		t.Errorf("success should be 0: %+v", s)
+	}
+	em, ok := got[MetricCollectorError]
+	if !ok || em.StrValue == nil || !strings.Contains(*em.StrValue, "unsupported") {
+		t.Errorf("error sample should carry unsupported text: %+v", em)
+	}
+	if _, ok := got[MetricCollectorDuration]; !ok {
+		t.Errorf("duration should be recorded on failure")
+	}
+}
+
+// TestManager_Collect_TaskFailureIsolated 单任务失败不影响其他任务的产出。
+func TestManager_Collect_TaskFailureIsolated(t *testing.T) {
+	bad := &fakeTask{
+		BaseTask: task.BaseTask{Name: "memory_events", Interval: 1},
+		err:      fmt.Errorf("unsupported"),
+	}
+	good := &fakeTask{
+		BaseTask: task.BaseTask{Name: "sockstat", Interval: 1},
+		metrics:  []*agent.Metric{{Name: "kernel_monitor.sockstat.tcp.inuse"}},
+	}
+	mgr := &Manager{cfg: makeCfg(), Tasks: []task.ITask{bad, good}}
+
+	got := mgr.Collect()
+	var goodOK, badSeen bool
+	for _, m := range got {
+		switch m.Name {
+		case "kernel_monitor.sockstat.tcp.inuse":
+			goodOK = true
+		case MetricCollectorSuccess:
+			if m.Tags["collector"] == "memory_events" && *m.NumValue == 0 {
+				badSeen = true
+			}
+		}
+	}
+	if !goodOK {
+		t.Errorf("good task output missing")
+	}
+	if !badSeen {
+		t.Errorf("bad task failure not visible in self-obs")
+	}
+}
+
+// selfObsByName 把自观测样本按指标名归拢并校验 collector 标签。
+func selfObsByName(t *testing.T, metrics []*agent.Metric, collector string) map[string]*agent.Metric {
+	t.Helper()
+	got := map[string]*agent.Metric{}
+	for _, m := range metrics {
+		switch m.Name {
+		case MetricCollectorDuration, MetricCollectorSuccess, MetricCollectorError:
+			if m.Tags["collector"] != collector {
+				t.Errorf("%s collector tag = %q, want %q", m.Name, m.Tags["collector"], collector)
+			}
+			got[m.Name] = m
+		}
+	}
+	return got
+}

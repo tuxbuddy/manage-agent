@@ -32,6 +32,7 @@ build:
 	CGO_ENABLED=1 go build -trimpath $(AGENT_TAGS) -ldflags "$(LDFLAGS) $(AGENT_LDFLAGS)" -o $(BINDIR)/$(BIN) ./cmd/$(BIN)
 	$(PLUGIN_CGO) ./plugins/os-monitor/build.sh
 	$(PLUGIN_CGO) ./plugins/sysinfo-collector/build.sh
+	$(PLUGIN_CGO) ./plugins/kernel-monitor/build.sh
 
 test:
 	go test ./... -short
