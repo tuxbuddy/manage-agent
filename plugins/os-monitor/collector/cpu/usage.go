@@ -56,8 +56,9 @@ func (u *UsageTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 	}()
 
 	if u.lastStats == nil {
-		// 第一次运行，只记录当前状态
-		return nil, fmt.Errorf("first run, skip")
+		// 第一次运行只建基线、不产出样本：不算采集失败
+		//（#75 自观测口径：success=1、零样本，避免每次重启都误报失败）
+		return nil, nil
 	}
 
 	// 计算时间差
@@ -65,43 +66,54 @@ func (u *UsageTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		return nil, fmt.Errorf("invalid time duration")
 	}
 
-	// safeDiff 计算两个 uint64 计数器的差值，处理计数器回绕/重置（current < last）的情况，
-	// 避免无符号减法下溢产生巨大错误值。
-	safeDiff := func(cur, last uint64) uint64 {
-		if cur < last {
-			return 0
-		}
-		return cur - last
+	return UsageMetrics(u.lastStats, currentStats, uint64(ts.UnixNano()))
+}
+
+// safeDiff 计算两个 uint64 计数器的差值，处理计数器回绕/重置（current < last）的情况，
+// 避免无符号减法下溢产生巨大错误值。
+func safeDiff(cur, last uint64) uint64 {
+	if cur < last {
+		return 0
+	}
+	return cur - last
+}
+
+// UsageMetrics 基于两次 /proc/stat 采样计算 CPU 使用率指标。
+// 抽成纯函数：便于字典对账（manage-agent#76 采集面指标字典）与夹具化单测，
+// 不依赖 /proc 读取。prev 为 nil 时返回错误（基线由 DoCollect 维护）。
+func UsageMetrics(prev, current *CpuStats, tsNs uint64) ([]*agent.Metric, error) {
+	if prev == nil || current == nil {
+		return nil, fmt.Errorf("missing cpu stats baseline")
 	}
 
 	// 计算总CPU时间差（基于 safeDiff 求和，避免 uint64 下溢）
-	totalDiff := safeDiff(currentStats.User, u.lastStats.User) +
-		safeDiff(currentStats.Nice, u.lastStats.Nice) +
-		safeDiff(currentStats.System, u.lastStats.System) +
-		safeDiff(currentStats.Idle, u.lastStats.Idle) +
-		safeDiff(currentStats.IOWait, u.lastStats.IOWait) +
-		safeDiff(currentStats.IRQ, u.lastStats.IRQ) +
-		safeDiff(currentStats.SoftIRQ, u.lastStats.SoftIRQ) +
-		safeDiff(currentStats.Steal, u.lastStats.Steal) +
-		safeDiff(currentStats.Guest, u.lastStats.Guest) +
-		safeDiff(currentStats.GuestNice, u.lastStats.GuestNice)
+	totalDiff := safeDiff(current.User, prev.User) +
+		safeDiff(current.Nice, prev.Nice) +
+		safeDiff(current.System, prev.System) +
+		safeDiff(current.Idle, prev.Idle) +
+		safeDiff(current.IOWait, prev.IOWait) +
+		safeDiff(current.IRQ, prev.IRQ) +
+		safeDiff(current.SoftIRQ, prev.SoftIRQ) +
+		safeDiff(current.Steal, prev.Steal) +
+		safeDiff(current.Guest, prev.Guest) +
+		safeDiff(current.GuestNice, prev.GuestNice)
 
 	if totalDiff == 0 {
-		// 即使无有效差值也要更新基线，避免一直卡在旧数据
+		// 无有效差值（如计数器回绕后仍同值）：调用方保持基线更新，避免卡在旧数据
 		return nil, fmt.Errorf("invalid cpu time difference")
 	}
 
 	// 计算各种使用率差值（使用 safeDiff 防止 uint64 下溢）
-	userDiff := safeDiff(currentStats.User, u.lastStats.User)
-	niceDiff := safeDiff(currentStats.Nice, u.lastStats.Nice)
-	systemDiff := safeDiff(currentStats.System, u.lastStats.System)
-	idleDiff := safeDiff(currentStats.Idle, u.lastStats.Idle)
-	iowaitDiff := safeDiff(currentStats.IOWait, u.lastStats.IOWait)
-	irqDiff := safeDiff(currentStats.IRQ, u.lastStats.IRQ)
-	softirqDiff := safeDiff(currentStats.SoftIRQ, u.lastStats.SoftIRQ)
-	stealDiff := safeDiff(currentStats.Steal, u.lastStats.Steal)
-	guestDiff := safeDiff(currentStats.Guest, u.lastStats.Guest)
-	guestNiceDiff := safeDiff(currentStats.GuestNice, u.lastStats.GuestNice)
+	userDiff := safeDiff(current.User, prev.User)
+	niceDiff := safeDiff(current.Nice, prev.Nice)
+	systemDiff := safeDiff(current.System, prev.System)
+	idleDiff := safeDiff(current.Idle, prev.Idle)
+	iowaitDiff := safeDiff(current.IOWait, prev.IOWait)
+	irqDiff := safeDiff(current.IRQ, prev.IRQ)
+	softirqDiff := safeDiff(current.SoftIRQ, prev.SoftIRQ)
+	stealDiff := safeDiff(current.Steal, prev.Steal)
+	guestDiff := safeDiff(current.Guest, prev.Guest)
+	guestNiceDiff := safeDiff(current.GuestNice, prev.GuestNice)
 
 	// 计算各种使用率百分比
 	userUsage := float64(userDiff) / float64(totalDiff) * 100.0
@@ -122,8 +134,6 @@ func (u *UsageTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 	} else if totalUsage > 100 {
 		totalUsage = 100
 	}
-
-	tsNs := uint64(ts.UnixNano())
 	metrics := []*agent.Metric{
 		{
 			Name:     "cpu_usage",
@@ -152,7 +162,12 @@ func (u *UsageTask) getCpuStats() (*CpuStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseCpuStats(content)
+}
 
+// ParseCpuStats 从 /proc/stat 文本解析 aggregate CPU 行（"cpu  ..."）。
+// 纯函数：便于夹具化单测与字典对账（不依赖 /proc 存在，darwin 也能跑）。
+func ParseCpuStats(content string) (*CpuStats, error) {
 	for _, line := range strings.Split(content, "\n") {
 		if strings.HasPrefix(line, "cpu ") {
 			parts := strings.Fields(line)

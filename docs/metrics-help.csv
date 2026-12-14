@@ -1,0 +1,28 @@
+metric,category,type,scope,unit,help,description_zh,source,reference,name_zh,group_name,group_ch_name
+cpu_load,fixed,gauge,host,load,"CPU load averages tagged by period (1/5/15 minutes).","1/5/15 分钟 CPU 负载均值，period 标签区分窗口。",/proc/loadavg,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,CPU 负载均值,os_monitor,OS 监控采集面
+cpu_usage,fixed,gauge,host,%,"Total CPU usage percent (100 - idle - iowait, clamped to [0,100]).","CPU 总使用率（100 减 idle 与 iowait，约束在 0~100）。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,CPU 总使用率,os_monitor,OS 监控采集面
+user_usage,fixed,gauge,host,%,"CPU usage percent spent in user space (including nice).","用户态 CPU 使用率（含 nice）。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,用户态 CPU 使用率,os_monitor,OS 监控采集面
+nice_usage,fixed,gauge,host,%,"CPU usage percent spent on low-priority user tasks.","低优先级用户任务 CPU 使用率。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,低优先级 CPU 使用率,os_monitor,OS 监控采集面
+system_usage,fixed,gauge,host,%,"CPU usage percent spent in kernel space.","内核态 CPU 使用率。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,内核态 CPU 使用率,os_monitor,OS 监控采集面
+idle_usage,fixed,gauge,host,%,"CPU usage percent idle.","CPU 空闲率。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,CPU 空闲率,os_monitor,OS 监控采集面
+iowait_usage,fixed,gauge,host,%,"CPU usage percent waiting for I/O completion.","CPU 等待 I/O 完成的时间占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,CPU I/O 等待占比,os_monitor,OS 监控采集面
+irq_usage,fixed,gauge,host,%,"CPU usage percent spent on hardware interrupts.","硬件中断 CPU 占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,硬中断 CPU 占比,os_monitor,OS 监控采集面
+softirq_usage,fixed,gauge,host,%,"CPU usage percent spent on software interrupts.","软件中断 CPU 占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,软中断 CPU 占比,os_monitor,OS 监控采集面
+steal_usage,fixed,gauge,host,%,"CPU usage percent stolen by the hypervisor.","被虚拟机监控器（hypervisor）抢占的 CPU 占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,虚拟机抢占 CPU 占比,os_monitor,OS 监控采集面
+guest_usage,fixed,gauge,host,%,"CPU usage percent spent on guest (VM) workloads.","客户机（VM）负载 CPU 占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,客户机 CPU 占比,os_monitor,OS 监控采集面
+guest_nice_usage,fixed,gauge,host,%,"CPU usage percent spent on niced guest workloads.","低优先级客户机负载 CPU 占比。",/proc/stat,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,低优先级客户机 CPU 占比,os_monitor,OS 监控采集面
+mem_used,fixed,gauge,host,KB,"Used memory in KB (MemTotal - MemFree).","已用内存（MemTotal - MemFree），单位 KB。",/proc/meminfo,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,内存已用,os_monitor,OS 监控采集面
+mem_used_app,fixed,gauge,host,KB,"Application-usable used memory in KB (MemTotal - MemAvailable).","应用可用口径已用内存（MemTotal - MemAvailable），单位 KB。",/proc/meminfo,https://www.kernel.org/doc/html/v6.6/filesystems/proc.html,内存已用（应用口径）,os_monitor,OS 监控采集面
+rx_bytes,fixed,gauge,host,bytes,"Received bytes per interface since the previous scrape (delta).","网卡接收字节数（相对上次采集的差分）。",/sys/class/net/*/statistics,,网卡接收字节数,os_monitor,OS 监控采集面
+tx_bytes,fixed,gauge,host,bytes,"Transmitted bytes per interface since the previous scrape (delta).","网卡发送字节数（相对上次采集的差分）。",/sys/class/net/*/statistics,,网卡发送字节数,os_monitor,OS 监控采集面
+rx_dropped,fixed,gauge,host,packets,"Received packets dropped per interface since the previous scrape (delta).","网卡接收丢包数（相对上次采集的差分）。",/sys/class/net/*/statistics,,网卡接收丢包数,os_monitor,OS 监控采集面
+tx_dropped,fixed,gauge,host,packets,"Transmitted packets dropped per interface since the previous scrape (delta).","网卡发送丢包数（相对上次采集的差分）。",/sys/class/net/*/statistics,,网卡发送丢包数,os_monitor,OS 监控采集面
+disk_usage,fixed,gauge,host,%,"Filesystem used capacity percent (df output).","文件系统使用率百分比（df 输出）。",df,,磁盘使用率,os_monitor,OS 监控采集面
+disk_util,fixed,gauge,host,%,"Disk busy percent from /proc/diskstats I/O-time delta.","磁盘利用率（diskstats I/O 时间差分）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘利用率,os_monitor,OS 监控采集面
+arq_sector,fixed,gauge,host,sectors,"Average sectors per I/O (delta sectors / delta completed I/Os).","平均每次 I/O 扇区数（差分扇区数 / 差分完成 I/O 数）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘平均请求扇区数,os_monitor,OS 监控采集面
+await_time,fixed,gauge,host,ms,"Average wait time per I/O in milliseconds (delta ticks / delta completed I/Os).","平均每次 I/O 等待时长（毫秒，差分耗时 / 差分完成 I/O 数）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘平均 I/O 等待时长,os_monitor,OS 监控采集面
+svctm_time,fixed,gauge,host,ms,"Average service time per I/O in milliseconds.","平均每次 I/O 服务时长（毫秒）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘平均 I/O 服务时长,os_monitor,OS 监控采集面
+read_completed,fixed,gauge,host,IOs,"Reads completed since the previous scrape (delta).","完成读 I/O 数（相对上次采集的差分）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘读完成数,os_monitor,OS 监控采集面
+write_completed,fixed,gauge,host,IOs,"Writes completed since the previous scrape (delta).","完成写 I/O 数（相对上次采集的差分）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘写完成数,os_monitor,OS 监控采集面
+sector_read,fixed,gauge,host,sectors,"Sectors read since the previous scrape (delta).","读扇区数（相对上次采集的差分）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘读扇区数,os_monitor,OS 监控采集面
+sector_written,fixed,gauge,host,sectors,"Sectors written since the previous scrape (delta).","写扇区数（相对上次采集的差分）。",/proc/diskstats,https://www.kernel.org/doc/html/v6.6/admin-guide/iostats.html,磁盘写扇区数,os_monitor,OS 监控采集面

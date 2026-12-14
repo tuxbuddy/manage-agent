@@ -1,8 +1,10 @@
 package config
 
 import (
-	"gopkg.in/yaml.v3"
 	"os"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk/matcher"
+	"gopkg.in/yaml.v3"
 )
 
 // AppConfig 应用配置结构
@@ -12,6 +14,13 @@ type AppConfig struct {
 		PushInterval int    `yaml:"push_interval"` // 推送间隔（秒）
 		LogLevel     string `yaml:"log_level"`     // 日志级别
 	} `yaml:"app"`
+
+	// Filters 是逐采集器的指标名 include/exclude 正则过滤
+	//（manage-agent#76 采集字段过滤器）。key 为采集任务名
+	//（load_avg / cpu_usage / mem_info / net_flow / disk_df / disk_io_util），
+	// value.included 非空即白名单模式；excluded 命中一律拒绝（优先于 included）。
+	// 缺省不过滤——既有采集器行为不变；未配置的 key 等价不过滤。
+	Filters map[string]matcher.FilterSpec `yaml:"filters"`
 
 	Cpu struct {
 		Usage struct {

@@ -28,9 +28,9 @@ func TestParseDfOutput_NormalLines(t *testing.T) {
 	}, "\n")
 
 	const ts int64 = 1_000_000_000
-	metrics, err := tk.parseDfOutput(output, ts)
+	metrics, err := tk.ParseDfOutput(output, ts)
 	if err != nil {
-		t.Fatalf("parseDfOutput error: %v", err)
+		t.Fatalf("ParseDfOutput error: %v", err)
 	}
 	if len(metrics) != 2 {
 		t.Fatalf("len(metrics) = %d, want 2", len(metrics))
@@ -69,7 +69,7 @@ func TestParseDfOutput_SkipsSpecialFilesystems(t *testing.T) {
 		"udev            300000000          0  300000000   0% /dev",
 		"devtmpfs        400000000          0  400000000   0% /dev",
 	}, "\n")
-	metrics, err := tk.parseDfOutput(output, 1)
+	metrics, err := tk.ParseDfOutput(output, 1)
 	if err == nil {
 		t.Errorf("expected error when no valid lines, got %d metrics", len(metrics))
 	}
@@ -88,9 +88,9 @@ func TestParseDfOutput_SkipsMalformedLines(t *testing.T) {
 		"/dev/sda3        1000000000   500000000  500000000  50% /data",
 		"",
 	}, "\n")
-	metrics, err := tk.parseDfOutput(output, 1)
+	metrics, err := tk.ParseDfOutput(output, 1)
 	if err != nil {
-		t.Fatalf("parseDfOutput: %v", err)
+		t.Fatalf("ParseDfOutput: %v", err)
 	}
 	if len(metrics) != 1 {
 		t.Fatalf("len = %d, want 1 (only sda3 valid)", len(metrics))
@@ -106,9 +106,9 @@ func TestParseDfOutput_TotalBlocksZero(t *testing.T) {
 		"Filesystem        1B-blocks Used Available Capacity Mounted on",
 		"/dev/sda1                 0    0         0       0% /weird",
 	}, "\n")
-	metrics, err := tk.parseDfOutput(output, 0)
+	metrics, err := tk.ParseDfOutput(output, 0)
 	if err != nil {
-		t.Fatalf("parseDfOutput: %v", err)
+		t.Fatalf("ParseDfOutput: %v", err)
 	}
 	if len(metrics) != 1 {
 		t.Fatalf("len = %d, want 1", len(metrics))

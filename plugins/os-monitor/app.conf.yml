@@ -61,3 +61,14 @@ disk:
   util:
     # 磁盘IO采集间隔（秒）
     interval: 30
+
+# 指标名 include/exclude 过滤（manage-agent#76），缺省不过滤。
+# key 为采集任务名：load_avg / cpu_usage / mem_info / net_flow / disk_df / disk_io_util
+# included 非空即白名单（必须命中其一）；excluded 命中一律拒绝（优先于 included）；
+# 正则为子串匹配，想整串匹配请自行加 ^...$ 锚点；坏正则 fail-open（仅打日志不裁剪）。
+# filters:
+#   cpu_usage:
+#     included: ["^cpu_usage$", "^user_usage$", "^system_usage$", "^idle_usage$"]
+#     excluded: ["^guest_"]
+#   mem_info:
+#     excluded: ["_app$"]

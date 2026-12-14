@@ -26,16 +26,26 @@ func InitLogger(level string) error {
 	return nil
 }
 
+// level 返回生效的日志级别：未 InitLogger 时（如单测、库引用方）按 "info"
+// 缺省处理，避免包级单例未初始化导致的空指针 panic。
+func (l *Logger) levelOrDefault() string {
+	if l == nil {
+		return "info"
+	}
+	return l.level
+}
+
 // Info 以 INFO 级别输出格式化日志。
 func Info(format string, a ...any) {
-	if !(logger.level == "warn" || logger.level == "error") {
+	lvl := logger.levelOrDefault()
+	if !(lvl == "warn" || lvl == "error") {
 		doLog("INFO", format, a...)
 	}
 }
 
 // Debug 在 Debug 模式下输出格式化日志，非 Debug 模式下不输出。
 func Debug(format string, a ...any) {
-	if logger.level == "debug" {
+	if logger.levelOrDefault() == "debug" {
 		doLog("DEBUG", format, a...)
 	}
 }

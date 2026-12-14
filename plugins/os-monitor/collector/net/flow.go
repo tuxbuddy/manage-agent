@@ -57,10 +57,11 @@ func (f *FlowTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 	}
 
 	if f.lastTime.IsZero() {
-		// 第一次运行，只记录当前状态
+		// 第一次运行只建基线、不产出样本：不算采集失败
+		//（#75 自观测口径：success=1、零样本，避免每次重启都误报失败）
 		f.lastStats = currentStats
 		f.lastTime = ts
-		return nil, fmt.Errorf("first run, skip")
+		return nil, nil
 	}
 
 	// 计算时间差(秒)
@@ -69,19 +70,28 @@ func (f *FlowTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		return nil, fmt.Errorf("invalid time duration")
 	}
 
-	var metrics []*agent.Metric
-	tsNs := uint64(ts.UnixNano())
+	metrics, err := BuildFlowMetrics(f.lastStats, currentStats, uint64(ts.UnixNano()))
+	// 更新上次统计信息（无论成败都推进基线，避免卡在旧数据）
+	f.lastStats = currentStats
+	f.lastTime = ts
+	return metrics, err
+}
 
-	for iface, current := range currentStats {
-		last, exists := f.lastStats[iface]
+// BuildFlowMetrics 基于两次网卡统计采样计算流量差分指标。
+// 抽成纯函数：便于字典对账（manage-agent#76 采集面指标字典）与夹具化单测。
+func BuildFlowMetrics(last, current map[string]*NetStats, tsNs uint64) ([]*agent.Metric, error) {
+	var metrics []*agent.Metric
+
+	for iface, cur := range current {
+		prev, exists := last[iface]
 		if !exists {
 			continue
 		}
 
-		rxBytes := float64(current.RxBytes - last.RxBytes)
-		txBytes := float64(current.TxBytes - last.TxBytes)
-		rxDroped := float64(current.RxDropped - last.RxDropped)
-		txDroped := float64(current.TxDropped - last.TxDropped)
+		rxBytes := float64(cur.RxBytes - prev.RxBytes)
+		txBytes := float64(cur.TxBytes - prev.TxBytes)
+		rxDroped := float64(cur.RxDropped - prev.RxDropped)
+		txDroped := float64(cur.TxDropped - prev.TxDropped)
 
 		tags := map[string]string{"name": iface}
 		metrics = append(metrics,
@@ -92,14 +102,9 @@ func (f *FlowTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		)
 	}
 
-	// 更新上次统计信息
-	f.lastStats = currentStats
-	f.lastTime = ts
-
 	if len(metrics) == 0 {
 		return nil, fmt.Errorf("no network metrics collected")
 	}
-
 	return metrics, nil
 }
 

@@ -68,7 +68,7 @@ func TestIoCount_FromLine_Valid(t *testing.T) {
 	// /proc/diskstats 字段示例：
 	// major minor name reads merged sectors_read time_read writes write_merge sectors_write time_write iops time_io w_time_io
 	line := "  8  0 sda 100 5 800 50 200 10 1600 80 0 30 110"
-	c := &ioCount{}
+	c := &IoCount{}
 	if err := c.FromLine(line); err != nil {
 		t.Fatalf("FromLine: %v", err)
 	}
@@ -87,14 +87,14 @@ func TestIoCount_FromLine_Valid(t *testing.T) {
 }
 
 func TestIoCount_FromLine_TooFewFields(t *testing.T) {
-	c := &ioCount{}
+	c := &IoCount{}
 	if err := c.FromLine("8 0 sda 1 2 3"); err == nil {
 		t.Errorf("expected error for too few fields")
 	}
 }
 
 func TestIoCount_FromLine_BadNumber(t *testing.T) {
-	c := &ioCount{}
+	c := &IoCount{}
 	line := "8 0 sda NOT_A_NUMBER 5 800 50 200 10 1600 80 0 30 110"
 	if err := c.FromLine(line); err == nil {
 		t.Errorf("expected error for non-numeric field")
@@ -102,7 +102,7 @@ func TestIoCount_FromLine_BadNumber(t *testing.T) {
 }
 
 func TestCalcIoUtilMetrics_NormalCase(t *testing.T) {
-	last := &ioCount{
+	last := &IoCount{
 		ReadCompleted:    100,
 		WriteCompleted:   100,
 		SectorsRead:      1000,
@@ -111,7 +111,7 @@ func TestCalcIoUtilMetrics_NormalCase(t *testing.T) {
 		TimeSpentWriting: 50,
 		TimeSpendIo:      500,
 	}
-	current := &ioCount{
+	current := &IoCount{
 		ReadCompleted:    150,
 		WriteCompleted:   150,
 		SectorsRead:      1500,
@@ -123,7 +123,7 @@ func TestCalcIoUtilMetrics_NormalCase(t *testing.T) {
 	tsDiff := float32(1.0) // 1 秒
 	tsNs := uint64(123)
 
-	metrics := calcIoUtilMetrics("sda", last, current, tsDiff, tsNs)
+	metrics := CalcIoUtilMetrics("sda", last, current, tsDiff, tsNs)
 	if len(metrics) != 8 {
 		t.Fatalf("len(metrics) = %d, want 8", len(metrics))
 	}
@@ -164,8 +164,8 @@ func TestCalcIoUtilMetrics_NormalCase(t *testing.T) {
 }
 
 func TestCalcIoUtilMetrics_NoDeltaProducesZeros(t *testing.T) {
-	c := &ioCount{ReadCompleted: 1, WriteCompleted: 1, SectorsRead: 1, SectorsWritten: 1, TimeSpendIo: 1}
-	metrics := calcIoUtilMetrics("sda", c, c, 1.0, 0)
+	c := &IoCount{ReadCompleted: 1, WriteCompleted: 1, SectorsRead: 1, SectorsWritten: 1, TimeSpendIo: 1}
+	metrics := CalcIoUtilMetrics("sda", c, c, 1.0, 0)
 	if len(metrics) != 8 {
 		t.Fatalf("len(metrics) = %d, want 8", len(metrics))
 	}

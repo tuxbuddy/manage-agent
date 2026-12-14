@@ -36,7 +36,7 @@ func (m *MemInfoTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		return nil, err
 	}
 
-	return m.toMetrics(memInfo, ts.UnixNano()), nil
+	return m.ToMetrics(memInfo, ts.UnixNano()), nil
 }
 
 // getMemInfo 从/proc/meminfo读取内存信息
@@ -66,7 +66,7 @@ func (m *MemInfoTask) getMemInfo() (map[string]uint64, error) {
 }
 
 // toMetrics 将内存信息转换为Metric
-func (m *MemInfoTask) toMetrics(memInfo map[string]uint64, ts int64) []*agent.Metric {
+func (m *MemInfoTask) ToMetrics(memInfo map[string]uint64, ts int64) []*agent.Metric {
 	var metrics []*agent.Metric
 
 	// 物理内存

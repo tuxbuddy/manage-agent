@@ -16,7 +16,7 @@ import (
 type IoUtilTask struct {
 	task.BaseTask
 	cfg       *config.AppConfig
-	lastCount map[string]*ioCount
+	lastCount map[string]*IoCount
 }
 
 // NewIoUtilTask 创建磁盘IO利用率采集任务
@@ -31,8 +31,8 @@ func NewIoUtilTask(cfg *config.AppConfig) *IoUtilTask {
 	}
 }
 
-// ioCount 磁盘IO统计信息（来自 /proc/diskstats 的一行）
-type ioCount struct {
+// IoCount 磁盘IO统计信息（来自 /proc/diskstats 的一行）
+type IoCount struct {
 	Major             string
 	Minor             string
 	Name              string
@@ -77,7 +77,7 @@ func (t *IoUtilTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		if !ok {
 			continue
 		}
-		metrics = append(metrics, calcIoUtilMetrics(name, last, current, tsDiffInSec, tsNs)...)
+		metrics = append(metrics, CalcIoUtilMetrics(name, last, current, tsDiffInSec, tsNs)...)
 	}
 
 	if len(metrics) == 0 {
@@ -88,18 +88,18 @@ func (t *IoUtilTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 }
 
 // getIoCounts 从 /proc/diskstats 读取并过滤出物理磁盘的 IO 统计
-func (t *IoUtilTask) getIoCounts() (map[string]*ioCount, error) {
+func (t *IoUtilTask) getIoCounts() (map[string]*IoCount, error) {
 	content, err := utils.ReadFile("/proc/diskstats")
 	if err != nil {
 		return nil, err
 	}
 
-	res := map[string]*ioCount{}
+	res := map[string]*IoCount{}
 	for _, line := range strings.Split(content, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		item := &ioCount{}
+		item := &IoCount{}
 		if err := item.FromLine(line); err != nil {
 			continue
 		}
@@ -112,8 +112,8 @@ func (t *IoUtilTask) getIoCounts() (map[string]*ioCount, error) {
 	return res, nil
 }
 
-// calcIoUtilMetrics 计算单块磁盘的 IO 利用率相关指标
-func calcIoUtilMetrics(name string, last, current *ioCount, tsDiffInSec float32, tsNs uint64) []*agent.Metric {
+// CalcIoUtilMetrics 计算单块磁盘的 IO 利用率相关指标
+func CalcIoUtilMetrics(name string, last, current *IoCount, tsDiffInSec float32, tsNs uint64) []*agent.Metric {
 	diffTimeSpendIo := current.TimeSpendIo - last.TimeSpendIo
 	diffNrIos := (current.ReadCompleted + current.WriteCompleted) - (last.ReadCompleted + last.WriteCompleted)
 	diffTicks := (current.TimeSpentRead - last.TimeSpentRead) + (current.TimeSpentWriting - last.TimeSpentWriting)
@@ -181,7 +181,7 @@ func parseFloat32(s string) (float32, error) {
 }
 
 // FromLine 从一行中获取io count
-func (obj *ioCount) FromLine(line string) error {
+func (obj *IoCount) FromLine(line string) error {
 	fields := strings.Fields(line)
 	if len(fields) < 14 {
 		return fmt.Errorf("size error")

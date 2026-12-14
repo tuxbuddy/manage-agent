@@ -38,11 +38,11 @@ func (d *DfTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		return nil, fmt.Errorf("failed to execute df command: %v", err)
 	}
 
-	return d.parseDfOutput(string(output), ts.UnixNano())
+	return d.ParseDfOutput(string(output), ts.UnixNano())
 }
 
-// parseDfOutput 解析df命令输出
-func (d *DfTask) parseDfOutput(output string, ts int64) ([]*agent.Metric, error) {
+// ParseDfOutput 解析df命令输出
+func (d *DfTask) ParseDfOutput(output string, ts int64) ([]*agent.Metric, error) {
 	var metrics []*agent.Metric
 
 	lines := strings.Split(output, "\n")

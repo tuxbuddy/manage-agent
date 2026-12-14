@@ -287,6 +287,49 @@ Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id
 指标是进程自身状态，聚合发生在 Prometheus 服务端，因此本地只保留「计数 +
 快照」两种形态，不做本地降采样。
 
+## 采集面指标字典（docs/metrics-help.csv）
+
+上面的清单只覆盖 agent **自监控面**；插件推送到控制台的**采集面**指标
+（os-monitor / kernel-monitor 等）的单位与语义标注在机器可读的
+[metrics-help.csv](metrics-help.csv)（manage-agent#76，对齐华佗
+`docs/reference/metrics_help.csv` 的字段纪律）。列契约：
+
+| 列 | 含义 | metricMeta 消费 |
+| --- | --- | --- |
+| `metric` | 指标名（与推送样本一致） | 路径参数 `{metric}` |
+| `category` | `fixed`（计算值）/ `known-dynamic`（procfs 原始字段） | – |
+| `type` | `gauge` / `counter`；**区间 Gauge 不能 `rate()`**，语义见 help | – |
+| `scope` | `host` / `container` | – |
+| `unit` | 单位（pages/KiB 等内核口径**如实不换算**） | `unit` |
+| `help` | 英文 HELP | – |
+| `description_zh` | 中文释义 | `description` |
+| `source` / `reference` | 数据源路径 / 内核源码链接 | – |
+| `name_zh` | 中文显示名 | `metrics_ch_name` |
+| `group_name` / `group_ch_name` | 指标分组 | `group_name` / `group_ch_name` |
+
+**对账门（CI）**：`plugins/os-monitor/collector/dictionary_test.go` 与
+`plugins/kernel-monitor` 的字典测试双向校验——采集器夹具跑出的每个指标名
+必须有字典行（新增指标忘补字典行即红），字典里的每行也必须能被采集器产出
+（指标下线忘删行即红）。**采集面每个新指标 PR 必须带字典行。**
+
+### 字段过滤器（include/exclude）
+
+插件配置节 `filters`（key = 采集任务名）按正则裁剪指标名，控制动态字段
+集的基数（实现落 `plugins/sdk/matcher`，随 SDK 版本化，插件生态共用）：
+
+```yaml
+filters:
+  cpu_usage:
+    included: ["^cpu_usage$", "^user_usage$", "^system_usage$"] # 白名单，空=不限制
+    excluded: ["^guest_"]                                      # 黑名单，命中即拒绝
+```
+
+语义：`included` 非空即白名单模式（必须命中其一）；`excluded` 命中一律
+拒绝（**优先于 included**）；两者皆空 = 不过滤（既有采集器行为不变）。
+新字段集（内核压力面）在代码里带**默认白名单精简集**，全集通过配置
+`included: [".*"]` 显式打开；坏正则 fail-open（打日志、不裁剪），不让
+配置错误打断采集。
+
 ## 告警示例
 
 ```yaml
