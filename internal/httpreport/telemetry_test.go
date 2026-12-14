@@ -156,6 +156,20 @@ func TestTelemetrySpool_CapEvictsOldest(t *testing.T) {
 	}
 }
 
+// waitForWithin 是 waitFor 的可配超时版本：用于工作量大的用例
+// （数百条事件逐条落盘 + 逐条补发），固定 2s 在并行负载下会假失败。
+func waitForWithin(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %s", timeout)
+}
+
 // TestPluginReporterEventsSpooledAndReplayed（验收：队列满/上传失败时
 // OOM 等关键事件进入磁盘 spool 并在控制面恢复后补发，原始时间戳不丢）。
 func TestPluginReporterEventsSpooledAndReplayed(t *testing.T) {
@@ -164,7 +178,15 @@ func TestPluginReporterEventsSpooledAndReplayed(t *testing.T) {
 	telemetryReplayInterval = 30 * time.Millisecond
 	defer func() { telemetryReplayInterval = oldInterval }()
 
+	// reporter 的后台 goroutine 必须随用例结束而停：用可取消 ctx，
+	// 否则它会在用例返回后继续向已删除的临时目录写 spool 文件，
+	// 表现为 TempDir 清理失败（directory not empty），并与后续用例抢 CPU。
+	//
+	// 顺序要点：t.Cleanup 是 LIFO 执行，所以 cancel 必须注册在
+	// t.TempDir() 之后——否则临时目录先被删除，goroutine 才停。
 	dir := filepath.Join(t.TempDir(), "spool")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	var healthy atomic.Bool
 	var eventsSeen atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +206,7 @@ func TestPluginReporterEventsSpooledAndReplayed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 7 }, logx.Nop(),
+	reporter := NewPluginReporter(ctx, client, func() uint64 { return 7 }, logx.Nop(),
 		TelemetryOptions{
 			SpoolDir:       dir,
 			SpoolMaxBytes:  1 << 20,
@@ -201,20 +223,22 @@ func TestPluginReporterEventsSpooledAndReplayed(t *testing.T) {
 			t.Fatalf("report %d: %v", i, err)
 		}
 	}
-	waitFor(t, func() bool {
+	// 本用例要处理 512+ 条事件（逐条上传失败 → 逐条落盘 → 再逐条补发），
+	// 2s 的固定预算在并行负载下会假失败，按工作量给足余量。
+	waitForWithin(t, 60*time.Second, func() bool {
 		st := reporter.Stats()
 		spooled := st.Spooled[string(tierEvents)]["queue_overflow"] + st.Spooled[string(tierEvents)]["upload_failed"]
 		return spooled > 0 && st.Dropped[string(tierEvents)]["spool_write_failed"] == 0
-	}) // 复用 plugin_reporter_test.go 的 2 参 waitFor
+	})
 	if items, _ := reporter.spool.backlog(); items == 0 {
 		t.Fatalf("no events spooled")
 	}
 	// 内存队列最终清空（全部上传失败转落盘）。
-	waitFor(t, func() bool { return len(reporter.eventQ) == 0 })
+	waitForWithin(t, 60*time.Second, func() bool { return len(reporter.eventQ) == 0 })
 
 	// 阶段二：控制面恢复 → spool 积压被补发，文件清空。
 	healthy.Store(true)
-	waitFor(t, func() bool {
+	waitForWithin(t, 60*time.Second, func() bool {
 		st := reporter.Stats()
 		return st.Replayed[string(tierEvents)] > 0 && st.SpoolItems == 0
 	})
@@ -252,7 +276,9 @@ func TestPluginReporter_EventsNotStarvedByMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 7 }, logx.Nop(),
+	spoolCtx, spoolCancel := context.WithCancel(context.Background())
+	t.Cleanup(spoolCancel)
+	reporter := NewPluginReporter(spoolCtx, client, func() uint64 { return 7 }, logx.Nop(),
 		TelemetryOptions{SpoolDir: filepath.Join(t.TempDir(), "spool")})
 
 	metricsPayload := buildTelemetryPayload(t, agent.DataType_TMMetricsType, "metric")
@@ -293,7 +319,9 @@ func TestPluginReporterStatsDroppedCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := NewPluginReporter(context.Background(), client, func() uint64 { return 9 }, logx.Nop(), TelemetryOptions{})
+	metricsCtx, metricsCancel := context.WithCancel(context.Background())
+	t.Cleanup(metricsCancel)
+	reporter := NewPluginReporter(metricsCtx, client, func() uint64 { return 9 }, logx.Nop(), TelemetryOptions{})
 	metricsPayload := buildTelemetryPayload(t, agent.DataType_TMMetricsType, "m")
 	for i := 0; i < pluginQueueDepth+20; i++ {
 		_ = reporter.Report(metricsPayload, uint64(i))
@@ -421,7 +449,9 @@ func TestPluginReporter_DegradedExplicit(t *testing.T) {
 	}
 	badDir := filepath.Join(blocker, "spool")
 
-	reporter := NewPluginReporter(context.Background(), nil, func() uint64 { return 7 }, logx.Nop(),
+	degradedCtx, degradedCancel := context.WithCancel(context.Background())
+	t.Cleanup(degradedCancel)
+	reporter := NewPluginReporter(degradedCtx, nil, func() uint64 { return 7 }, logx.Nop(),
 		TelemetryOptions{SpoolDir: badDir})
 	t.Cleanup(func() { heartbeat.UnregisterStats(heartbeat.MechanismTelemetrySpool) })
 
@@ -444,7 +474,9 @@ func TestPluginReporter_DegradedExplicit(t *testing.T) {
 // 统计源注册且 limit 来自配置（#42 上限集中配置）。
 func TestPluginReporter_SpoolStatsRegistered(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
-	reporter := NewPluginReporter(context.Background(), nil, func() uint64 { return 7 }, logx.Nop(),
+	statsCtx, statsCancel := context.WithCancel(context.Background())
+	t.Cleanup(statsCancel)
+	reporter := NewPluginReporter(statsCtx, nil, func() uint64 { return 7 }, logx.Nop(),
 		TelemetryOptions{
 			SpoolDir:    dir,
 			SpoolLimits: TelemetrySpoolLimits{MaxBytes: 4096, MaxEntries: 100, RetainSec: 60},
