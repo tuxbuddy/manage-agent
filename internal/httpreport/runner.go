@@ -148,10 +148,6 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	}
 
 	needRegister := state.AgentID == 0 || state.AgentToken == ""
-	if !needRegister && strings.TrimSpace(cfg.ClientCertFile) == "" && strings.TrimSpace(cfg.RegisterToken) != "" {
-		// 已有令牌但没有客户端证书（例如服务端启用了 mTLS 签发）：重新注册换取证书。
-		needRegister = true
-	}
 	if needRegister {
 		// 服务短暂不可用不再直接退出（此前 systemd 会立刻拉起，形成紧重启风暴），
 		// 指数退避重试直至成功或收到退出信号。
@@ -164,6 +160,27 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	} else {
 		client.SetAgentToken(state.AgentToken)
 		log.Info("agent identity restored", "agent_id", state.AgentID)
+		if strings.TrimSpace(cfg.ClientCertFile) == "" && strings.TrimSpace(cfg.RegisterToken) != "" {
+			// 已有合法身份但从未持久化客户端证书（例如服务端启用了 mTLS 签发）：
+			// 后台补注册换取证书，**不阻塞身份恢复与心跳**（manage-agent#67）。
+			// release 模式缺省只收一次性注册令牌（onetime-only），共享 register_token
+			// 注册必被 403；旧实现把这条注册阻塞在心跳之前，agent 重启即卡死在
+			// registerWithBackoff 里——心跳永不启动、last_seen 冻结、节点静默
+			// offline（自升级与事件补报因是独立协程而不受影响，故障更隐蔽）。
+			// 语义不丢：服务端真要求客户端证书时，首心跳 401 会经 ensureRegistered
+			// 再触发注册；此处只是把「急取证书」从阻塞路径挪到后台。
+			go func() {
+				if !reRegMu.TryLock() {
+					return
+				}
+				defer reRegMu.Unlock()
+				if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
+					log.Info("background certificate registration stopped")
+				} else if err != nil {
+					log.Error("background certificate registration failed", logx.ErrKey, err)
+				}
+			}()
+		}
 	}
 
 	interval := time.Duration(cfg.HeartbeatIntervalSec) * time.Second
