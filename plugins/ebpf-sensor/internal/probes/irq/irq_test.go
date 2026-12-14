@@ -407,3 +407,155 @@ func TestEmitIrqStatsOutOfRange(t *testing.T) {
 		t.Fatalf("degraded 应含覆盖说明: %+v", stats["degraded"])
 	}
 }
+
+// ---- #63 sched_migrate_task 布局解析（tracefs format → mig_cfg） ----
+
+// migrateFormat70 是 7.0 内核实测的 format 文本（comm 是 __data_loc 且在最前，
+// 这正是旧硬编码读成 dest_cpu 的布局）。
+const migrateFormat70 = `name: sched_migrate_task
+ID: 203
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:unsigned char common_flags;	offset:2;	size:1;	signed:0;
+	field:unsigned char common_preempt_count;	offset:3;	size:1;	signed:0;
+	field:int common_pid;	offset:4;	size:4;	signed:1;
+
+	field:__data_loc char[] comm;	offset:8;	size:4;	signed:0;
+	field:pid_t pid;	offset:12;	size:4;	signed:1;
+	field:int prio;	offset:16;	size:4;	signed:1;
+	field:int orig_cpu;	offset:20;	size:4;	signed:1;
+	field:int dest_cpu;	offset:24;	size:4;	signed:1;
+
+print fmt: "comm=%s pid=%d prio=%d orig_cpu=%d dest_cpu=%d", __get_str(comm), REC->pid, REC->prio, REC->orig_cpu, REC->dest_cpu
+`
+
+// migrateFormatLegacy 是老内核形态：内联 char[16] comm 排在最后。
+const migrateFormatLegacy = `name: sched_migrate_task
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:int common_pid;	offset:4;	size:4;	signed:1;
+
+	field:pid_t pid;	offset:8;	size:4;	signed:1;
+	field:int prio;	offset:12;	size:4;	signed:1;
+	field:int dest_cpu;	offset:16;	size:4;	signed:1;
+	field:char comm[16];	offset:20;	size:16;	signed:0;
+`
+
+func TestParseMigrateFormat(t *testing.T) {
+	// 1) 7.0 实测布局：comm=__data_loc@8, pid@12, 固定区 28。
+	got, ok := parseMigrateFormat(migrateFormat70)
+	if !ok {
+		t.Fatal("7.0 format 应解析成功")
+	}
+	if got.Valid != 1 || got.Fixed != 28 || got.CommOff != 8 || got.CommDloc != 1 || got.PidOff != 12 {
+		t.Fatalf("7.0 布局解析错误: %+v", got)
+	}
+	// 关键回归：pid 必须是 12（旧硬编码是 24 → 读到 dest_cpu）。
+	if got.PidOff == 24 {
+		t.Fatal("pid 偏移不得回到旧的错误值 24")
+	}
+
+	// 2) 老内核形态：内联 comm@20, pid@8, 固定区 36。
+	got2, ok := parseMigrateFormat(migrateFormatLegacy)
+	if !ok {
+		t.Fatal("老内核 format 应解析成功")
+	}
+	if got2.Valid != 1 || got2.Fixed != 36 || got2.CommOff != 20 || got2.CommDloc != 0 || got2.PidOff != 8 {
+		t.Fatalf("老内核布局解析错误: %+v", got2)
+	}
+
+	// 3) 缺 pid → 拒绝（宁可只计数，不按猜的偏移读）。
+	if _, ok := parseMigrateFormat(strings.Replace(migrateFormat70, "field:pid_t pid;", "field:int nope;", 1)); ok {
+		t.Fatal("缺 pid 字段应拒绝")
+	}
+	// 4) 空输入 → 拒绝。
+	if _, ok := parseMigrateFormat(""); ok {
+		t.Fatal("空 format 应拒绝")
+	}
+	// 5) 固定区超 BPF 支持上限（>48）→ 拒绝，不能让 BPF 按越界偏移读。
+	huge := strings.Replace(migrateFormat70, "offset:24;", "offset:200;", 1)
+	if _, ok := parseMigrateFormat(huge); ok {
+		t.Fatal("固定区越界应拒绝")
+	}
+}
+
+// TestMigrateLayoutMatchesBPUBounds Go 侧的拒绝条件必须覆盖 BPF 侧的
+// 缓冲区边界（fixed ∈ [16,48]）——「Go 放行、BPF 按越界偏移读」会变成
+// 静默丢归属或读到下一条事件的字节。其余关系式（pid_off+4 ≤ fixed 等）
+// 由 fixed := max(offset+size) 的构造天然满足，属防御性冗余。
+func TestMigrateLayoutMatchesBPUBounds(t *testing.T) {
+	const tiny = `name: sched_migrate_task
+format:
+	field:__data_loc char[] comm;	offset:0;	size:4;	signed:0;
+	field:pid_t pid;	offset:4;	size:4;	signed:1;
+`
+	// 固定区 8 字节 < BPF 下限 16 → 拒绝。
+	if _, ok := parseMigrateFormat(tiny); ok {
+		t.Error("fixed<16 应被拒绝（BPF 侧 buf 下界）")
+	}
+	// 固定区 64 字节 > BPF 上限 48 → 拒绝。
+	tooBig := strings.Replace(migrateFormat70, "offset:24;", "offset:60;", 1)
+	if _, ok := parseMigrateFormat(tooBig); ok {
+		t.Error("fixed>48 应被拒绝（BPF 侧 buf 上界）")
+	}
+	// 边界值：固定区恰好 48 字节 → 放行（BPF 读 fixed+16 = 64 = buf 大小）。
+	const edge = `name: sched_migrate_task
+format:
+	field:__data_loc char[] comm;	offset:8;	size:4;	signed:0;
+	field:pid_t pid;	offset:12;	size:4;	signed:1;
+	field:long pad;	offset:16;	size:32;	signed:0;
+`
+	layout, ok := parseMigrateFormat(edge)
+	if !ok || layout.Fixed != 48 {
+		t.Fatalf("fixed=48 应放行: ok=%v layout=%+v", ok, layout)
+	}
+}
+
+// TestReadTracefsFileInjectable 注入点存在（生产读标准挂载点，测试可替换）。
+func TestReadTracefsFileInjectable(t *testing.T) {
+	orig := readTracefsFile
+	defer func() { readTracefsFile = orig }()
+	readTracefsFile = func(rel string) string {
+		if rel != migrateFormatRel {
+			t.Errorf("读取路径 = %q", rel)
+		}
+		return migrateFormat70
+	}
+	layout, ok := parseMigrateFormat(readTracefsFile(migrateFormatRel))
+	if !ok || layout.PidOff != 12 {
+		t.Fatalf("注入读取后应解析成功: %+v", layout)
+	}
+}
+
+// TestTopWakeOrdersByCount #63：Top-K 按 count 排序，背景 count=1 的
+// ~1e9 ns 极值不再压顶（否则容器富化的 top_pid 永远落不到测试负载上）。
+func TestTopWakeOrdersByCount(t *testing.T) {
+	m := map[uint32]wakeProc{
+		100: {Comm: "bg-outlier", Count: 1, TotalNS: 1_000_000_000, MaxNS: 1_000_000_000},
+		200: {Comm: "worker-a", Count: 500, TotalNS: 5_000_000, MaxNS: 1_000_000},
+		300: {Comm: "worker-b", Count: 500, TotalNS: 9_000_000, MaxNS: 2_000_000},
+		400: {Comm: "worker-c", Count: 3, TotalNS: 30_000_000, MaxNS: 30_000_000},
+	}
+	top := topWake(m, 2)
+	if len(top) != 2 {
+		t.Fatalf("应取 2 条: %d", len(top))
+	}
+	// count=500 的两条并列第一，按 TotalNS 次级降序 → 300, 200。
+	if top[0].PID != 300 || top[1].PID != 200 {
+		t.Fatalf("排序错误: want [300 200], got [%d %d]", top[0].PID, top[1].PID)
+	}
+	// count=1/1e9 的背景极值必须被挤出 Top-2。
+	for _, e := range top {
+		if e.PID == 100 {
+			t.Fatal("背景 count=1 极值不应进入 Top-K")
+		}
+	}
+	// 不设最小计数门槛：count=1 的条目仍参与排序、只是排后面（不静默截断）。
+	all := topWake(m, 10)
+	if len(all) != 4 {
+		t.Fatalf("不设门槛应返回全部 4 条: %d", len(all))
+	}
+	if all[3].PID != 100 {
+		t.Fatalf("count=1 条目应保留在末位: %+v", all)
+	}
+}

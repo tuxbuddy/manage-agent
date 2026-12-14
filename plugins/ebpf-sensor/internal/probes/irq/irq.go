@@ -170,6 +170,21 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.mu.Unlock()
 	}
 
+	// sched_migrate_task 布局（#63 实证修复）：字段序随内核变化，启动时从
+	// tracefs format 解析偏移写进 mig_cfg（解析逻辑见 migrate_layout.go）；
+	// 解析失败只影响 pid/comm 归属——迁移总数照常计数（BPF 侧 valid=0 即
+	// 只计数，绝不按猜的偏移读）。用 appendDegraded 而非 recordDegraded：
+	// Start 内发 probe.status 会抢在 runner 的 started 之前，矩阵 harness
+	// 按首个相位判终态会误判（同 offcpu flushPendingDegraded 的约束）。
+	if layout, ok := parseMigrateFormat(readTracefsFile(migrateFormatRel)); ok {
+		if err := objs.MigCfg.Put(uint32(0), layout); err != nil {
+			p.appendDegraded(fmt.Sprintf(
+				"sched_migrate_task layout push failed (%v): migrations counted without Top-K attribution", err))
+		}
+	} else {
+		p.appendDegraded("sched_migrate_task layout unavailable (tracefs format unreadable or unrecognized): migrations counted without Top-K attribution")
+	}
+
 	// 可选：sched_migrate_task（缺失时仅迁移计数维度缺失）。
 	if l, err := link.Tracepoint("sched", "sched_migrate_task", objs.TpMigrate, nil); err == nil {
 		p.mu.Lock()
@@ -219,12 +234,20 @@ func (p *Probe) Close() error {
 }
 
 func (p *Probe) recordDegraded(reason string) {
-	p.mu.Lock()
-	p.degraded = append(p.degraded, reason)
-	p.mu.Unlock()
+	p.appendDegraded(reason)
 	_ = p.em.EmitSensorRecord("probe.status", map[string]any{
 		"probe": Name, "phase": "degraded", "reason": reason,
 	})
+}
+
+// appendDegraded 只记录降级原因、不发 probe.status。Start 内发 degraded 会
+// 抢在 runner 的 started 之前，矩阵 harness 按**首个**相位判终态会误判
+// （同 offcpu flushPendingDegraded 的约束）；原因仍随首个窗口的
+// irq.stats / wake.stats 的 degraded 字段如实上报。
+func (p *Probe) appendDegraded(reason string) {
+	p.mu.Lock()
+	p.degraded = append(p.degraded, reason)
+	p.mu.Unlock()
 }
 
 func (p *Probe) run(ctx context.Context) {
@@ -818,7 +841,14 @@ func topWake(m map[uint32]wakeProc, k int) []wakeTopEntry {
 	for pid, v := range m {
 		all = append(all, wakeTopEntry{PID: pid, Comm: v.Comm, Count: v.Count, TotalNS: v.TotalNS, MaxNS: v.MaxNS})
 	}
+	// #63：按累计延迟排序会被背景进程「count=1 的 ~1e9 ns 慢唤醒极值」压顶——
+	// Top-K 正是容器富化的落点（top_pid），必须让真正高频的唤醒者排前面。
+	// 改按 count 降序，同 count 再比总延迟（保留原口径为次级键），最后比 pid
+	// 保证确定性；**不设最小计数门槛**——不静默截断任何条目（#48 纪律）。
 	sort.Slice(all, func(i, j int) bool {
+		if all[i].Count != all[j].Count {
+			return all[i].Count > all[j].Count
+		}
 		if all[i].TotalNS != all[j].TotalNS {
 			return all[i].TotalNS > all[j].TotalNS
 		}

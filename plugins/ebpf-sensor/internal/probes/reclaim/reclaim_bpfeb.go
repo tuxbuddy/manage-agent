@@ -25,6 +25,7 @@ type reclaimReclaimCounters struct {
 	Ends        uint64
 	EndsNoBegin uint64
 	StartFull   uint64
+	MemcgBegins uint64
 }
 
 type reclaimReclaimHist struct {
@@ -73,7 +74,9 @@ const (
 	reclaimProgTpKfreeSkbDevLegacy = "tp_kfree_skb_dev_legacy"
 	reclaimProgTpKfreeSkbLegacy    = "tp_kfree_skb_legacy"
 	reclaimProgTpReclaimBegin      = "tp_reclaim_begin"
+	reclaimProgTpReclaimBeginMemcg = "tp_reclaim_begin_memcg"
 	reclaimProgTpReclaimEnd        = "tp_reclaim_end"
+	reclaimProgTpReclaimEndMemcg   = "tp_reclaim_end_memcg"
 )
 
 // loadReclaim returns the embedded CollectionSpec for reclaim.
@@ -123,7 +126,9 @@ type reclaimProgramSpecs struct {
 	TpKfreeSkbDevLegacy *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_dev_legacy"`
 	TpKfreeSkbLegacy    *ebpf.ProgramSpec `ebpf:"tp_kfree_skb_legacy"`
 	TpReclaimBegin      *ebpf.ProgramSpec `ebpf:"tp_reclaim_begin"`
+	TpReclaimBeginMemcg *ebpf.ProgramSpec `ebpf:"tp_reclaim_begin_memcg"`
 	TpReclaimEnd        *ebpf.ProgramSpec `ebpf:"tp_reclaim_end"`
+	TpReclaimEndMemcg   *ebpf.ProgramSpec `ebpf:"tp_reclaim_end_memcg"`
 }
 
 // reclaimMapSpecs contains maps before they are loaded into the kernel.
@@ -207,7 +212,9 @@ type reclaimPrograms struct {
 	TpKfreeSkbDevLegacy *ebpf.Program `ebpf:"tp_kfree_skb_dev_legacy"`
 	TpKfreeSkbLegacy    *ebpf.Program `ebpf:"tp_kfree_skb_legacy"`
 	TpReclaimBegin      *ebpf.Program `ebpf:"tp_reclaim_begin"`
+	TpReclaimBeginMemcg *ebpf.Program `ebpf:"tp_reclaim_begin_memcg"`
 	TpReclaimEnd        *ebpf.Program `ebpf:"tp_reclaim_end"`
+	TpReclaimEndMemcg   *ebpf.Program `ebpf:"tp_reclaim_end_memcg"`
 }
 
 func (p *reclaimPrograms) Close() error {
@@ -217,7 +224,9 @@ func (p *reclaimPrograms) Close() error {
 		p.TpKfreeSkbDevLegacy,
 		p.TpKfreeSkbLegacy,
 		p.TpReclaimBegin,
+		p.TpReclaimBeginMemcg,
 		p.TpReclaimEnd,
+		p.TpReclaimEndMemcg,
 	)
 }
 

@@ -4,6 +4,13 @@
 //   - Direct Reclaim 延迟 log2 直方图（µs）：vmscan begin/end 按 pid（线程级）
 //     配对，end 侧不读 tracepoint 专有字段（4.19→6.x 布局漂移免疫）；
 //     begin 无 end 的孤儿由用户态 TTL 清扫（2×窗口）；
+//     **两条入口都挂**（#63 实证）：节点级全局回收走
+//     mm_vmscan_direct_reclaim_*，cgroup/pod 内存限额走
+//     mm_vmscan_memcg_reclaim_*——6.8 + --memory 容器实测前者计数 0、
+//     后者 107，只挂前者则真实 K8s 上「pod 限额 → 直接回收」入口为空。
+//     两者 entry 布局一致、共用配对逻辑；窗口级 scope 标签
+//     （direct/memcg/mixed）+ memcg_begins 给出路径拆分，绝不冒充；
+//     memcg tracepoint 缺失的内核降级说明，direct 路径不受影响；
 //   - 进程级回收 Top-K（LRU 4096）；
 //   - net.skb_drop 计数：内核 ≥5.17 读 reason 枚举（数值→名称由用户态从
 //     tracefs format 的 __print_symbolic 表提取，内核自述零伪造；表不可用时
@@ -179,6 +186,41 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.mu.Unlock()
 	}
 
+	// memcg 限额路径（#63 实证）：6.8 + --memory 容器实测
+	// mm_vmscan_direct_reclaim_begin 计数 0、mm_vmscan_memcg_reclaim_begin
+	// 计数 107——只挂 direct 入口，真实 K8s 上「pod 内存限额 → 直接回收」
+	// 的富化入口就是空的。可选挂载：内核没有该 tracepoint 时降级说明，
+	// direct 路径照常工作（两条 entry 布局一致，共用同一套配对逻辑）。
+	memcgTPs := []struct {
+		group, name string
+		prog        *ebpf.Program
+	}{
+		{"vmscan", "mm_vmscan_memcg_reclaim_begin", objs.TpReclaimBeginMemcg},
+		{"vmscan", "mm_vmscan_memcg_reclaim_end", objs.TpReclaimEndMemcg},
+	}
+	var memcgLinks []link.Link
+	var memcgErr error
+	for _, tp := range memcgTPs {
+		l, err := link.Tracepoint(tp.group, tp.name, tp.prog, nil)
+		if err != nil {
+			memcgErr = fmt.Errorf("%s:%s: %w", tp.group, tp.name, err)
+			break
+		}
+		memcgLinks = append(memcgLinks, l)
+	}
+	if memcgErr != nil {
+		for _, l := range memcgLinks {
+			_ = l.Close()
+		}
+		p.appendDegraded(fmt.Sprintf(
+			"attach vmscan memcg reclaim tracepoint unavailable (%v): pod memory-limit reclaim path not covered (direct path unaffected)",
+			memcgErr))
+	} else {
+		p.mu.Lock()
+		p.links = append(p.links, memcgLinks...)
+		p.mu.Unlock()
+	}
+
 	// kfree_skb：挂载链选形态（语义见 skbAttachChain）——同一 tracepoint 只挂
 	// 链上第一个成功的程序（挂两个会让每次丢包被 record_drop_common 计两遍）；
 	// 首选失败回退并如实降级，全部失败才整体失败。
@@ -282,12 +324,43 @@ func (p *Probe) Close() error {
 }
 
 func (p *Probe) recordDegraded(reason string) {
-	p.mu.Lock()
-	p.degraded = append(p.degraded, reason)
-	p.mu.Unlock()
+	p.appendDegraded(reason)
 	_ = p.em.EmitSensorRecord("probe.status", map[string]any{
 		"probe": Name, "phase": "degraded", "reason": reason,
 	})
+}
+
+// appendDegraded 只记录降级原因、不发 probe.status。Start 内发 degraded 会
+// 抢在 runner 的 started 之前，矩阵 harness 按**首个**相位判终态会误判
+// （同 offcpu flushPendingDegraded 的约束）；原因仍随首个窗口的
+// reclaim.stats 的 degraded 字段如实上报。
+func (p *Probe) appendDegraded(reason string) {
+	p.mu.Lock()
+	p.degraded = append(p.degraded, reason)
+	p.mu.Unlock()
+}
+
+// reclaimScopeLabel 汇总本窗口的回收入口路径（#63）：
+//
+//	direct —— 只有 mm_vmscan_direct_reclaim_*（节点级全局回收）
+//	memcg  —— 只有 mm_vmscan_memcg_reclaim_*（cgroup/pod 内存限额）
+//	mixed  —— 两条入口都有
+//	none   —— 本窗口没有 begin（histogram 也不会发射）
+//
+// 两条入口的直方图是同一总体，路径拆分只能到窗口级；如实标注，
+// 绝不把 memcg 路径冒充成 direct（6.8+ 实测 direct 对 pod 限额不发射）。
+// memcg_begins 是 begins 的子集，故 memcg ≥ begins 时整体判为 memcg。
+func reclaimScopeLabel(begins, memcgBegins uint64) string {
+	switch {
+	case begins == 0 && memcgBegins == 0:
+		return "none"
+	case memcgBegins == 0:
+		return "direct"
+	case memcgBegins >= begins:
+		return "memcg"
+	default:
+		return "mixed"
+	}
 }
 
 func (p *Probe) run(ctx context.Context) {
@@ -355,6 +428,7 @@ func (p *Probe) collectReclaim(objs *reclaimObjects, w *window) error {
 		w.Ends += c.Ends
 		w.EndsNoBegin += c.EndsNoBegin
 		w.StartFull += c.StartFull
+		w.MemcgBegins += c.MemcgBegins
 	}
 	zeroC := make([]reclaimReclaimCounters, len(perCPUCnt))
 	if err := objs.ReclaimCounters.Put(uint32(0), zeroC); err != nil {
@@ -580,6 +654,8 @@ func (p *Probe) emit(w *window) error {
 		"window_end":      we,
 		"window_s":        windowS,
 		"begins":          w.Begins,
+		"memcg_begins":    w.MemcgBegins,
+		"scope":           reclaimScopeLabel(w.Begins, w.MemcgBegins),
 		"ends":            w.Ends,
 		"ends_no_begin":   w.EndsNoBegin,
 		"start_full":      w.StartFull,
@@ -600,6 +676,10 @@ func (p *Probe) emit(w *window) error {
 			"window_end":      we,
 			"window_s":        windowS,
 			"begins":          w.Begins,
+			"memcg_begins":    w.MemcgBegins,
+			// #63：本窗口回收走的是哪条入口（direct / memcg / mixed）——
+			// 两条入口的直方图是同一总体，路径拆分靠这个标签 + memcg_begins。
+			"scope":           reclaimScopeLabel(w.Begins, w.MemcgBegins),
 			"ends":            w.Ends,
 			"orphans_cleaned": w.OrphansCleaned,
 			"degraded":        len(degraded) > 0,
@@ -729,7 +809,10 @@ type window struct {
 	Ends         uint64
 	EndsNoBegin  uint64
 	StartFull    uint64
-	OrphanPIDs   []uint32
+	// MemcgBegins 是 memcg 限额路径的 begin 数（#63）：与 Begins 一起给出
+	// 本窗口的回收路径拆分（direct / memcg / mixed），见 reclaimScopeLabel。
+	MemcgBegins    uint64
+	OrphanPIDs     []uint32
 	OrphansCleaned uint64
 
 	ReclaimProcs    map[uint32]procReclaim

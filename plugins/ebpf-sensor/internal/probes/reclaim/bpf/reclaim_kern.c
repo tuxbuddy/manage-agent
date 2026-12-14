@@ -3,8 +3,17 @@
  * reclaim_kern.c — 直接内存回收与内核丢包位置探针（manage-agent#22）的 BPF 侧实现。
  *
  * 挂载点（经典 tracepoint，无 BTF 依赖）：
- *   - vmscan:mm_vmscan_direct_reclaim_begin / _end
+ *   - vmscan:mm_vmscan_direct_reclaim_begin / _end（节点级全局回收）
+ *   - vmscan:mm_vmscan_memcg_reclaim_begin / _end（memcg 限额路径，#63 实证）
  *   - skb:kfree_skb（<5.17 内核必须挂 legacy 形态，见 tp_kfree_skb_legacy 注释）
+ *
+ * 为什么两条 vmscan 入口都要挂（#63 实测，kind + 7.0.14-linuxkit）：
+ * 用 `--memory 64m` 容器打满限额时 `mm_vmscan_direct_reclaim_begin` 计数为 0，
+ * 真正发射的是 `mm_vmscan_memcg_reclaim_begin`（同窗口 107 次）——只挂
+ * direct 入口，真实 K8s 上「pod 内存限额 → 直接回收」的富化入口就是空的。
+ * 两者 begin/end 的 entry 布局完全一致（order@8 / gfp_flags@16、
+ * nr_reclaimed@8），共用同一套配对逻辑；memcg 侧的 begin 次数单独计进
+ * counters.memcg_begins，user 空间据此给出窗口的路径拆分（direct/memcg/mixed）。
  *
  * ---- Direct Reclaim 配对 ----
  * begin 侧只取进程上下文（pid/tgid/comm），不读 tracepoint 专有字段
@@ -136,6 +145,10 @@ struct reclaim_counters {
 	__u64 ends;         /* end 事件数（成功配对） */
 	__u64 ends_no_begin;/* end 时找不到 begin 快照 */
 	__u64 start_full;   /* reclaim_start 满导致的 begin 丢失 */
+	/* memcg 限额路径的 begin 数（#63）：6.8+ 实测 pod 命中 --memory 限时
+	 * mm_vmscan_direct_reclaim_begin 计数为 0，真正发射的是
+	 * mm_vmscan_memcg_reclaim_begin——两者互斥，本计数给出窗口内的路径拆分。 */
+	__u64 memcg_begins;
 };
 
 struct {
@@ -230,8 +243,10 @@ static __always_inline int bump_percpu_hash(void *map, const void *key)
 
 /* ---- 程序：direct reclaim ---- */
 
-SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_begin")
-int tp_reclaim_begin(struct tp_reclaim_begin *ctx)
+/* reclaim_begin 是 direct 与 memcg 两条回收路径共用的 begin 逻辑（两者
+ * 语义相同：分配上下文里的同步回收，按 pid 配对）；scope 只用于把 memcg
+ * 限额路径的次数单独计出来（#63）。 */
+static __always_inline int reclaim_begin(__u8 scope)
 {
 	struct reclaim_counters *c = reclaim_cnt();
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -240,8 +255,11 @@ int tp_reclaim_begin(struct tp_reclaim_begin *ctx)
 
 	if (!pid)
 		return 0;
-	if (c)
+	if (c) {
 		c->begins++;
+		if (scope)
+			c->memcg_begins++;
+	}
 
 	struct reclaim_start s;
 	__builtin_memset(&s, 0, sizeof(s));
@@ -253,8 +271,25 @@ int tp_reclaim_begin(struct tp_reclaim_begin *ctx)
 	return 0;
 }
 
-SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_end")
-int tp_reclaim_end(struct tp_reclaim_end *ctx)
+SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_begin")
+int tp_reclaim_begin(struct tp_reclaim_begin *ctx)
+{
+	return reclaim_begin(0);
+}
+
+/* memcg 限额路径（#63 实证）：kind 同为直接回收，但入口 tracepoint 不同——
+ * 6.8 + --memory 容器实测 mm_vmscan_direct_reclaim_begin 计数 0、
+ * mm_vmscan_memcg_reclaim_begin 计数 107。不挂它，真实 K8s 上
+ * 「pod 内存限额 → 直接回收」的富化入口就是空的。可选挂载：内核没有该
+ * tracepoint 时 user 空间降级说明，direct 路径照常工作。 */
+SEC("tracepoint/vmscan/mm_vmscan_memcg_reclaim_begin")
+int tp_reclaim_begin_memcg(struct tp_reclaim_begin *ctx)
+{
+	return reclaim_begin(1);
+}
+
+/* reclaim_end 与路径无关：scope 在 begin 侧已计数，这里只做配对与聚合。 */
+static __always_inline int reclaim_end(void)
 {
 	struct reclaim_counters *c = reclaim_cnt();
 	__u32 pid = (__u32)bpf_get_current_pid_tgid();
@@ -285,7 +320,7 @@ int tp_reclaim_end(struct tp_reclaim_end *ctx)
 	if (!p) {
 		struct reclaim_proc zero;
 		__builtin_memset(&zero, 0, sizeof(zero));
-		__builtin_memcpy(zero.comm, comm, sizeof(zero.comm));
+		__builtin_memcpy(zero.comm, comm, sizeof(comm));
 		if (bpf_map_update_elem(&reclaim_proc, &tgid, &zero, BPF_NOEXIST) == 0)
 			p = bpf_map_lookup_elem(&reclaim_proc, &tgid);
 	}
@@ -295,6 +330,18 @@ int tp_reclaim_end(struct tp_reclaim_end *ctx)
 		p->count++;
 	}
 	return 0;
+}
+
+SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_end")
+int tp_reclaim_end(struct tp_reclaim_end *ctx)
+{
+	return reclaim_end();
+}
+
+SEC("tracepoint/vmscan/mm_vmscan_memcg_reclaim_end")
+int tp_reclaim_end_memcg(struct tp_reclaim_end *ctx)
+{
+	return reclaim_end();
 }
 
 /* ---- 程序：kfree_skb ---- */
