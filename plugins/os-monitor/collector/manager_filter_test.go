@@ -73,6 +73,26 @@ func TestManager_Collect_AppliesFilter(t *testing.T) {
 	}
 }
 
+// isSelfObs 判断是否为采集器自观测三件套（#75）——断言任务指标时需排除。
+func isSelfObs(name string) bool {
+	switch name {
+	case MetricCollectorDuration, MetricCollectorSuccess, MetricCollectorError:
+		return true
+	}
+	return false
+}
+
+// taskMetrics 过滤出自观测之外的任务产出指标。
+func taskMetrics(metrics []*agent.Metric) []*agent.Metric {
+	var out []*agent.Metric
+	for _, m := range metrics {
+		if !isSelfObs(m.Name) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // TestManager_Collect_NoFilterConfigKeepsAll 未配置过滤时全量保留（既有行为不变）。
 func TestManager_Collect_NoFilterConfigKeepsAll(t *testing.T) {
 	ft := &fakeTask{
@@ -80,7 +100,7 @@ func TestManager_Collect_NoFilterConfigKeepsAll(t *testing.T) {
 		metrics:  []*agent.Metric{metric("rx_bytes"), metric("tx_bytes")},
 	}
 	mgr := newFilterManager(t, nil, ft)
-	got := mgr.Collect()
+	got := taskMetrics(mgr.Collect())
 	if len(got) != 2 {
 		t.Errorf("expected 2 metrics without filter, got %d", len(got))
 	}
@@ -101,7 +121,7 @@ func TestManager_Collect_InvalidFilterFailsOpen(t *testing.T) {
 			"disk_df": {Included: []string{"["}},
 		}, func(string, error) { errs++ }),
 	}
-	got := mgr.Collect()
+	got := taskMetrics(mgr.Collect())
 	if len(got) != 1 {
 		t.Errorf("fail-open should keep all metrics, got %d", len(got))
 	}

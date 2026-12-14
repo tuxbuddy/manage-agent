@@ -154,6 +154,11 @@ func emittedNames(t *testing.T) map[string]bool {
 	}
 	add(flowMetrics)
 
+	// 采集器自观测三件套（#75，Manager.Collect 恒产出；名字集中定义在 manager.go）
+	got[MetricCollectorDuration] = true
+	got[MetricCollectorSuccess] = true
+	got[MetricCollectorError] = true
+
 	return got
 }
 

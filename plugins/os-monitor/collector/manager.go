@@ -16,6 +16,18 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/sdk/matcher"
 )
 
+// 采集器级自观测指标名（manage-agent#75）：集中定义，字典对账
+//（dictionary_test.go）与单测引用同一来源，避免名字漂移。
+const (
+	// MetricCollectorDuration 单次采集耗时（秒），tags: collector。
+	MetricCollectorDuration = "os_monitor.collector.duration_seconds"
+	// MetricCollectorSuccess 最近一次采集是否成功（1/0），tags: collector。
+	MetricCollectorSuccess = "os_monitor.collector.success"
+	// MetricCollectorError 最近一次失败的错误信息（文本值指标，
+	//出现即代表失败；不进标签，避免错误串打爆基数），tags: collector。
+	MetricCollectorError = "os_monitor.collector.error"
+)
+
 // Manager 是采集任务的统一调度入口，持有按配置启用的所有 ITask。
 type Manager struct {
 	Tasks []task.ITask
@@ -76,23 +88,54 @@ func NewManager(cfg *config.AppConfig) *Manager {
 //
 // 字段过滤（manage-agent#76）：任务产出的指标名先过该任务配置的
 // include/exclude 过滤器再入列——被裁掉的样本不推送，基数由配置收口。
+// 采集器自观测（#75）：逐任务计时并输出 duration/success/error，
+// 采集器坏了要先在指标面暴露（而不是只看到「没数据」）；自观测三件套
+// 不受 filters 裁剪（它们不是 procfs 字段，裁掉就失去告警能力）。
 func (m *Manager) Collect() []*agent.Metric {
 	now := time.Now()
+	tsNs := uint64(now.UnixNano())
 	var data []*agent.Metric
 	for _, t := range m.Tasks {
 		if t.IsTrigger(now) {
 			logger.Debug("Collect data, name: %s", t.GetName())
+			start := time.Now()
 			metrics, err := t.DoCollect(now)
+			duration := time.Since(start).Seconds()
 			if err == nil {
 				data = append(data, m.applyFilter(t.GetName(), metrics)...)
 			} else {
 				logger.Debug("Failed to collect data, name: %s, err: %v", t.GetName(), err)
 			}
+			data = append(data, collectorSelfSamples(t.GetName(), duration, err, tsNs)...)
 			// 如果本次是task采集时间，则需要触发一次最终执行时间的更新
 			t.UpdateLastRunTime(now)
 		}
 	}
 	return data
+}
+
+// collectorSelfSamples 构造单个采集器的自观测三件套（#75）：
+// 耗时恒输出；成功输出 success=1；失败输出 success=0 + 错误信息文本。
+// collector 取值 = 采集任务名（有界枚举，基数 = 任务数）。
+func collectorSelfSamples(collector string, durationSec float64, err error, tsNs uint64) []*agent.Metric {
+	tags := map[string]string{"collector": collector}
+	success := 1.0
+	samples := []*agent.Metric{
+		{Name: MetricCollectorDuration, NumValue: &durationSec, TsNs: tsNs, Tags: tags},
+	}
+	if err != nil {
+		success = 0
+		msg := err.Error()
+		samples = append(samples, &agent.Metric{
+			Name: MetricCollectorError, StrValue: &msg, TsNs: tsNs, Tags: tags,
+		})
+	}
+	// NumValue 需要独立变量地址：success 在下一轮调用前不复用
+	s := success
+	samples = append(samples, &agent.Metric{
+		Name: MetricCollectorSuccess, NumValue: &s, TsNs: tsNs, Tags: tags,
+	})
+	return samples
 }
 
 // applyFilter 按 collector 名对应的过滤器裁剪指标名；被裁剪的数量打 debug 日志。
