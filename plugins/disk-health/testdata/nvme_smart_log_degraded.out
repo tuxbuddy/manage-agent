@@ -1,0 +1,26 @@
+smart_log for NVMe device: /dev/nvme0n1 namespace-id:ffffffff
+critical_warning                    : 0x04
+temperature                         : 47 C
+percentage_used                     : 91%
+endurance_remaining                 : 9%
+avail_spare                         : 12%
+spare_thresh                        : 10%
+percent_used_threshold              : 10
+avg_read_time                       : 1234 ms
+avg_write_time                      : 5678 ms
+...
+num_err_log_entries                 : 42
+warning_temp_time                   : 0
+crit_comp_temp_time                 : 0
+unsafe_shutdowns                    : 3
+media_errors                        : 17
+num_err_log_entries                 : 42
+check_spare                         : 0
+available_spare                     : 12%
+data_units_read                     : 1234567
+data_units_written                  : 4567890
+host_read_commands                  : 12345678
+host_write_commands                 : 98765432
+controller_busy_time                : 1234
+power_cycles                        : 287
+power_on_hours                      : 8760

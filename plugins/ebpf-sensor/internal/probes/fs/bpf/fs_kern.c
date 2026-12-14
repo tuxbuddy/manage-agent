@@ -23,10 +23,11 @@
  *   - fs_counters（PERCPU_ARRAY）：errors（全部）/ emitted（明细事件）/
  *     dropped（令牌桶抑制 + ringbuf 满）。
  *
- * 明细事件 fs_error_event：{ts_ns, dev, line, function[32], comm[16]}。
+ * 明细事件 fs_error_event：{ts_ns, dev, line, function[32], comm[16], tgid}。
  * function 是 TP_fast_assign 落进 entry 的内核 .rodata __func__ 指针，
- * bpf_probe_read 读取，读失败留空（绝不猜内容）；comm 取触发错误的
- * 当前任务（journal abort 时为 kjournald，同样是有用信号）。
+ * bpf_probe_read 读取，读失败留空（绝不猜内容）；comm/tgid 取触发错误的
+ * 当前任务（journal abort 时为 kjournald，同样是有用信号；tgid 供 #61
+ * 容器富化按 pid 关联，取不到时为 0 → 用户态未解析、不合入容器标签）。
  */
 #include <bpf/sensor_bpf.h>
 
@@ -42,13 +43,16 @@ struct tp_ext4_error {
 	__u32 _pad1;
 };
 
-/* 明细事件（ringbuf/perfbuf 载荷；bpf2go 生成 Go 镜像 fsErrorEvent）。 */
+/* 明细事件（ringbuf/perfbuf 载荷；bpf2go 生成 Go 镜像 fsErrorEvent）。
+ * tgid 取触发错误的当前任务（#61 容器富化的 pid 抓手）：ext4_error 在
+ * 报错任务上下文触发（写入路径 / kjournald），与 comm 同源同义。 */
 struct fs_error_event {
 	__u64 ts_ns;
 	__u32 dev;
 	__u32 line;
 	char function[32];
 	char comm[16];
+	__u32 tgid;
 };
 
 /* ---- map ---- */
@@ -144,6 +148,8 @@ int tp_ext4_error(struct tp_ext4_error *ctx)
 		.ts_ns = now,
 		.dev = dev,
 		.line = ctx->line,
+		/* 触发错误的当前任务 tgid（#61 容器富化）；读不到时为 0 → 未解析。 */
+		.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32),
 	};
 	/* function 是内核静态字符串 __func__ 指针（非空由调用方保证）；
 	 * 读失败/为空时保持零值，用户态如实报空串，绝不猜内容。 */

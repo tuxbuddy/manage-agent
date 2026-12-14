@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,10 +67,10 @@ func filterCandidateDisks(names []string) []string {
 	return out
 }
 
-// listCandidateDisks 枚举 /sys/block 中的候选整盘；枚举失败返回错误
-// （调用方据此走 unsupported 路径，不猜设备列表）。
-func listCandidateDisks() ([]string, error) {
-	entries, err := os.ReadDir("/sys/block")
+// listCandidateDisks 枚举 root（生产为 /sys/block）中的候选整盘；枚举
+// 失败返回错误（调用方据此走 unsupported 路径，不猜设备列表）。
+func listCandidateDisks(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +156,7 @@ type assessInput struct {
 	KmsgAvailable bool
 	Prev          *devState // nil = 无趋势基线
 	StateOK       bool      // 状态文件可读写（趋势可用）
+	Temp          *TempFinding // nil = 无温度越界（issue #58）
 }
 
 // assessVerdict 是评估结论。
@@ -181,15 +183,132 @@ func raiseLevel(cur, want string) string {
 	return cur
 }
 
-// assessDevice 判定单设备风险等级（阈值 + 趋势 + kmsg 兜底语义）。
-// 语义边界：
+// TempFinding 是归属某设备的温度越界结论（issue #58 判据 3）。
+type TempFinding struct {
+	Chip     string  // hwmon 芯片名（coretemp / nvme…）
+	Sensor   string  // 传感器标签
+	Celsius  float64 // 观测温度（℃）
+	WarnAt   float64 // warn 阈值（℃）
+	CritAt   float64 // crit 阈值（℃）
+	Critical bool    // 越 crit（false = 仅越 warn）
+}
+
+// PlatformRisk 是无法归属到磁盘的芯片温度越界（平台温度，dev=芯片名，
+// 指标带 scope=platform 与磁盘条目区分）。
+type PlatformRisk struct {
+	Chip   string
+	Level  string // warn | critical
+	Reason string
+}
+
+// tempBreachReason 生成温度越界的结构化等级依据。
+func tempBreachReason(f *TempFinding) string {
+	if f.Critical {
+		return fmt.Sprintf("温度 %.1f℃ ≥ crit 阈值 %.1f℃（%s/%s）",
+			f.Celsius, f.CritAt, f.Chip, f.Sensor)
+	}
+	return fmt.Sprintf("温度 %.1f℃ ≥ warn 阈值 %.1f℃（%s/%s）",
+		f.Celsius, f.WarnAt, f.Chip, f.Sensor)
+}
+
+// hwmonRiskFindings 把 hwmon 温度越界归属到磁盘（device 符号链接 →
+// 整盘，nvme 控制器 nvme0 → nvme0n1）与平台芯片（无归属 → 平台风险）。
+// 仅越界传感器产生 finding；无越界不产生（不伪造风险）。
+func hwmonRiskFindings(h HwmonResult, disks []string) (map[string]*TempFinding, []PlatformRisk) {
+	if !h.Available {
+		return nil, nil
+	}
+	byDev := map[string]*TempFinding{}
+	var platforms []PlatformRisk
+	for _, chip := range h.Chips {
+		f := worstTempBreach(chip)
+		if f == nil {
+			continue
+		}
+		if dev := hwmonMappedDisk(chip.DeviceBase, disks); dev != "" {
+			if cur, ok := byDev[dev]; !ok || (f.Critical && !cur.Critical) {
+				byDev[dev] = f
+			}
+			continue
+		}
+		level := LevelWarn
+		if f.Critical {
+			level = LevelCritical
+		}
+		platforms = append(platforms, PlatformRisk{
+			Chip: chip.Name, Level: level, Reason: tempBreachReason(f),
+		})
+	}
+	return byDev, platforms
+}
+
+// worstTempBreach 取芯片内最严重的温度越界（critical 优先；无越界 nil）。
+func worstTempBreach(chip HwmonChip) *TempFinding {
+	var worst *TempFinding
+	for _, t := range chip.Temps {
+		warnAt, critAt := tempThresholds(t)
+		c := float64(t.MilliC) / 1000
+		if c < warnAt {
+			continue
+		}
+		f := &TempFinding{
+			Chip: chip.Name, Sensor: t.Label, Celsius: c,
+			WarnAt: warnAt, CritAt: critAt, Critical: c >= critAt,
+		}
+		if worst == nil || (f.Critical && !worst.Critical) {
+			worst = f
+		}
+	}
+	return worst
+}
+
+// hwmonMappedDisk 把芯片的 device basename 归到候选整盘：直接命中，或
+// nvme 控制器（nvme0）→ 命名空间整盘（nvme0n1）。归不上返回空。
+func hwmonMappedDisk(deviceBase string, disks []string) string {
+	if deviceBase == "" {
+		return ""
+	}
+	for _, d := range disks {
+		if d == deviceBase {
+			return d
+		}
+	}
+	if nvmeCtrlRe.MatchString(deviceBase) {
+		want := deviceBase + "n1"
+		for _, d := range disks {
+			if d == want {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+// assessDevice 判定单设备风险等级：阈值 + 趋势 + kmsg 兜底（见
+// assessDeviceLevel）+ 温度越界抬级（issue #58 判据 3：超阈值进
+// disk_health.risk）。
+func assessDevice(in assessInput) assessVerdict {
+	v := assessDeviceLevel(in)
+	if in.Temp == nil {
+		return v
+	}
+	want := LevelWarn
+	if in.Temp.Critical {
+		want = LevelCritical
+	}
+	v.Level = raiseLevel(v.Level, want)
+	v.Reason = joinNote(v.Reason, tempBreachReason(in.Temp))
+	return v
+}
+
+// assessDeviceLevel 是不含温度维度的等级判定（语义边界）：
 //   - 有 SMART：按坏盘三要素/NVMe 指标阈值 + 与上次快照的上升量判定；
 //     kmsg 窗口内有 I/O 错误时至少抬到 warn（SMART 干净但内核在报错
 //     → 盘/线缆已在坏，不能报 ok）；
 //   - 无 SMART、kmsg 有错误 → warn/critical（兜底证据）；
 //   - 无 SMART、kmsg 无错误 → unknown（覆盖不完整，绝不冒充 ok）；
 //   - 双不可用 → unsupported + 结构化原因。
-func assessDevice(in assessInput) assessVerdict {
+func assessDeviceLevel(in assessInput) assessVerdict {
 	var reasons []string
 
 	if in.SMART != nil {

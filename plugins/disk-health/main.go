@@ -10,7 +10,12 @@
 //     Critical Warning）；smartctl 缺失时 NVMe 设备回退 nvme-cli smart-log；
 //  2. SMART 不可达（USB 桥接 / RAID，issue 真实案例）→ 兜底有界扫描
 //     /dev/kmsg 的 blk_update_request: I/O error / Buffer I/O error 行；
-//  3. 双不可用 → status=unsupported + 结构化原因。
+//  3. 双不可用 → status=unsupported + 结构化原因；
+//  4. 硬件旁路源（issue #57/#58）：EDAC 内存纠错（/sys/devices/system/edac
+//     的 ce/ue 计数与 dimm 标签）与 hwmon 温度/电压/风扇（/sys/class/hwmon），
+//     独立于 SMART 降级链——源缺失显式 unavailable + 结构化原因，绝不伪造
+//     读数；温度越界（temp*_max/temp*_crit 或保守缺省阈值）计入
+//     disk_health.risk（能归属到整盘的进该盘，平台芯片以 scope=platform）。
 //
 // 输出：disk_health 指标分组（risk 等级 + SMART 计数 + kmsg 计数 +
 // 采集状态），标签有界；趋势（较上次上升）用插件工作目录的状态文件，
@@ -97,12 +102,50 @@ func main() {
 		fmt.Fprintf(os.Stderr, "push metric data failed: %v\n", err)
 		os.Exit(1)
 	}
+
+	// Evidence Contract v0 证据面（issue #59）：坏盘/EDAC 预警与源缺席记录
+	// 按 data_type=42 推送（控制面 bpftelemetry 摄取，可按 resource_id 查回）。
+	// 无 findings 时不发帧（指标面已承载健康状态）。
+	evidence := buildEvidence(&res, nodeResourceID(), time.Now())
+	if err := pushEvidence(PluginName, PluginVersion, evidence); err != nil {
+		fmt.Fprintf(os.Stderr, "push evidence failed: %v\n", err)
+		os.Exit(1)
+	}
 }
 
-// collectAll 执行一轮完整采集（枚举磁盘 → SMART → kmsg 兜底 → 风险
-// 评估 → 趋势状态）。
+// collectEnv 注入一轮采集的文件系统与命令面：单测用 fixture 树与假实现
+// 替换（见 collectAllEnv），生产用 defaultEnv（绝对路径 + 真实工具链）。
+type collectEnv struct {
+	blockRoot string                        // /sys/block
+	edacRoot  string                        // /sys/devices/system/edac
+	hwmonRoot string                        // /sys/class/hwmon
+	scanKmsg  func(cutoffUS int64) KmsgScan // /dev/kmsg 扫描
+	uptime    func() (float64, error)       // /proc/uptime
+	smart     *smartCollector               // smartctl / nvme-cli 探测结果
+}
+
+// defaultEnv 是生产环境的采集面。
+func defaultEnv() collectEnv {
+	return collectEnv{
+		blockRoot: "/sys/block",
+		edacRoot:  "/sys/devices/system/edac",
+		hwmonRoot: "/sys/class/hwmon",
+		scanKmsg:  scanKmsg,
+		uptime:    uptimeSeconds,
+		smart:     newSmartCollector(),
+	}
+}
+
+// collectAll 执行一轮完整采集（生产采集面；单测经 collectAllEnv 注入）。
 func collectAll(ctx context.Context, lookback time.Duration, statePath string, smartTimeout time.Duration) CollectResult {
+	return collectAllEnv(ctx, defaultEnv(), lookback, statePath, smartTimeout)
+}
+
+// collectAllEnv 执行一轮完整采集（枚举磁盘 → SMART → kmsg 兜底 → EDAC →
+// 风险评估 → 趋势状态）；env 注入文件系统与命令面。
+func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, statePath string, smartTimeout time.Duration) CollectResult {
 	var res CollectResult
+	res.Lookback = lookback
 
 	// 趋势状态：首跑（文件不存在）= 可建基线；损坏 = 本轮无趋势并附注。
 	prev, stateErr := loadState(statePath)
@@ -115,21 +158,48 @@ func collectAll(ctx context.Context, lookback time.Duration, statePath string, s
 	// kmsg 兜底扫描（时间下界用 /proc/uptime 换算；不可读则退化为全缓冲
 	// 计数并显式标注——宁可多计也不漏）。
 	var cutoff int64
-	if up, err := uptimeSeconds(); err == nil {
+	if up, err := env.uptime(); err == nil {
 		if c := (up - lookback.Seconds()) * 1e6; c > 0 {
 			cutoff = int64(c)
 		}
 	} else if res.Note == "" {
 		res.Note = "/proc/uptime 不可读，kmsg 按全缓冲计数"
 	}
-	res.Kmsg = scanKmsg(cutoff)
+	res.Kmsg = env.scanKmsg(cutoff)
+
+	// EDAC 内存纠错源（issue #57）：独立于 SMART 降级链的硬件旁路源；
+	// 缺失即显式附注（次要来源不可用不降级主状态），计数由指标面按源呈现。
+	res.EDAC = collectEDAC(env.edacRoot)
+	if res.EDAC.Note != "" {
+		res.Note = joinNote(res.Note, "EDAC: "+res.EDAC.Note)
+	}
+	if !res.EDAC.Available {
+		res.Note = joinNote(res.Note, "EDAC 源不可用（"+res.EDAC.Reason+"）")
+	}
+
+	// hwmon 温度/电压/风扇源（issue #58）：缺失显式附注（同 EDAC 口径）。
+	res.Hwmon = collectHwmon(env.hwmonRoot)
+	if res.Hwmon.Note != "" {
+		res.Note = joinNote(res.Note, "hwmon: "+res.Hwmon.Note)
+	}
+	if !res.Hwmon.Available {
+		res.Note = joinNote(res.Note, "hwmon 源不可用（"+res.Hwmon.Reason+"）")
+	}
 
 	// 枚举候选整盘。
-	disks, diskErr := listCandidateDisks()
+	disks, diskErr := listCandidateDisks(env.blockRoot)
 	if diskErr != nil {
 		disks = nil
 	}
-	sc := newSmartCollector()
+	sc := env.smart
+	if sc == nil {
+		sc = &smartCollector{}
+	}
+
+	// hwmon 温度越界 → 风险归属（issue #58 判据 3）：能归到整盘的进该盘
+	// assessInput.Temp，归不到的（CPU/主板等平台芯片）进平台风险。
+	tempByDev, platformRisks := hwmonRiskFindings(res.Hwmon, disks)
+	res.PlatformRisks = platformRisks
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	newState := stateFile{Devices: map[string]devState{}}
@@ -165,6 +235,7 @@ func collectAll(ctx context.Context, lookback time.Duration, statePath string, s
 			KmsgAvailable: res.Kmsg.Available,
 			Prev:          pv,
 			StateOK:       res.StateOK,
+			Temp:          tempByDev[dev],
 		})
 		if sd != nil && res.StateOK {
 			newState.Devices[dev] = nextState(sd, now)

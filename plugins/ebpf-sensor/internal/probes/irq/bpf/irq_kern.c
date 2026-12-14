@@ -86,14 +86,30 @@ struct tp_sched_switch {
 	__s32 next_prio;
 };
 
-/* sched_migrate_task：ent(8) comm[16] pid(4) orig_cpu(4) dest_cpu(4)。 */
+/* sched_migrate_task 的 ctx 是原始 trace entry——字段序**随内核变化**，
+ * 不能按固定 struct 读（manage-agent#63 实证：7.0 内核为
+ * comm=__data_loc@8 / pid@12 / prio@16 / orig_cpu@20 / dest_cpu@24，
+ * 而按 comm[16]@8、pid@24 硬编码会把 pid 读成 dest_cpu——Top-K 全是 CPU 号、
+ * comm 是乱码）。user 空间启动时解析 tracefs format 把偏移写进 mig_cfg，
+ * 本程序按运行时偏移读；解析失败 valid=0 → 只计总数、不做归属（绝不猜）。 */
 struct tp_sched_migrate {
 	__u64 _ent;
-	char comm[16];
-	__s32 pid;
-	__s32 orig_cpu;
-	__s32 dest_cpu;
 };
+
+struct mig_layout {
+	__u32 valid;     /* 1 = 布局已由 user 空间从 tracefs format 解析并写入 */
+	__u32 fixed;     /* 固定字段区字节数 = format 中 max(offset+size) */
+	__u32 comm_off;  /* comm 字段偏移 */
+	__u32 comm_dloc; /* 1 = __data_loc（字符串体紧跟固定字段）；0 = 内联 char[16] */
+	__u32 pid_off;   /* pid 字段偏移 */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct mig_layout);
+} mig_cfg SEC(".maps");
 
 /* ---- map：中断/软中断 ---- */
 
@@ -407,13 +423,63 @@ int tp_migrate(struct tp_sched_migrate *ctx)
 	if (c)
 		c->migrations++;
 
-	__u32 tgid = (__u32)ctx->pid;
-	if (!tgid)
+	__u32 k = 0;
+	struct mig_layout *cfg = bpf_map_lookup_elem(&mig_cfg, &k);
+	if (!cfg)
 		return 0;
+	/* 全部读进局部标量：verifier 对 map value 的每次加载都按未知范围
+	 * 处理，直接复用 cfg->fixed 做 helper 尺寸会被拒。 */
+	__u32 valid = cfg->valid;
+	__u32 fixed = cfg->fixed;
+	__u32 comm_off = cfg->comm_off;
+	__u32 comm_dloc = cfg->comm_dloc;
+	__u32 pid_off = cfg->pid_off;
+	if (!valid)
+		return 0; /* 布局未知：只计总数，不做归属（绝不猜） */
+	if (fixed < 16 || fixed > 48)
+		return 0;
+	if (pid_off > 44 || fixed < pid_off + 4)
+		return 0;
+
+	/* 一次读「固定字段区 + comm 上限 16 字节」：__string 的字符串体紧跟
+	 * 固定字段（data_loc 低 16 位给出偏移），TASK_COMM_LEN = 16。 */
+	char buf[64];
+	__builtin_memset(buf, 0, sizeof(buf));
+	if (bpf_probe_read(buf, fixed + 16, ctx) != 0)
+		return 0;
+
+	__u32 pid = 0;
+	__builtin_memcpy(&pid, buf + pid_off, 4);
+	if (!pid)
+		return 0;
+
+	char comm[16];
+	__builtin_memset(comm, 0, sizeof(comm));
+	if (comm_dloc) {
+		if (comm_off > 44 || fixed < comm_off + 4)
+			return 0;
+		__u32 loc = 0;
+		__builtin_memcpy(&loc, buf + comm_off, 4);
+		__u32 soff = loc & 0xffff;   /* 字符串体在 entry 内的偏移 */
+		__u32 slen = loc >> 16;      /* 字符串长度 */
+		if (slen > 15)
+			slen = 15;
+		/* 字符串体必须落在固定字段之后，且在读取窗口内（soff≤48 → +16≤64）。 */
+		if (soff < fixed || soff > 48)
+			return 0;
+		__builtin_memcpy(comm, buf + soff, 16);
+		comm[slen] = 0; /* 截到实际长度：窗口尾部可能是下一条事件的字节 */
+	} else {
+		if (comm_off > 32 || fixed < comm_off + 16)
+			return 0;
+		__builtin_memcpy(comm, buf + comm_off, 16);
+	}
+
+	__u32 tgid = pid;
 	struct mig_stat *m = bpf_map_lookup_elem(&mig_proc, &tgid);
 	if (!m) {
 		struct mig_stat zero = { .count = 0 };
-		__builtin_memcpy(zero.comm, ctx->comm, sizeof(zero.comm));
+		__builtin_memcpy(zero.comm, comm, sizeof(zero.comm));
 		if (bpf_map_update_elem(&mig_proc, &tgid, &zero, BPF_NOEXIST) == 0)
 			m = bpf_map_lookup_elem(&mig_proc, &tgid);
 	}

@@ -13,6 +13,13 @@ package profile
 //  3. 解析时 pc → 文件偏移：foff = pc - map.start + map.offset，再在该文件的
 //     符号表里二分定位 —— 这样 PIE/ASLR 下的相对地址天然正确。
 //
+// GNU Build ID（manage-agent#62）：每个映射文件另解析 .note.gnu.build-id
+// （节头被剥离时回退扫 PT_NOTE 段），得到 path → build_id 索引并随
+// profile.artifact / profile.pprof 上报——strip 后的二进制（无 symtab 但有
+// Build ID）据此与外部符号源（debuginfod / 本地 debuginfo 按 build-id 键）
+// 关联；Build ID 缺失时 build_id_quality 显式标 unsupported + 原因，
+// 不静默降级。
+//
 // 诚实边界（与 internal/ksym 同一套原则）：
 //   - 任何一步读不到（无权限看 /proc/<pid>/maps、二进制被 strip 掉 symtab、
 //     文件已被删除、非 ELF）→ 返回错误，探针回退为十六进制原始地址，
@@ -24,11 +31,15 @@ package profile
 
 import (
 	"debug/elf"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 )
 
 // IO 钩子：测试注入 fixture；生产读 /proc/<pid>/maps 与真实 ELF。
@@ -59,6 +70,9 @@ type userSymbol struct {
 type userSymTable struct {
 	maps  []userMapping
 	files map[string][]userSymbol
+	// buildIDs 是 path → GNU Build ID（#62）。与符号表**独立**收集：strip 后
+	// 的文件没有符号也照样留下 Build ID，供外部符号源（按 build-id 键）关联。
+	buildIDs map[string]string
 }
 
 // parseProcMaps 解析 /proc/<pid>/maps 文本，只保留可执行且带文件路径的映射。
@@ -184,8 +198,87 @@ func elfSymbols(path string) ([]userSymbol, error) {
 	return out, nil
 }
 
+// ---- GNU Build ID（#62） ----
+
+// ntGNUBuildID 是 GNU Build ID note 类型（include/uapi/linux/elfnote.h）。
+const ntGNUBuildID = 3
+
+// noteAlign 是 ELF note 头之后 name/desc 各自的 4 字节对齐步长。
+const noteAlign = 4
+
+// parseBuildIDNotes 从一段 note 数据（.note.gnu.build-id 节或 PT_NOTE 段）
+// 里取出 GNU Build ID 的十六进制串。形状（逐条）：
+//
+//	namesz(4) descsz(4) type(4) name[pad4] desc[pad4]
+//
+// 找不到 GNU build-id 返回 ok=false——调用方如实标注 unsupported，绝不编造。
+func parseBuildIDNotes(bo binary.ByteOrder, data []byte) (string, bool) {
+	align := func(n int) int { return (n + noteAlign - 1) &^ (noteAlign - 1) }
+	off := 0
+	for off+12 <= len(data) {
+		namesz := int(bo.Uint32(data[off:]))
+		descsz := int(bo.Uint32(data[off+4:]))
+		typ := bo.Uint32(data[off+8:])
+		off += 12
+		// 溢出/越界防御：损坏的 note 直接判定解析失败（不越界读）。
+		if namesz < 0 || namesz > len(data)-off {
+			return "", false
+		}
+		name := data[off : off+namesz]
+		off = align(off + namesz)
+		if descsz < 0 || off > len(data) || descsz > len(data)-off {
+			return "", false
+		}
+		desc := data[off : off+descsz]
+		off = align(off + descsz)
+		if typ == ntGNUBuildID && namesz >= 4 && string(name[:4]) == "GNU\x00" && descsz > 0 {
+			return hex.EncodeToString(desc), true
+		}
+	}
+	return "", false
+}
+
+// elfBuildID 解析已打开 ELF 的 GNU Build ID：优先 .note.gnu.build-id 节，
+// 节头被剥离（部分 strip 形态）时回退扫 PT_NOTE 段。两者都没有 → false。
+func elfBuildID(f *elf.File) (string, bool) {
+	if s := f.Section(".note.gnu.build-id"); s != nil {
+		if data, err := s.Data(); err == nil {
+			if id, ok := parseBuildIDNotes(f.ByteOrder, data); ok {
+				return id, true
+			}
+		}
+	}
+	const maxNoteSize = 1 << 20 // note 段本该几百字节；异常大直接跳过防 OOM
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_NOTE || p.Filesz == 0 || p.Filesz > maxNoteSize {
+			continue
+		}
+		buf := make([]byte, p.Filesz)
+		if _, err := p.ReadAt(buf, 0); err != nil {
+			continue
+		}
+		if id, ok := parseBuildIDNotes(f.ByteOrder, buf); ok {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// elfBuildIDPath 打开 path 并解析 Build ID（打开失败返回 err）。
+// 找到但没有 GNU build-id 段时 ok=false、err=nil（缺 Build ID 不是 IO 错误）。
+func elfBuildIDPath(path string) (string, bool, error) {
+	f, err := openELF(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	id, ok := elfBuildID(f)
+	return id, ok, nil
+}
+
 // loadUserSymTable 为 pid 构建用户态符号表（探针启动时调用一次）。
-// 任何一步失败都返回错误：调用方保留 nil 表，foldChain 逐帧回退十六进制。
+// 有可符号化文件**或**有 Build ID 即算成功：strip 后的二进制没有符号表，
+// 但 Build ID 仍要留下（#62 关联符号源）；两者皆无才回退 nil 表。
 func loadUserSymTable(pid int) (*userSymTable, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("usersym: invalid pid %d", pid)
@@ -200,10 +293,20 @@ func loadUserSymTable(pid int) (*userSymTable, error) {
 	}
 
 	files := make(map[string][]userSymbol, len(maps))
+	buildIDs := make(map[string]string, len(maps))
+	seen := make(map[string]bool, len(maps))
 	var lastErr error
 	for _, m := range maps {
-		if _, seen := files[m.path]; seen {
+		if seen[m.path] {
 			continue
+		}
+		seen[m.path] = true
+		// Build ID 与符号表独立收集：文件被 strip（elfSymbols 报错）时
+		// Build ID 照样入表，二者互不牵连。
+		if id, ok, idErr := elfBuildIDPath(m.path); ok {
+			buildIDs[m.path] = id
+		} else if idErr != nil {
+			lastErr = idErr
 		}
 		syms, err := elfSymbols(m.path)
 		if err != nil {
@@ -212,13 +315,13 @@ func loadUserSymTable(pid int) (*userSymTable, error) {
 		}
 		files[m.path] = syms
 	}
-	if len(files) == 0 {
+	if len(files) == 0 && len(buildIDs) == 0 {
 		if lastErr == nil {
 			lastErr = fmt.Errorf("usersym: pid %d: no symbolizable mapping", pid)
 		}
 		return nil, lastErr
 	}
-	return &userSymTable{maps: maps, files: files}, nil
+	return &userSymTable{maps: maps, files: files, buildIDs: buildIDs}, nil
 }
 
 // Resolve 把用户态 PC 解析为 "func" 或 "func+0xOFF"。
@@ -268,9 +371,45 @@ func (t *userSymTable) Resolve(pc uint64) (string, bool) {
 }
 
 // symbolizationLabel 是 profile.artifact 里 symbolization 字段的如实标注。
+// 表存在但没有任何可符号化文件（全部被 strip、只剩 Build ID）时仍标
+// raw-address——Build ID 只是关联键，不冒充符号。
 func (t *userSymTable) symbolizationLabel() string {
-	if t == nil {
+	if t == nil || len(t.files) == 0 {
 		return "kernel=kallsyms, user=raw-address"
 	}
 	return "kernel=kallsyms, user=elf-symtab"
+}
+
+// BuildIDList 返回 path → GNU Build ID 的列表形态（按 path 升序，确定性输出），
+// 供 profile.artifact / profile.pprof 的 build_ids 字段上报。
+func (t *userSymTable) BuildIDList() []map[string]any {
+	out := make([]map[string]any, 0)
+	if t == nil || len(t.buildIDs) == 0 {
+		return out
+	}
+	out = make([]map[string]any, 0, len(t.buildIDs))
+	paths := make([]string, 0, len(t.buildIDs))
+	for p := range t.buildIDs {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		out = append(out, map[string]any{"path": p, "build_id": t.buildIDs[p]})
+	}
+	return out
+}
+
+// BuildIDQuality 是 build-id 维度的质量标注（#62 判据 3：缺失显式标
+// unsupported + 原因，绝不静默失败）：
+//   - 表都没建起来（全机采样 / maps 读不到）→ unsupported + 该原因；
+//   - 有映射但没有一个文件带 GNU Build ID → unsupported + 原因；
+//   - 至少一个文件带 Build ID → valid（未带的文件在 build_ids 里缺席即事实）。
+func (t *userSymTable) BuildIDQuality() (quality string, reason string) {
+	if t == nil {
+		return features.QualityUnsupported, "user mappings not loaded (whole-machine sampling or /proc/<pid>/maps unreadable)"
+	}
+	if len(t.buildIDs) == 0 {
+		return features.QualityUnsupported, "no .note.gnu.build-id in mapped ELFs"
+	}
+	return features.QualityValid, ""
 }

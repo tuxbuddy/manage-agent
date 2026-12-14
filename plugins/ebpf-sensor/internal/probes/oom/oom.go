@@ -58,6 +58,7 @@ type Probe struct {
 	interval time.Duration
 	agentID  string
 	rep      features.Report
+	cri      probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
 
 	mu         sync.Mutex
 	objs       *oomObjects
@@ -69,6 +70,9 @@ type Probe struct {
 	enrichMu    sync.Mutex
 	enrichCache map[uint32]enrichEntry
 }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#61；Start 前调用）。
+func (p *Probe) SetContainerEnricher(e probes.ContainerEnricher) { p.cri = e }
 
 // enrichEntry 是 pid → {comm, tgid} 的短 TTL 缓存条目。
 type enrichEntry struct {
@@ -284,13 +288,15 @@ func (p *Probe) handleEvent(raw []byte) {
 			"quality":      features.QualityValid,
 			"agent_id":     p.agentID,
 		}
+		// #61：被杀进程的容器标签并入事件标签（宿主进程/未解析 → 不合入）。
+		probes.MergeContainerLabels(labels, p.cri, evt.Pid)
 		if err := p.em.EmitEvent(Kind, 1, bpfevent.EventOptions{Labels: labels}); err != nil {
 			_ = p.em.EmitSensorRecord("probe.status", map[string]any{
 				"probe": Name, "phase": "emit-error", "reason": err.Error(),
 			})
 		}
 	case 2: // 异常退出（传感器本地记录；契约 kind 表无进程生命周期事件）
-		_ = p.em.EmitSensorRecord("proc.exit", map[string]any{
+		fields := map[string]any{
 			"probe":       Name,
 			"pid":         evt.Pid,
 			"tgid":        evt.Tgid,
@@ -302,7 +308,10 @@ func (p *Probe) handleEvent(raw []byte) {
 			"observed_at": now,
 			"quality":     features.QualityValid,
 			"agent_id":    p.agentID,
-		})
+		}
+		// #61：退出进程的容器标签并入记录（同上，未解析不合入）。
+		probes.MergeContainerLabels(fields, p.cri, evt.Pid)
+		_ = p.em.EmitSensorRecord("proc.exit", fields)
 	}
 }
 

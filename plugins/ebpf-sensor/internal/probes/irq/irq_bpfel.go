@@ -28,6 +28,15 @@ type irqIrqCounters struct {
 	OutOfRange   uint64
 }
 
+type irqMigLayout struct {
+	_        structs.HostLayout
+	Valid    uint32
+	Fixed    uint32
+	CommOff  uint32
+	CommDloc uint32
+	PidOff   uint32
+}
+
 type irqMigStat struct {
 	_     structs.HostLayout
 	Count uint64
@@ -70,6 +79,7 @@ const (
 	irqMapIrqCounters     = "irq_counters"
 	irqMapIrqStats        = "irq_stats"
 	irqMapIrqTs           = "irq_ts"
+	irqMapMigCfg          = "mig_cfg"
 	irqMapMigProc         = "mig_proc"
 	irqMapSoftirqStats    = "softirq_stats"
 	irqMapSoftirqTs       = "softirq_ts"
@@ -144,6 +154,7 @@ type irqMapSpecs struct {
 	IrqCounters  *ebpf.MapSpec `ebpf:"irq_counters"`
 	IrqStats     *ebpf.MapSpec `ebpf:"irq_stats"`
 	IrqTs        *ebpf.MapSpec `ebpf:"irq_ts"`
+	MigCfg       *ebpf.MapSpec `ebpf:"mig_cfg"`
 	MigProc      *ebpf.MapSpec `ebpf:"mig_proc"`
 	SoftirqStats *ebpf.MapSpec `ebpf:"softirq_stats"`
 	SoftirqTs    *ebpf.MapSpec `ebpf:"softirq_ts"`
@@ -182,6 +193,7 @@ type irqMaps struct {
 	IrqCounters  *ebpf.Map `ebpf:"irq_counters"`
 	IrqStats     *ebpf.Map `ebpf:"irq_stats"`
 	IrqTs        *ebpf.Map `ebpf:"irq_ts"`
+	MigCfg       *ebpf.Map `ebpf:"mig_cfg"`
 	MigProc      *ebpf.Map `ebpf:"mig_proc"`
 	SoftirqStats *ebpf.Map `ebpf:"softirq_stats"`
 	SoftirqTs    *ebpf.Map `ebpf:"softirq_ts"`
@@ -196,6 +208,7 @@ func (m *irqMaps) Close() error {
 		m.IrqCounters,
 		m.IrqStats,
 		m.IrqTs,
+		m.MigCfg,
 		m.MigProc,
 		m.SoftirqStats,
 		m.SoftirqTs,

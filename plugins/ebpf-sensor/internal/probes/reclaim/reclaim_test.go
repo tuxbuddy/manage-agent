@@ -613,3 +613,53 @@ func histSummaryFromJSON(raw []byte) (bpfevent.HistogramSummary, error) {
 	}
 	return bpfevent.HistogramSummaryOf(obj)
 }
+
+// ---- #63 memcg 回收入口路径标注 ----
+
+// TestReclaimScopeLabel 窗口级路径拆分：direct / memcg / mixed / none。
+// 绝不把 memcg 路径冒充成 direct（6.8+ 实测 direct 对 pod 限额不发射）。
+func TestReclaimScopeLabel(t *testing.T) {
+	cases := []struct {
+		begins, memcg uint64
+		want          string
+	}{
+		{0, 0, "none"},
+		{10, 0, "direct"},
+		{0, 10, "memcg"},
+		{7, 7, "memcg"},
+		{10, 7, "mixed"},
+	}
+	for _, c := range cases {
+		if got := reclaimScopeLabel(c.begins, c.memcg); got != c.want {
+			t.Errorf("reclaimScopeLabel(%d, %d) = %q, want %q", c.begins, c.memcg, got, c.want)
+		}
+	}
+}
+
+// TestReclaimStatsCarryMemcgScope reclaim.stats 必须带 memcg_begins 与 scope，
+// 否则「memcg 路径已接入」在输出上不可观测（等于没接）。
+func TestReclaimStatsCarryMemcgScope(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "node-1")
+	w := newWindow()
+	w.Begins = 10
+	w.MemcgBegins = 4
+	if err := p.emit(&w); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	var stats map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "reclaim.stats" {
+			stats = r
+		}
+	}
+	if stats == nil {
+		t.Fatal("应发射 reclaim.stats")
+	}
+	if stats["memcg_begins"] != uint64(4) {
+		t.Fatalf("memcg_begins = %v", stats["memcg_begins"])
+	}
+	if stats["scope"] != "mixed" {
+		t.Fatalf("scope = %v, want mixed", stats["scope"])
+	}
+}

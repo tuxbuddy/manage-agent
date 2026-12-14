@@ -111,6 +111,7 @@ type Probe struct {
 	orphanTTL     time.Duration
 	agentID       string
 	rep           features.Report
+	cri           probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
 
 	devNames   map[uint32]string
 	devNamesMu sync.Mutex
@@ -120,11 +121,68 @@ type Probe struct {
 	errTokens map[uint32]*errTokenBucket
 	errCum    map[uint32]map[uint32]uint64
 
+	// #61：慢 IO Top 维度（容器富化的 pid 抓手）——drainEvents 逐条累计
+	// (dev,tgid) 计数，emitWindow 快照后清零，取每设备 Top-1 挂到
+	// blockio.latency 事件标签上。有界：超 slowTopMax 条只累计已见键
+	// （新键丢弃并计数），慢 IO 事件本身另有每设备令牌桶限速。
+	slowMu       sync.Mutex
+	slowByDevPid map[devPidKey]uint64
+	slowTopDrop  uint64
+
 	mu         sync.Mutex
 	objs       *blockioObjects
 	links      []link.Link
 	ringReader *ringbuf.Reader
 	closed     bool
+}
+
+// slowTopMax 是 (dev,tgid) 累计表的条目上限（基数保护，超出只累计已见键）。
+const slowTopMax = 4096
+
+// devPidKey 是慢 IO 累计表的键（按设备分别取 Top-1，与 per-device 事件对齐）。
+type devPidKey struct {
+	dev  uint32
+	tgid uint32
+}
+
+// slowTopEntry 是某设备窗口内慢 IO 最多的进程。
+type slowTopEntry struct {
+	Tgid  uint32
+	Count uint64
+}
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#61；Start 前调用）。
+func (p *Probe) SetContainerEnricher(e probes.ContainerEnricher) { p.cri = e }
+
+// observeSlow 累计一条慢 IO 的 (dev,tgid) 计数（drainEvents goroutine 调用）。
+func (p *Probe) observeSlow(dev, tgid uint32) {
+	p.slowMu.Lock()
+	defer p.slowMu.Unlock()
+	if p.slowByDevPid == nil {
+		p.slowByDevPid = map[devPidKey]uint64{}
+	}
+	k := devPidKey{dev: dev, tgid: tgid}
+	if _, ok := p.slowByDevPid[k]; !ok && len(p.slowByDevPid) >= slowTopMax {
+		p.slowTopDrop++
+		return
+	}
+	p.slowByDevPid[k]++
+}
+
+// snapshotSlowTop 取出各设备窗口内慢 IO 最多的 tgid 并清空累计（每窗口一次）。
+// 平局取 tgid 小者（确定性，便于断言）。
+func (p *Probe) snapshotSlowTop() map[uint32]slowTopEntry {
+	p.slowMu.Lock()
+	defer p.slowMu.Unlock()
+	out := map[uint32]slowTopEntry{}
+	for k, n := range p.slowByDevPid {
+		cur, ok := out[k.dev]
+		if !ok || n > cur.Count || (n == cur.Count && k.tgid < cur.Tgid) {
+			out[k.dev] = slowTopEntry{Tgid: k.tgid, Count: n}
+		}
+	}
+	p.slowByDevPid = map[devPidKey]uint64{}
+	return out
 }
 
 // New 构造探针；slowThreshold 为慢 IO 阈值（<=0 取默认 100ms）。
@@ -280,34 +338,44 @@ func (p *Probe) drainEvents(ctx context.Context) {
 			})
 			continue
 		}
-		dir := "read"
-		if evt.Dir == 1 {
-			dir = "write"
-		}
-		// #46：撞键快照消费的慢 IO 事件逐条显式降级（伙伴归属不确定）。
-		quality := features.QualityValid
-		var reason string
-		if evt.Contended != 0 {
-			quality = qualityDegraded
-			reason = "同扇区并发在途配对冲突：请求身份不可区分，该延迟配对为近似"
-		}
-		fields := map[string]any{
-			"probe":       Name,
-			"dev":         formatDev(evt.Dev),
-			"dev_name":    p.deviceName(evt.Dev),
-			"delta_us":    evt.DeltaUS,
-			"bytes":       evt.Bytes,
-			"dir":         dir,
-			"pid":         evt.Tgid,
-			"comm":        evt.Comm,
-			"observed_at": bpfevent.NowRFC3339UTC(),
-			"quality":     quality,
-		}
-		if reason != "" {
-			fields["degraded_reason"] = reason
-		}
+		fields := p.slowFields(evt)
+		// #61：累计 (dev,tgid) 供窗口事件取 Top-1（见 snapshotSlowTop）。
+		p.observeSlow(evt.Dev, evt.Tgid)
 		_ = p.em.EmitSensorRecord("blockio.slow", fields)
 	}
+}
+
+// slowFields 构造 blockio.slow 记录字段并合入该 pid 的容器标签（#61；
+// 纯逻辑，供单测）。富化器缺席 / pid 未解析 → 一个容器键都不合入。
+func (p *Probe) slowFields(evt SlowIOEvent) map[string]any {
+	dir := "read"
+	if evt.Dir == 1 {
+		dir = "write"
+	}
+	// #46：撞键快照消费的慢 IO 事件逐条显式降级（伙伴归属不确定）。
+	quality := features.QualityValid
+	var reason string
+	if evt.Contended != 0 {
+		quality = qualityDegraded
+		reason = "同扇区并发在途配对冲突：请求身份不可区分，该延迟配对为近似"
+	}
+	fields := map[string]any{
+		"probe":       Name,
+		"dev":         formatDev(evt.Dev),
+		"dev_name":    p.deviceName(evt.Dev),
+		"delta_us":    evt.DeltaUS,
+		"bytes":       evt.Bytes,
+		"dir":         dir,
+		"pid":         evt.Tgid,
+		"comm":        evt.Comm,
+		"observed_at": bpfevent.NowRFC3339UTC(),
+		"quality":     quality,
+	}
+	if reason != "" {
+		fields["degraded_reason"] = reason
+	}
+	probes.MergeContainerLabels(fields, p.cri, evt.Tgid)
+	return fields
 }
 
 // run 是采集主循环。
@@ -538,6 +606,11 @@ func (p *Probe) emitWindow(st windowStats) error {
 			st.Counters.KeyCollisions)
 	}
 
+	// #61：取本窗口各设备慢 IO Top-1 进程（drainEvents 逐条累计），挂到
+	// blockio.latency 事件标签——设备级聚合由此获得 pid 维度，容器标签
+	// 才有落点（未解析则只留 top_pid，不合入容器键）。
+	slowTops := p.snapshotSlowTop()
+
 	for _, d := range st.Devs {
 		if histolog.Total(d.Agg.Slots) == 0 {
 			continue
@@ -563,6 +636,11 @@ func (p *Probe) emitWindow(st windowStats) error {
 		}
 		if degradedReason != "" {
 			labels["degraded_reason"] = degradedReason
+		}
+		if t, ok := slowTops[d.Dev]; ok && t.Tgid != 0 {
+			labels["top_pid"] = t.Tgid
+			labels["top_slow_count"] = t.Count
+			probes.MergeContainerLabels(labels, p.cri, t.Tgid)
 		}
 		extra := map[string]any{
 			"throughput_bps": float64(d.Agg.RdBytes+d.Agg.WrBytes) / windowS,

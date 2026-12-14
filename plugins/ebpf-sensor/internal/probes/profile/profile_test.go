@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 )
 
@@ -468,5 +469,95 @@ func TestEmitPprofRecord(t *testing.T) {
 	art := recs[0]
 	if art["actual_duration_s"].(float64) != 0.042 || art["bytes"].(int) == 0 {
 		t.Fatalf("profile.artifact 实际时长/字节数错误: %v", art)
+	}
+}
+
+// ---- #62 Build ID 制品字段 ----
+
+// TestEmitBuildIDFields profile.artifact / profile.pprof 都要上报
+// build_ids 索引与 build_id_quality 标注（缺失显式 unsupported + 原因）。
+func TestEmitBuildIDFields(t *testing.T) {
+	const path = "/usr/bin/demo"
+	buildID := fixtureBuildIDHex
+
+	// 有 Build ID：valid + 索引。
+	em := &recEmitter{}
+	p := New(em, 0, 99, time.Second, -1, "", "node-1")
+	p.ksyms = ksym.NewSource(strSource(kallsymsFixture))
+	p.usersyms = &userSymTable{
+		maps:     []userMapping{{start: 0x400000, end: 0x500000, path: path}},
+		files:    map[string][]userSymbol{path: {{fileOff: 0x10, size: 0x20, name: "main"}}},
+		buildIDs: map[string]string{path: buildID},
+	}
+	p.emit(&fakeSink{cpus: 2}, map[string]uint64{"main": 1}, time.Now(), time.Second)
+
+	recs := em.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("应发 profile.artifact + profile.pprof: %d", len(recs))
+	}
+	art := recs[0]
+	if art["build_id_quality"] != features.QualityValid {
+		t.Fatalf("artifact build_id_quality = %v, want valid", art["build_id_quality"])
+	}
+	if reason, _ := art["build_id_reason"].(string); reason != "" {
+		t.Fatalf("valid 时 build_id_reason 应为空: %q", reason)
+	}
+	ids, ok := art["build_ids"].([]map[string]any)
+	if !ok || len(ids) != 1 || ids[0]["path"] != path || ids[0]["build_id"] != buildID {
+		t.Fatalf("artifact build_ids = %v", art["build_ids"])
+	}
+
+	// pprof 记录同样带索引与标注。
+	pp := recs[1]
+	if pp["record"] != "profile.pprof" {
+		t.Fatalf("第二条 = %v", pp["record"])
+	}
+	if pp["build_id_quality"] != features.QualityValid {
+		t.Fatalf("pprof build_id_quality = %v", pp["build_id_quality"])
+	}
+	if ids, ok := pp["build_ids"].([]map[string]any); !ok || len(ids) != 1 || ids[0]["build_id"] != buildID {
+		t.Fatalf("pprof build_ids = %v", pp["build_ids"])
+	}
+	// pprof protobuf 的 string_table 里带上 build_ids（制品自身可关联符号源）。
+	raw, err := base64.StdEncoding.DecodeString(pp["pprof"].(string))
+	if err != nil {
+		t.Fatalf("base64: %v", err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("gzip: %v", err)
+	}
+	plain, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	fields, err := decodePprof(plain)
+	if err != nil {
+		t.Fatalf("decode pprof: %v", err)
+	}
+	var found bool
+	for _, f := range fields {
+		if f.field == pprofFieldStringTable && strings.Contains(string(f.bytes), "build_ids: "+path+"="+buildID) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("pprof string_table 应含 build_ids 注释")
+	}
+
+	// 无 Build ID（表都建不起来，如全机采样）：显式 unsupported + 原因。
+	em2 := &recEmitter{}
+	p2 := New(em2, 0, 99, time.Second, -1, "", "node-1")
+	p2.ksyms = ksym.NewSource(strSource(kallsymsFixture))
+	p2.emit(&fakeSink{cpus: 1}, map[string]uint64{"main": 1}, time.Now(), time.Second)
+	art2 := em2.snapshot()[0]
+	if art2["build_id_quality"] != features.QualityUnsupported {
+		t.Fatalf("缺 Build ID 时 build_id_quality = %v, want unsupported", art2["build_id_quality"])
+	}
+	if reason, _ := art2["build_id_reason"].(string); reason == "" {
+		t.Fatal("缺 Build ID 必须给出原因（不静默失败）")
+	}
+	if ids, ok := art2["build_ids"].([]map[string]any); !ok || len(ids) != 0 {
+		t.Fatalf("缺 Build ID 时 build_ids 应为空: %v", art2["build_ids"])
 	}
 }

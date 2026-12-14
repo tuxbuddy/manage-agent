@@ -286,3 +286,123 @@ func TestEmitterGoldenVector(t *testing.T) {
 		t.Fatalf("输出事件未通过黄金向量校验器: %v\nline=%s", err, line)
 	}
 }
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// schedContainerFixture 返回 pid 42 的容器标签（与 internal/cri 同键名）。
+func schedContainerFixture() fixtureEnricher {
+	return fixtureEnricher{42: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// schedWindow 构造带 Top 进程的窗口快照（Top[0].PID = 42）。
+func schedWindow() windowStats {
+	end := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	hist := make([]uint64, histolog.MaxSlots)
+	hist[4] = 10
+	return windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Hist:        hist,
+		PerCPUHist:  [][]uint64{hist},
+		Counters:    schedCpuCounters{Switches: 1500},
+		Procs:       map[uint32]schedProcStat{},
+		Top:         []procTop{{PID: 42, Comm: "ffmpeg", WaitNS: 160, WaitCount: 10}},
+	}
+}
+
+// TestEmitWindowContainerLabels 事件标签与 top 条目都带上 Top-1 进程的容器标签。
+func TestEmitWindowContainerLabels(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-test-1")
+	p.SetContainerEnricher(schedContainerFixture())
+
+	if err := p.emitWindow(schedWindow()); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	if len(fe.histogram) != 1 {
+		t.Fatalf("应发射 1 条直方图批次: %d", len(fe.histogram))
+	}
+	row := fe.histogram[0]
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := row.labels[k]; !ok {
+			t.Fatalf("事件标签缺少 %s: %v", k, row.labels)
+		}
+	}
+	if row.labels["namespace"] != "prod" || row.labels["top_pid"] != uint32(42) {
+		t.Fatalf("标签值错误: %v", row.labels)
+	}
+	// artifact 的 top 条目按各自 pid 也带容器标签。
+	top, ok := row.extra["top"].([]map[string]any)
+	if !ok || len(top) != 1 {
+		t.Fatalf("extra.top 形态错误: %v", row.extra["top"])
+	}
+	if top[0]["container_id"] == nil {
+		t.Fatalf("top 条目缺少容器标签: %v", top[0])
+	}
+	if err := bpfevent.ValidateEventMap(mustBatchEvent(t, row)); err != nil {
+		t.Fatalf("带容器标签的事件未过契约校验: %v", err)
+	}
+}
+
+// TestEmitWindowNoEnricher 富化器缺席（无 CRI socket / 探针关闭）时：
+// 容器键缺席但事件照常产出，绝不崩、绝不猜。
+func TestEmitWindowNoEnricher(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-test-1") // 不注入富化器
+
+	if err := p.emitWindow(schedWindow()); err != nil {
+		t.Fatalf("富化器缺席时事件应照常产出: %v", err)
+	}
+	if len(fe.histogram) != 1 {
+		t.Fatalf("应发射 1 条直方图批次: %d", len(fe.histogram))
+	}
+	row := fe.histogram[0]
+	if _, ok := row.labels["top_pid"]; !ok {
+		t.Fatalf("top_pid 与富化无关，应保留: %v", row.labels)
+	}
+	for _, k := range []string{"container_id", "namespace", "pod_name", "pod_uid"} {
+		if _, ok := row.labels[k]; ok {
+			t.Fatalf("富化器缺席不得出现容器键 %s: %v", k, row.labels)
+		}
+	}
+}
+
+// TestEmitWindowUnresolvedOmits 宿主进程（未解析）→ 容器键整体缺席。
+func TestEmitWindowUnresolvedOmits(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, "agent-test-1")
+	p.SetContainerEnricher(fixtureEnricher{}) // 一个 pid 都解析不了
+
+	st := schedWindow()
+	st.Top[0].PID = 7 // 宿主 pid
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	row := fe.histogram[0]
+	if row.labels["top_pid"] != uint32(7) {
+		t.Fatalf("top_pid 应保留: %v", row.labels)
+	}
+	if _, ok := row.labels["container_id"]; ok {
+		t.Fatalf("未解析不得合入容器标签: %v", row.labels)
+	}
+}
+
+// mustBatchEvent 把直方图批次还原成契约事件（标签过校验器用）。
+func mustBatchEvent(t *testing.T, row histRow) map[string]any {
+	t.Helper()
+	ev, err := bpfevent.HistogramBatchEvent(row.histJSON, row.kind, "2026-12-13T08:00:00Z", "ref-1")
+	if err != nil {
+		t.Fatalf("构造批次事件: %v", err)
+	}
+	return ev
+}

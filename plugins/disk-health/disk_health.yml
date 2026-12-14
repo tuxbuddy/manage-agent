@@ -4,6 +4,9 @@
 # SMART 不可达（USB 桥接/RAID）时兜底扫描 /dev/kmsg 的 I/O error 行。
 # 降级口径：smartctl 缺失 → kmsg-only（status=degraded + reason）；
 # 两者都不可用 → status=unsupported + reason，绝不静默假装健康。
+# 硬件旁路源（#57/#58）：EDAC（/sys/devices/system/edac）与 hwmon
+# （/sys/class/hwmon）独立接入，源缺失显式 unavailable + 原因；
+# 温度越界（sysfs 阈值或保守缺省）计入 disk_health.risk。
 name: disk_health
 cron: "0 * * * *"
 exec_path: /opt/manage-agent/plugins/disk_health/disk_health

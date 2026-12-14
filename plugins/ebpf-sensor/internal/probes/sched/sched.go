@@ -57,6 +57,7 @@ type Probe struct {
 	em       probes.Emitter
 	interval time.Duration
 	agentID  string
+	cri      probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
 
 	mu       sync.Mutex
 	links    []link.Link
@@ -73,6 +74,9 @@ func New(em probes.Emitter, interval time.Duration, agentID string) *Probe {
 	}
 	return &Probe{em: em, interval: interval, agentID: agentID}
 }
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#61；Start 前调用）。
+func (p *Probe) SetContainerEnricher(e probes.ContainerEnricher) { p.cri = e }
 
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
@@ -398,10 +402,19 @@ func (p *Probe) emitWindow(st windowStats) error {
 		labels["top_comm"] = st.Top[0].Comm
 		labels["top_wait_count"] = st.Top[0].WaitCount
 		labels["top_wait_ns"] = st.Top[0].WaitNS
+		// #61：Top-1 等待进程的容器标签并入事件标签（未解析/富化器缺席 → 不合入）。
+		probes.MergeContainerLabels(labels, p.cri, st.Top[0].PID)
 	}
 
-	// per-CPU 分位摘要与 Top-K 进程附加在产物记录上。
-	extra := map[string]any{"per_cpu": perCPUSummary(st.PerCPUHist), "top": topJSON(st.Top)}
+	// per-CPU 分位摘要与 Top-K 进程附加在产物记录上；每条 top 条目按自己的
+	// pid 合并容器标签（与 irq/reclaim 的逐条口径一致）。
+	top := topJSON(st.Top)
+	for _, e := range top {
+		if pid, ok := e["pid"].(uint32); ok {
+			probes.MergeContainerLabels(e, p.cri, pid)
+		}
+	}
+	extra := map[string]any{"per_cpu": perCPUSummary(st.PerCPUHist), "top": top}
 	return p.em.EmitHistogramBatch(Kind, histJSON, bpfevent.EventOptions{Labels: labels}, extra)
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"time"
 
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 )
@@ -28,7 +29,14 @@ type CollectResult struct {
 	Note    string // 附注（次要来源不可用、状态文件异常等）
 	Devices []DeviceResult
 	Kmsg    KmsgScan
-	StateOK bool // 趋势状态可用（可读或首跑可建）
+	EDAC    EDACResult // EDAC 内存纠错采集结论（issue #57）
+	Hwmon   HwmonResult // hwmon 采集结论（issue #58）
+	// PlatformRisks 是无法归属到磁盘的芯片温度越界（issue #58 判据 3，
+	// 指标以 scope=platform 进 disk_health.risk）。
+	PlatformRisks []PlatformRisk
+	// Lookback 是 kmsg 兜底扫描的时间窗口（证据 window 用，issue #59）。
+	Lookback time.Duration
+	StateOK  bool // 趋势状态可用（可读或首跑可建）
 }
 
 // metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。
@@ -130,6 +138,101 @@ func buildGroups(res *CollectResult) []*agent.MetricGroup {
 				StrValue: strPtr(truncTag(joined)),
 			})
 		}
+	}
+
+	// EDAC 内存纠错计数（issue #57）：按 mc 发计数（标签带 mc 与 dimm
+	// 列表），驱动提供逐条计数时再发 dimm 级；源缺失显式 unavailable +
+	// unsupported 质量标注（绝不发 0 计数冒充读数）。
+	if res.EDAC.Available {
+		for _, mc := range res.EDAC.MCs {
+			tags := map[string]string{"mc": mc.ID}
+			if len(mc.Dimms) > 0 {
+				labels := make([]string, 0, len(mc.Dimms))
+				for _, d := range mc.Dimms {
+					labels = append(labels, d.Label)
+				}
+				tags["dimms"] = truncTag(strings.Join(labels, "+"))
+			}
+			metrics = append(metrics,
+				&agent.Metric{Name: "disk_health.edac.ce_count", TsNs: now,
+					NumValue: fptr(float64(mc.CE)), Tags: tags},
+				&agent.Metric{Name: "disk_health.edac.ue_count", TsNs: now,
+					NumValue: fptr(float64(mc.UE)), Tags: cloneTags(tags)},
+			)
+			for _, d := range mc.Dimms {
+				if !d.HasCount {
+					continue
+				}
+				dtags := map[string]string{"mc": mc.ID, "dimm": d.Label}
+				metrics = append(metrics,
+					&agent.Metric{Name: "disk_health.edac.ce_count", TsNs: now,
+						NumValue: fptr(float64(d.CE)), Tags: dtags},
+					&agent.Metric{Name: "disk_health.edac.ue_count", TsNs: now,
+						NumValue: fptr(float64(d.UE)), Tags: cloneTags(dtags)},
+				)
+			}
+		}
+	} else {
+		reason := res.EDAC.Reason
+		if reason == "" {
+			reason = "EDAC 源未采集"
+		}
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.edac.unavailable", TsNs: now,
+			StrValue: strPtr(truncTag(reason)),
+			Tags:     map[string]string{"source": "edac", "quality": "unsupported"},
+		})
+	}
+
+	// hwmon 温度/电压/风扇（issue #58）：按芯片名 + 传感器名标签；
+	// 源缺失显式 unavailable + unsupported 标注（不伪造读数）。
+	if res.Hwmon.Available {
+		for _, chip := range res.Hwmon.Chips {
+			for _, t := range chip.Temps {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.temp_c", TsNs: now,
+					NumValue: fptr(float64(t.MilliC) / 1000),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": t.Label},
+				})
+			}
+			for _, v := range chip.Ins {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.voltage_v", TsNs: now,
+					NumValue: fptr(float64(v.Value) / 1000),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": v.Label},
+				})
+			}
+			for _, f := range chip.Fans {
+				metrics = append(metrics, &agent.Metric{
+					Name: "disk_health.hwmon.fan_rpm", TsNs: now,
+					NumValue: fptr(float64(f.Value)),
+					Tags:     map[string]string{"chip": chip.Name, "sensor": f.Label},
+				})
+			}
+		}
+	} else {
+		reason := res.Hwmon.Reason
+		if reason == "" {
+			reason = "hwmon 源未采集"
+		}
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.hwmon.unavailable", TsNs: now,
+			StrValue: strPtr(truncTag(reason)),
+			Tags:     map[string]string{"source": "hwmon", "quality": "unsupported"},
+		})
+	}
+
+	// 平台芯片温度越界（issue #58 判据 3）：无磁盘归属的芯片以
+	// scope=platform 进 disk_health.risk（dev=芯片名，与磁盘条目可区分）。
+	for _, p := range res.PlatformRisks {
+		level := p.Level
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.risk", TsNs: now, StrValue: &level,
+			Tags: map[string]string{
+				"dev": p.Chip, "scope": "platform", "level": p.Level,
+				"mode": res.Mode, "reason": truncTag(p.Reason),
+			},
+		})
 	}
 
 	return []*agent.MetricGroup{{Name: "disk_health", Metrics: metrics}}

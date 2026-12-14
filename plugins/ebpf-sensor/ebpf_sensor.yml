@@ -9,3 +9,130 @@ timeout: 30
 enable: false
 run_on_boot: false
 version: v0.2.0
+
+# SDK 协议版本与能力声明（issue #6 / #64）：与运行时 sdk.DeclarePluginCapabilities
+# 同一口径（plugins/sdk.Capabilities），控制面经插件清单（inventory）发现本插件
+# 「需要什么特权、跑哪些探针、风险多高」并参与权限判定。
+# 本插件不是 datachan 插件（不走 SDK 推送，-probe 输出 JSON Lines 到 stdout），
+# 因此不发握手帧；manifest 声明即节点侧的能力真相源。
+sdk_version: 1
+capabilities:
+  # 插件级聚合能力：取全部探针能力的上界（最高风险 = ebpf.net 的 high）。
+  name: linux.ebpf.sensor
+  version: v1
+  provider: manage-agent
+  # 能力最重的插件：加载内核 BPF 程序/映射（内核写入）+ 按需诊断探针，
+  # 诊断路径由控制面审批与节点本地策略（CheckAction("diagnosis.probe")）双重把关。
+  risk_level: high
+  # 纯采集类：不修改业务/系统数据；BPF 程序与 map 属传感器自有资源，
+  # 进程退出（或 -ttl 到期）即由内核回收。
+  read_only: true
+  approval_required: true
+  requirements:
+    os: linux
+    # CAP_BPF/CAP_PERFMON：≥5.8 加载 BPF 与 perf 采样；CAP_SYS_ADMIN：≤5.10
+    # 老内核的 bpf(2) 兜底与 tracefs 挂载；CAP_SYSLOG：/proc/kallsyms 符号地址
+    # （kptr_restrict=1 时非特权读到的是 0，内核栈符号化失效）。
+    privileges: [CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN, CAP_SYSLOG]
+    # 硬依赖（缺失则 -doctor 判 unsupported、探针整体跳过）；逐探针的额外需求
+    # （BTF、ringbuf/perfbuf 事件通道）由 -doctor 运行时探测，缺失时对应探针
+    # 显式降级/unsupported，不影响其余探针。
+    kernel_features: [bpf_syscall, tracefs, perf_event]
+  supports:
+    dry_run: true        # -doctor 只探测能力矩阵，不加载任何 BPF
+    idempotency: true    # 探针挂载/卸载幂等；-ttl 到期自动卸载，租约互斥防双挂
+    verification: true   # -doctor 输出结构化 JSON 报告，能力结论可复核
+  # 资源开销预算（#14 / #52）：sensor 级硬门槛。per-probe map 占用随 CPU 数
+  # 线性放大（per-CPU map），运行时由 internal/budget 在加载前逐探针估算并在
+  # map_bytes 内预留——超限探针拒绝加载（budget.status {phase: overload}）。
+  budget:
+    map_bytes: 33554432      # -map-budget 默认 32 MiB（跨探针共享）
+    rss_peak_mib: 50         # 常驻 RSS 峰值门槛（#52 实测收敛目标）
+    cpu_steady_percent: 1    # 稳态 CPU 门槛（#52 实测收敛目标）
+  # 探针能力清单（#64）：常驻探针（mode: resident）与按需诊断探针
+  # （mode: diagnosis）全覆盖。capability 命名与控制面 required_capability
+  # 一致（manage-service docs/DIAGNOSIS.md：ebpf.oncpu / ebpf.offcpu /
+  # ebpf.blockio / ebpf.net），其余常驻能力沿用同一 ebpf.* 命名空间。
+  # probe 名与 internal/features 注册表（DefaultRequirements）一一对应，
+  # 由 cmd/sensor/manifest_test.go 对账。
+  probes:
+    - probe: sched_runqlat
+      capability: ebpf.sched
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 2769     # 1 CPU 基线；per-CPU map 随 CPU 数线性放大
+    - probe: blockio_latency
+      capability: ebpf.blockio # 控制面 blockio_slow 诊断模板引用
+      mode: both              # 常驻聚合 + 按需慢 IO 诊断
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: medium      # blockio_slow 模板风险级
+      approval_required: true
+      map_kib_1cpu: 842
+    - probe: tcp_retrans
+      capability: ebpf.net      # 控制面 net_path 诊断模板引用
+      mode: both                # 常驻聚合 + 按需网络路径诊断
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: high          # net_path 模板：高危，需超管审批
+      approval_required: true
+      map_kib_1cpu: 978         # 含 #61 归属表 sock_owner + retrans_by_tgid
+    - probe: oom_events
+      capability: ebpf.oom
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 17
+    - probe: reclaim_skbdrop
+      capability: ebpf.reclaim
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 2417
+    - probe: vfs_pagefault
+      capability: ebpf.vfs
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 2042
+    - probe: irq_wakeup
+      capability: ebpf.irq
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 1335
+    - probe: offcpu
+      capability: ebpf.offcpu    # 控制面 sched_offcpu 诊断模板引用
+      mode: both                 # 常驻阻塞时间聚合 + 按需阻塞栈诊断
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: medium         # sched_offcpu 模板风险级
+      approval_required: true
+      map_kib_1cpu: 2405
+    - probe: profile_oncpu
+      capability: ebpf.oncpu     # 控制面 cpu_profile 诊断模板引用
+      mode: diagnosis            # 按需火焰图（限时采样，到期自动卸载）
+      read_only: true
+      side_effects: [perf_event_sampling]
+      risk_level: medium         # cpu_profile 模板风险级
+      approval_required: true
+      # 无 BPF map（perf_event 直挂采样），故无 map_kib_1cpu。
+    - probe: fs_ext4
+      capability: ebpf.fs
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 11

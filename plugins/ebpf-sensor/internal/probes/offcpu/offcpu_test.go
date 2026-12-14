@@ -11,6 +11,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 )
 
@@ -395,6 +396,58 @@ func TestFallbackDegradedAfterStarted(t *testing.T) {
 	if got := len(offcpuPhases(em)); got != 2 {
 		t.Fatalf("flush 应幂等，实际相位数: %d", got)
 	}
+
+	// #65：无栈变体下每个窗口 stats 都带 stack_quality=unsupported + 原因，
+	// 且不发射 offcpu.stacks（无栈可报就不报，绝不伪造栈内容）。
+	p.emit(newWindow())
+	stats := lastRecord(em, "offcpu.stats")
+	if stats == nil {
+		t.Fatal("应发 offcpu.stats")
+	}
+	if stats["stack_quality"] != features.QualityUnsupported {
+		t.Fatalf("stack_quality = %v, want %s", stats["stack_quality"], features.QualityUnsupported)
+	}
+	if reason, _ := stats["stack_reason"].(string); !strings.Contains(reason, "kernel stack capture unsupported") {
+		t.Fatalf("stack_reason 应带原始加载失败原因: %q", reason)
+	}
+	if stats["stack_capture_enabled"] != false {
+		t.Fatalf("stack_capture_enabled = %v, want false", stats["stack_capture_enabled"])
+	}
+	if rec := lastRecord(em, "offcpu.stacks"); rec != nil {
+		t.Fatalf("无栈内核不得发射 offcpu.stacks（不伪造栈）: %+v", rec)
+	}
+}
+
+// lastRecord 按发射顺序取最后一条指定名的记录；不存在返回 nil。
+func lastRecord(em *fakeEmitter, name string) map[string]any {
+	var out map[string]any
+	for _, r := range em.records {
+		if r["record"] == name {
+			out = r
+		}
+	}
+	return out
+}
+
+// TestEmitStatsStackQualityValid 有栈（正常加载）时 stack_quality=valid、
+// stack_reason 为空——标注只在真降级时出现，不给正常路径加噪音。
+func TestEmitStatsStackQualityValid(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{em: em, interval: defaultInterval, threshold: defaultThreshold, agentID: "n", stacksOn: true}
+	p.emit(newWindow())
+	stats := lastRecord(em, "offcpu.stats")
+	if stats == nil {
+		t.Fatal("应发 offcpu.stats")
+	}
+	if stats["stack_quality"] != features.QualityValid {
+		t.Fatalf("stack_quality = %v, want %s", stats["stack_quality"], features.QualityValid)
+	}
+	if reason, _ := stats["stack_reason"].(string); reason != "" {
+		t.Fatalf("valid 时 stack_reason 应为空, got %q", reason)
+	}
+	if stats["stack_capture_enabled"] != true {
+		t.Fatalf("stack_capture_enabled = %v, want true", stats["stack_capture_enabled"])
+	}
 }
 
 func TestBothLoadsFailStructured(t *testing.T) {
@@ -415,5 +468,73 @@ func TestBothLoadsFailStructured(t *testing.T) {
 	}
 	if ph := offcpuPhases(em); len(ph) != 0 {
 		t.Fatalf("失败路径也不应在 Start 内发状态（runner 统一发 failed）: %v", ph)
+	}
+}
+
+// ---- #61 容器富化（fixture enricher） ----
+
+// fixtureEnricher 是容器富化假件：只解析显式登记的 pid。
+type fixtureEnricher map[uint32]map[string]any
+
+func (f fixtureEnricher) Labels(pid uint32) map[string]any { return f[pid] }
+
+// offcpuContainerFixture 返回 pid 4242 的容器标签（与 internal/cri 同键名）。
+func offcpuContainerFixture() fixtureEnricher {
+	return fixtureEnricher{4242: {
+		"container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"namespace":    "prod",
+		"pod_name":     "web-7f9d",
+		"pod_uid":      "11111111-2222-3333-4444-555555555555",
+	}}
+}
+
+// TestEmitStacksContainerLabels offcpu.stacks 条目按各自 pid 落容器标签。
+func TestEmitStacksContainerLabels(t *testing.T) {
+	em := &fakeEmitter{}
+	p := &Probe{em: em, interval: defaultInterval, threshold: defaultThreshold, agentID: "n", stacksOn: true}
+	p.SetContainerEnricher(offcpuContainerFixture())
+
+	w := newWindow()
+	w.WindowStart = mustTime(t, "2026-12-12T00:00:00Z")
+	w.WindowEnd = mustTime(t, "2026-12-12T00:00:15Z")
+	w.StackOK = 2
+	w.Stacks = []stackAgg{
+		{PID: 4242, Comm: "postgres", WaitClass: 2, Count: 3, TotalNS: 900, Stack: "schedule;io_schedule"},
+		{PID: 7, Comm: "kworker", WaitClass: 2, Count: 1, TotalNS: 100, Stack: "schedule"},
+	}
+	p.emit(w)
+
+	rec := lastRecord(em, "offcpu.stacks")
+	if rec == nil {
+		t.Fatal("应发射 offcpu.stacks")
+	}
+	entries, ok := rec["stacks"].([]map[string]any)
+	if !ok || len(entries) != 2 {
+		t.Fatalf("stacks 形态错误: %v", rec["stacks"])
+	}
+	if entries[0]["container_id"] == nil || entries[0]["namespace"] != "prod" {
+		t.Fatalf("可解析条目缺少容器标签: %v", entries[0])
+	}
+	// 未解析的宿主 pid → 条目仍在，但不合入容器键（绝不猜）。
+	if _, ok := entries[1]["container_id"]; ok {
+		t.Fatalf("未解析条目不得合入容器标签: %v", entries[1])
+	}
+
+	// 富化器缺席：条目照常产出，容器键整体缺席。
+	em2 := &fakeEmitter{}
+	p2 := &Probe{em: em2, interval: defaultInterval, threshold: defaultThreshold, agentID: "n", stacksOn: true}
+	w2 := newWindow()
+	w2.WindowStart = w.WindowStart
+	w2.WindowEnd = w.WindowEnd
+	w2.StackOK = 1
+	w2.Stacks = []stackAgg{{PID: 4242, Comm: "postgres", Count: 1, Stack: "schedule"}}
+	p2.emit(w2)
+	rec2 := lastRecord(em2, "offcpu.stacks")
+	entries2 := rec2["stacks"].([]map[string]any)
+	if entries2[0]["container_id"] != nil {
+		t.Fatalf("富化器缺席不得出现容器键: %v", entries2[0])
+	}
+	if entries2[0]["pid"] != uint32(4242) {
+		t.Fatalf("pid 与富化无关，应保留: %v", entries2[0])
 	}
 }

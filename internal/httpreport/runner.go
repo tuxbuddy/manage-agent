@@ -223,6 +223,18 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 					defer cancel()
 					return client.ReportOps(sendCtx, ids.id(), e.RefID, rpt)
 				},
+				// 诊断结果（#66）与 command/ops 同一条持久化补发路径。
+				kindDiagnosis: func(ctx context.Context, e outbox.Entry) error {
+					var rpt DiagnosisReport
+					if err := json.Unmarshal(e.Payload, &rpt); err != nil {
+						return fmt.Errorf("unmarshal outbox payload: %w", err)
+					}
+					rpt.Attempt = e.Attempt
+					rpt.FencingToken = e.FencingToken
+					sendCtx, cancel := context.WithTimeout(ctx, reportTimeout)
+					defer cancel()
+					return client.ReportDiagnosis(sendCtx, ids.id(), e.RefID, rpt)
+				},
 			}, log)
 			if cfg.Outbox.ReplayIntervalSec > 0 {
 				disp.SetInterval(time.Duration(cfg.Outbox.ReplayIntervalSec) * time.Second)
@@ -358,6 +370,14 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	if cfg.EnableOps {
 		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol, reportOutbox)
 		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
+		// 诊断任务执行器（#66）：与 ops 同门控（同属高危远程执行面——挂载
+		// eBPF 探针不新增配置项，跟随 enable_ops 显式开启）。
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			runDiagnosisLoop(runCtx, client, ids.id, cfg, appCfg, dataDir, log, pol, reportOutbox)
+		}()
+		log.Info("diagnosis task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {
 		go runMetricsLoop(runCtx, client, ids.id, cfg, log)

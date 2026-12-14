@@ -69,17 +69,63 @@ type Probe struct {
 	interval  time.Duration
 	agentID   string
 	rep       features.Report
-	sysfsPrev map[uint32]uint64 // 上一窗口 errors_count 基线（dev_t → 累计值）
-	sysfsOK   bool              // 是否已成功建立过一次 sysfs 基线
+	cri       probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
+	sysfsPrev map[uint32]uint64        // 上一窗口 errors_count 基线（dev_t → 累计值）
+	sysfsOK   bool                     // 是否已成功建立过一次 sysfs 基线
 
 	devNames   map[uint32]string
 	devNamesMu sync.Mutex
+
+	// #61：错误明细 tgid 累计（drainEvents 写、emitWindow 读并清零）——
+	// fs.errors 窗口记录由此获得 top_pid 维度。有界：超 fsTopMax 只累计已见键。
+	errMu      sync.Mutex
+	errByTgid  map[uint32]uint64
+	errTopDrop uint64
 
 	mu         sync.Mutex
 	objs       *fsObjects
 	links      []link.Link
 	ringReader *ringbuf.Reader
 	closed     bool
+}
+
+// fsTopMax 是错误 tgid 累计表的条目上限（基数保护）。
+const fsTopMax = 4096
+
+// SetContainerEnricher 注入 CRI 容器元数据富化器（#61；Start 前调用）。
+func (p *Probe) SetContainerEnricher(e probes.ContainerEnricher) { p.cri = e }
+
+// observeErr 累计一条错误明细的 tgid 计数（drainEvents goroutine 调用）。
+func (p *Probe) observeErr(tgid uint32) {
+	if tgid == 0 {
+		return // 未解析（如 kjournald 上下文读不到）→ 不进 Top，绝不猜
+	}
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	if p.errByTgid == nil {
+		p.errByTgid = map[uint32]uint64{}
+	}
+	if _, ok := p.errByTgid[tgid]; !ok && len(p.errByTgid) >= fsTopMax {
+		p.errTopDrop++
+		return
+	}
+	p.errByTgid[tgid]++
+}
+
+// takeErrTop 取出窗口内错误最多的 tgid 并清空累计（每窗口一次）。
+// 平局取 tgid 小者（确定性，便于断言）。
+func (p *Probe) takeErrTop() (uint32, uint64) {
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	var topPid uint32
+	var topN uint64
+	for tgid, n := range p.errByTgid {
+		if topPid == 0 || n > topN || (n == topN && tgid < topPid) {
+			topPid, topN = tgid, n
+		}
+	}
+	p.errByTgid = map[uint32]uint64{}
+	return topPid, topN
 }
 
 // New 构造探针。
@@ -217,17 +263,31 @@ func (p *Probe) drainEvents(ctx context.Context) {
 			continue
 		}
 		// 明细是 tracepoint 原样采样，无配对近似 → quality=valid。
-		_ = p.em.EmitSensorRecord("fs.error", map[string]any{
-			"probe":       Name,
-			"dev":         formatDev(evt.Dev),
-			"dev_name":    p.deviceName(evt.Dev),
-			"function":    evt.Function,
-			"line":        evt.Line,
-			"comm":        evt.Comm,
-			"observed_at": bpfevent.NowRFC3339UTC(),
-			"quality":     features.QualityValid,
-		})
+		fields := p.errorFields(evt)
+		// #61：累计 tgid 供窗口记录取 Top-1（见 takeErrTop）。
+		p.observeErr(evt.Tgid)
+		_ = p.em.EmitSensorRecord("fs.error", fields)
 	}
+}
+
+// errorFields 构造 fs.error 记录字段并合入该 tgid 的容器标签（#61；
+// 纯逻辑，供单测）。tgid=0（读不到）或富化器缺席 → 不合入任何容器键。
+func (p *Probe) errorFields(evt ErrorEvent) map[string]any {
+	fields := map[string]any{
+		"probe":       Name,
+		"dev":         formatDev(evt.Dev),
+		"dev_name":    p.deviceName(evt.Dev),
+		"function":    evt.Function,
+		"line":        evt.Line,
+		"comm":        evt.Comm,
+		"tgid":        evt.Tgid,
+		"observed_at": bpfevent.NowRFC3339UTC(),
+		"quality":     features.QualityValid,
+	}
+	if evt.Tgid != 0 {
+		probes.MergeContainerLabels(fields, p.cri, evt.Tgid)
+	}
+	return fields
 }
 
 // run 是采集主循环。
@@ -407,6 +467,13 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"detail_dropped": st.Counters.Dropped,
 		"per_dev":        perDev,
 	}
+	// #61：窗口内错误最多的触发任务 → top_pid 维度（无明细/未解析则缺席，
+	// 绝不把宿主进程猜成容器）。
+	if topPid, topN := p.takeErrTop(); topPid != 0 {
+		fields["top_pid"] = topPid
+		fields["top_err_count"] = topN
+		probes.MergeContainerLabels(fields, p.cri, topPid)
+	}
 	if len(reasons) > 0 {
 		fields["degraded_reason"] = strings.Join(dedupe(reasons), "; ")
 	}
@@ -484,11 +551,13 @@ type ErrorEvent struct {
 	Line     uint32
 	Function string
 	Comm     string
+	// Tgid 是触发错误的当前任务 tgid（#61 容器富化的 pid 抓手；0 = 未解析）。
+	Tgid uint32
 }
 
 // errorEventSize 必须与 C 侧 struct fs_error_event 一致
-// （ts 8 + dev 4 + line 4 + function 32 + comm 16 → 64）。
-const errorEventSize = 64
+// （ts 8 + dev 4 + line 4 + function 32 + comm 16 + tgid 4 → 68，按 8 对齐 → 72）。
+const errorEventSize = 72
 
 // decodeErrorEvent 从事件通道原始样本解码错误明细（host 字节序、固定偏移）。
 // 长度不符立即报错——C 结构漂移必须显式暴露，不允许静默错位。
@@ -503,6 +572,7 @@ func decodeErrorEvent(raw []byte) (ErrorEvent, error) {
 	out.Line = bo.Uint32(raw[12:16])
 	out.Function = strFromBytes(raw[16:48])
 	out.Comm = strFromBytes(raw[48:64])
+	out.Tgid = bo.Uint32(raw[64:68])
 	return out, nil
 }
 
