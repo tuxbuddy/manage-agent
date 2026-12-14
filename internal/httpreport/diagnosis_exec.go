@@ -4,6 +4,9 @@ package httpreport
 //
 //   - 白名单模板 → ebpf-sensor 探针映射（镜像 manage-service
 //     docs/DIAGNOSIS.md 的四模板注册表；非白名单结构化拒绝并留审计）；
+//   - required_capability 前置校验（manage-service#41，diagnosis_capability.go）：
+//     能力声明缺失 / 探针租约被他人占用 → 结构化 unsupported 拒收，探针
+//     从未挂载；本地策略禁用沿用 DENIED_BY_LOCAL_POLICY 口径；
 //   - 执行前过节点本地策略 CheckAction("diagnosis.probe")，并把策略快照写给
 //     sensor 的 -policy-file 闸门（进程内 + 传感器内两道同源闸）；
 //   - duration → -ttl（TTL 看门狗兜底卸载）+ 执行器强停时刻（先 TTL 后强停，
@@ -200,6 +203,10 @@ type diagnosisExecutor struct {
 	// sensorBin 非空时直接使用（测试注入）；空则按 confdir/dataDir/PATH 解析。
 	sensorBin string
 
+	// probeLeasePath 探针租约文件路径（required_capability 前置校验的租约
+	// 占用判定；生产用 probeLeaseDefaultPath，测试注入临时路径）。
+	probeLeasePath string
+
 	// 以下为可注入的时间/容量参数（测试用小值；生产用默认）。
 	ttlGrace    time.Duration
 	stopAfter   time.Duration
@@ -217,11 +224,12 @@ func newDiagnosisExecutor(client *Client, agentID func() uint64, cfg config.Cont
 	return &diagnosisExecutor{
 		client: client, agentID: agentID, cfg: cfg, appCfg: appCfg,
 		dataDir: dataDir, pol: pol, log: log,
-		ttlGrace:    diagnosisTTLGrace,
-		stopAfter:   diagnosisStopAfter,
-		stopGrace:   diagnosisStopGrace,
-		earlySettle: diagnosisEarlySettle,
-		maxEvidence: maxEvidenceBytes,
+		probeLeasePath: probeLeaseDefaultPath,
+		ttlGrace:       diagnosisTTLGrace,
+		stopAfter:      diagnosisStopAfter,
+		stopGrace:      diagnosisStopGrace,
+		earlySettle:    diagnosisEarlySettle,
+		maxEvidence:    maxEvidenceBytes,
 	}
 }
 
@@ -610,12 +618,20 @@ func (e *diagnosisExecutor) execute(run *diagnosisRun) DiagnosisReport {
 		})
 	}
 
-	// 1) 本地白名单：不认识的模板直接拒绝（不得挂载任何探针）。
+	// 1) 本地白名单 + required_capability 前置校验（manage-service#41）：
+	//    不认识的模板 / 能力未声明 / 探针租约被他人占用，一律结构化拒绝
+	//    （reason=unsupported capability=<name>），不得挂载任何探针。
 	tpl, known := diagnosisTemplates[tplName]
 	if !known {
 		e.log.Warn("diagnosis task rejected: template not in local whitelist",
 			"task_id", task.TaskID, "template", task.Template)
 		return reject(fmt.Sprintf("template %q is not in the diagnosis whitelist", task.Template))
+	}
+	if message := e.capabilityReject(task, tpl); message != "" {
+		e.log.Warn("diagnosis task rejected: required_capability unsupported",
+			"task_id", task.TaskID, "template", tplName,
+			"required_capability", task.RequiredCapability, "detail", message)
+		return reject(message)
 	}
 
 	// 2) 节点本地策略：与 sensor -policy-file 同一道 CheckAction 闸。
