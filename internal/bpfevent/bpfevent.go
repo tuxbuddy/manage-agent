@@ -51,7 +51,9 @@ type EventKind struct {
 // evidence-contract §4 已登记）；
 // blockio.q2g / q2d / d2c / io_size 为 #71 三段定位扩展（Q2G=进队列→获得
 // 请求、Q2D=进队列→下发驱动（含 Q2G）、D2C=下发→完成，语义对齐华佗
-// blk_iotrace；io_size 为首个 unit=bytes 的 kind）。
+// blk_iotrace；io_size 为首个 unit=bytes 的 kind）；
+// kernel.hung_task / kernel.softlockup 为 #73 内核异常事件扩展（hung_task
+// 检测器与软死锁 watchdog 事件，逐条 value=1 计数，含容器归属标签）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
@@ -76,6 +78,8 @@ var EventKinds = []EventKind{
 	{Kind: "blockio.q2d", Unit: "microseconds", Description: "块 I/O 延迟 Q2D（进队列→下发驱动）"},
 	{Kind: "blockio.d2c", Unit: "microseconds", Description: "块 I/O 延迟 D2C（下发→完成）"},
 	{Kind: "blockio.io_size", Unit: "bytes", Description: "块 I/O 大小分布"},
+	{Kind: "kernel.hung_task", Unit: "count", Description: "内核 hungtask（任务阻塞超时）事件次数"},
+	{Kind: "kernel.softlockup", Unit: "count", Description: "内核 softlockup（软死锁）事件次数"},
 }
 
 // KindOf 查 kind 对应的定义。

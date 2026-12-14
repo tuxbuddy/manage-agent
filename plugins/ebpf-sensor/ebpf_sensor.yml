@@ -136,3 +136,11 @@ capabilities:
       risk_level: low
       approval_required: false
       map_kib_1cpu: 11
+    - probe: kernel_anomaly
+      capability: ebpf.anomaly   # hungtask/softlockup 内核异常事件（事件驱动零常态开销）
+      mode: resident
+      read_only: true
+      side_effects: [bpf_program_load]
+      risk_level: low
+      approval_required: false
+      map_kib_1cpu: 65          # anomaly_counters(24B×cpus) + events ringbuf 64KiB

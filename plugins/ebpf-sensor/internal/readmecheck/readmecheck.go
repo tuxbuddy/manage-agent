@@ -48,6 +48,7 @@ var ProbeIssue = map[string]int{
 	"offcpu":          16,
 	"profile_oncpu":   16, // 与 offcpu 同属 #16 进度条目
 	"fs_ext4":         44,
+	"kernel_anomaly":  73,
 }
 
 // PlatformItem 是 README 进度列表中不在探针注册表里的平台能力项。

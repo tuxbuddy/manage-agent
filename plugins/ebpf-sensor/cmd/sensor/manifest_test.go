@@ -13,6 +13,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/budget"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/anomaly"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/fs"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
@@ -51,13 +52,13 @@ type probeCap struct {
 
 // manifestDoc 是清单里 sdk.Capabilities 之外的扩展字段（probes / budget）。
 type manifestDoc struct {
-	SDKVersion int `yaml:"sdk_version"`
+	SDKVersion   int `yaml:"sdk_version"`
 	Capabilities struct {
 		Probes []probeCap `yaml:"probes"`
 		Budget struct {
-			MapBytes          int64 `yaml:"map_bytes"`
-			RSSPeakMiB        int   `yaml:"rss_peak_mib"`
-			CPUSteadyPercent  int   `yaml:"cpu_steady_percent"`
+			MapBytes         int64 `yaml:"map_bytes"`
+			RSSPeakMiB       int   `yaml:"rss_peak_mib"`
+			CPUSteadyPercent int   `yaml:"cpu_steady_percent"`
 		} `yaml:"budget"`
 	} `yaml:"capabilities"`
 }
@@ -96,6 +97,7 @@ func budgetProviders() map[string]probes.BudgetSpecProvider {
 		"irq_wakeup":      irq.New(nopEmitter{}, 15*time.Second, "test"),
 		"offcpu":          offcpu.New(nopEmitter{}, 15*time.Second, 10*time.Millisecond, "test"),
 		"fs_ext4":         fs.New(nopEmitter{}, 15*time.Second, "test"),
+		"kernel_anomaly":  anomaly.New(nopEmitter{}, 15*time.Second, "test"),
 	}
 }
 

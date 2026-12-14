@@ -7,10 +7,11 @@ import (
 )
 
 // containerEnrichedProbes 是 #61 要求接入 CRI 富化的探针分支
-// （reclaim/vfs/irq 早已接入；sched/blockio/fs/tcp/oom/offcpu 是本单补齐的）。
+// （reclaim/vfs/irq 早已接入；sched/blockio/fs/tcp/oom/offcpu 是本单补齐的；
+// anomaly 为 #73 新探针，容器归属是其验收项，同样入列）。
 var containerEnrichedProbes = []string{
 	"sched", "blockio", "fs", "tcp", "oom",
-	"reclaim", "vfs", "irq", "offcpu",
+	"reclaim", "vfs", "irq", "offcpu", "anomaly",
 }
 
 // TestProbeBranchesWireContainerEnricher #61 回归门禁：runProbes 的每个

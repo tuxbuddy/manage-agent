@@ -687,17 +687,17 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"error_events_dropped": errDropped,
 		"transport":            string(features.TransportRingbuf),
 		// #71：三段可用性与样本/缺失计数（缺失=跳过不计，绝不伪造）。
-		"stages":               p.stages.stageNames(),
-		"stage_q2g":            st.Counters.StageQ2g,
-		"stage_q2d":            st.Counters.StageQ2d,
-		"stage_d2c":            st.Counters.StageD2c,
-		"stage_q_missing":      st.Counters.StageQ_missing,
-		"stage_g_missing":      st.Counters.StageG_missing,
-		"stage_order_bad":      st.Counters.StageOrderBad,
-		"completes_no_issue":   st.Counters.CompletesNoIssue,
-		"size_samples":         st.Counters.SizeSamples,
-		"bioq_events":          st.Counters.BioqEvents,
-		"bioq_expired":         st.Counters.BioqExpired,
+		"stages":             p.stages.stageNames(),
+		"stage_q2g":          st.Counters.StageQ2g,
+		"stage_q2d":          st.Counters.StageQ2d,
+		"stage_d2c":          st.Counters.StageD2c,
+		"stage_q_missing":    st.Counters.StageQ_missing,
+		"stage_g_missing":    st.Counters.StageG_missing,
+		"stage_order_bad":    st.Counters.StageOrderBad,
+		"completes_no_issue": st.Counters.CompletesNoIssue,
+		"size_samples":       st.Counters.SizeSamples,
+		"bioq_events":        st.Counters.BioqEvents,
+		"bioq_expired":       st.Counters.BioqExpired,
 	}
 	if r := p.stages.unsupportedReason(); r != "" {
 		statsFields["stages_unsupported"] = r
@@ -1057,9 +1057,9 @@ type DevStats struct {
 	RdErrs  uint64
 	WrErrs  uint64
 	// #71：三段延迟与 IO 大小分布的 log2 槽计数（与 Slots 同定义）。
-	Q2GSlots []uint64
-	Q2DSlots []uint64
-	D2CSlots []uint64
+	Q2GSlots  []uint64
+	Q2DSlots  []uint64
+	D2CSlots  []uint64
 	SizeSlots []uint64
 }
 

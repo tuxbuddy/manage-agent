@@ -275,6 +275,11 @@ func Plan(reqs []ProbeRequirement, rep Report) []ProbeDecision {
 //   - fs_ext4（#44）：ext4:ext4_error 经典 tracepoint（4.19–6.12 entry
 //     布局逐字段核对一致），无 BTF 依赖；错误明细走 ringbuf（<5.8 内核
 //     降级 unsupported），窗口汇总与 /sys/fs/ext4 交叉验证为 map 聚合。
+//   - kernel_anomaly（#73）：hungtask 源 = sched:sched_process_hang 经典
+//     tracepoint（无 BTF 依赖，挂载前按 hung_task_timeout_secs 判定检测器
+//     是否启用）；softlockup 源 = fentry/add_taint（需 ≥5.5 + BTF，缺失
+//     只降级该子路径，不阻断探针）；事件驱动零常态开销，事件走 ringbuf
+//     （<5.8 内核降级 unsupported）；两源皆失时 Start 结构化失败。
 func DefaultRequirements() []ProbeRequirement {
 	rb := []Transport{TransportRingbuf}
 	return []ProbeRequirement{
@@ -288,5 +293,6 @@ func DefaultRequirements() []ProbeRequirement {
 		{Name: "offcpu", NeedsProg: CheckTracepoint},
 		{Name: "profile_oncpu", PerfEventOnly: true},
 		{Name: "fs_ext4", NeedsProg: CheckTracepoint, Transports: rb},
+		{Name: "kernel_anomaly", NeedsProg: CheckTracepoint, Transports: rb},
 	}
 }

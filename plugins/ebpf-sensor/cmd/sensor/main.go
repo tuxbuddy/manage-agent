@@ -46,6 +46,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/anomaly"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/fs"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/irq"
@@ -77,7 +78,7 @@ func main() {
 	debug.SetMemoryLimit(32 << 20)
 
 	doctor := flag.Bool("doctor", false, "探测内核 eBPF 能力并输出结构化 JSON 报告（含各探针启用/降级决策）")
-	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs；all=全部），按行输出 JSON 事件")
+	probeList := flag.String("probe", "", "常驻运行的探针列表（逗号分隔：sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs,anomaly；all=全部），按行输出 JSON 事件")
 	interval := flag.Duration("interval", 15*time.Second, "探针聚合窗口（15s~60s）")
 	slowIO := flag.Duration("slow-io-threshold", 100*time.Millisecond, "慢 IO 事件阈值（blockio 探针）")
 	slowFsync := flag.Duration("slow-fsync-threshold", 100*time.Millisecond, "慢 fsync 阈值（vfs 探针）")
@@ -233,7 +234,7 @@ func runProbes(opts probeOptions) int {
 
 	names := parseProbeList(list)
 	if len(names) == 0 {
-		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs 或 all）\n", list)
+		fmt.Fprintf(os.Stderr, "无效的探针列表：%q（可选 sched,blockio,tcp,oom,reclaim,vfs,irq,offcpu,profile,fs,anomaly 或 all）\n", list)
 		return 2
 	}
 	// profile 过滤范围互斥（fail closed：非法组合直接拒绝，不静默取其一）。
@@ -382,6 +383,12 @@ func runProbes(opts probeOptions) int {
 			pb := irq.New(em, interval, probes.HostnameResourceID())
 			pb.SetContainerEnricher(resolver)
 			run = append(run, pb)
+		case "anomaly":
+			// #73：hungtask/softlockup 内核异常事件（容器归属按被卡任务/
+			// 当前任务 pid 富化）。
+			pb := anomaly.New(em, interval, probes.HostnameResourceID())
+			pb.SetContainerEnricher(resolver)
+			run = append(run, pb)
 		case "offcpu":
 			pb := offcpu.New(em, interval, offcpuThreshold, probes.HostnameResourceID())
 			// direct-reclaim 归因提示：仅当 reclaim 探针同进程运行时标注可对照。
@@ -527,7 +534,7 @@ func auditPolicy(em *emit.Emitter, names []string, phase, reason, policyVersion 
 
 // parseProbeList 解析逗号分隔的探针列表；all 展开为全部已知探针。
 func parseProbeList(s string) []string {
-	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile", "fs"}
+	all := []string{"sched", "blockio", "tcp", "oom", "reclaim", "vfs", "irq", "offcpu", "profile", "fs", "anomaly"}
 	parts := strings.Split(s, ",")
 	var out []string
 	seen := map[string]bool{}

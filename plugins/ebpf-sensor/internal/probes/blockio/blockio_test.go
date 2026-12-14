@@ -376,8 +376,8 @@ func TestPairingSimSequentialRewrite(t *testing.T) {
 // 撞键计数=1（用户态据此降级）。
 func TestPairingSimConcurrentSameSector(t *testing.T) {
 	s := newPairingSim()
-	s.issue(0, simKey)               // A: t=0
-	s.issue(100_000, simKey)         // B: t=100µs（撞键，keep A 的 ts）
+	s.issue(0, simKey)       // A: t=0
+	s.issue(100_000, simKey) // B: t=100µs（撞键，keep A 的 ts）
 	if s.collisions != 1 {
 		t.Fatalf("撞键应计 1，got %d", s.collisions)
 	}
@@ -430,8 +430,8 @@ func TestPairingSimRequeue(t *testing.T) {
 // 配对必须带 contended 标（用户态逐条降级），另一条进 noStart，绝不静默。
 func TestPairingSimOutOfOrderCompletes(t *testing.T) {
 	s := newPairingSim()
-	s.issue(0, simKey)       // A
-	s.issue(10_000, simKey)  // B（撞键）
+	s.issue(0, simKey)      // A
+	s.issue(10_000, simKey) // B（撞键）
 	if paired, lat, contended := s.complete(30_000, simKey); !paired || lat != 30_000 || !contended {
 		t.Fatalf("乱序 complete 应配对但标 contended（近似）: paired=%v lat=%d contended=%v", paired, lat, contended)
 	}
@@ -606,7 +606,7 @@ func TestEmitErrorEventNoErrorsQuiet(t *testing.T) {
 		WindowStart: end.Add(-15 * time.Second),
 		WindowEnd:   end,
 		Devs:        []devAgg{{Dev: (254 << 20) | 1, Agg: DevStats{RdIos: 5, RdBytes: 4096}}},
-		DevKeys:     []uint32{(254 << 20) |  1},
+		DevKeys:     []uint32{(254 << 20) | 1},
 		Counters:    blockioBlkCounters{Issues: 5, Completes: 5},
 	}
 	if err := p.emitWindow(st); err != nil {
@@ -841,10 +841,10 @@ func stageSlots(us uint64) []uint64 {
 // stageDevAgg 构造三段+大小分布全有样本的设备聚合。
 func stageDevAgg(dev uint32) DevStats {
 	return DevStats{
-		Slots:      stageSlots(1000),
-		Q2GSlots:   stageSlots(300),  // → slot 9，le=512µs
-		Q2DSlots:   stageSlots(700),  // → slot 10，le=1024µs
-		D2CSlots:   stageSlots(5000), // → slot 13，le=8192µs
+		Slots:     stageSlots(1000),
+		Q2GSlots:  stageSlots(300),  // → slot 9，le=512µs
+		Q2DSlots:  stageSlots(700),  // → slot 10，le=1024µs
+		D2CSlots:  stageSlots(5000), // → slot 13，le=8192µs
 		SizeSlots: stageSlots(3000), // 字节 3000 → slot 12，le=4096
 		RdIos:     4,
 		RdBytes:   16384,
@@ -856,10 +856,10 @@ func stageDevAgg(dev uint32) DevStats {
 func TestStageBatchesDegradationMatrix(t *testing.T) {
 	full := stageDevAgg((254 << 20) | 1)
 	cases := []struct {
-		name  string
-		s     stageSupport
-		agg   DevStats
-		want  []string
+		name string
+		s    stageSupport
+		agg  DevStats
+		want []string
 	}{
 		{
 			name: "全部挂载：三段+大小分布齐发",
