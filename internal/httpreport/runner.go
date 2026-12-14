@@ -394,6 +394,18 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pluginServer)
 		log.Info("inventory collection enabled", "interval_sec", cfg.InventoryIntervalSec)
 	}
+	// K8s 元数据上报（manage-service#40）：节点侧只读采集（CRI 容器 +
+	// 可选 Node API），凭据只在节点侧读取；缺省开启、逐项降级。
+	if appCfg != nil && appCfg.K8s.Enabled {
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			runK8sLoop(runCtx, client, ids.id, appCfg, log)
+		}()
+		log.Info("k8s metadata reporting enabled",
+			"interval_sec", appCfg.K8s.ReportIntervalSec,
+			"node_api_configured", appCfg.K8s.NodeAPI.Server != "")
+	}
 
 	heartbeat := func() {
 		if err := client.Heartbeat(context.Background(), ids.id(), version); err != nil {

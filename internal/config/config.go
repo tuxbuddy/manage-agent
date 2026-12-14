@@ -23,6 +23,41 @@ type Config struct {
 	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
 	Persistence       PersistenceConfig  `yaml:"persistence" json:"persistence"`
 	Edge              EdgeConfig         `yaml:"edge" json:"edge"`
+	K8s               K8sConfig          `yaml:"k8s" json:"k8s"`
+}
+
+// K8sConfig 节点侧 K8s 元数据采集与上报（manage-service#40）：
+//
+//   - container.instance：本地 CRI socket 只读列举（无集群凭据）；
+//   - k8s.node：可选 Node API 只读读取——凭据（Bearer token 文件）只在
+//     节点侧读取，绝不回传控制面、绝不入库；server 缺省为空 = 未配置，
+//     k8s.node 以结构化 unsupported 上报（不静默缺席）。
+//
+// 整体缺省开启（采集只读、无凭据、逐项降级）；node_api.server 缺省关闭。
+type K8sConfig struct {
+	// Enabled 总开关（缺省 true；显式 enabled: false 关闭整环）。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// ReportIntervalSec 上报周期（缺省 300s；<30s 按 30s 兜底）。
+	ReportIntervalSec int `yaml:"report_interval_sec" json:"report_interval_sec"`
+	// CRISocket CRI socket 路径；空 = 自动探测常见路径（containerd/crio/k3s）。
+	CRISocket string `yaml:"cri_socket" json:"cri_socket,omitempty"`
+	// NodeAPI 可选 Node 对象读取（凭据文件引用，见 K8sNodeAPIConfig）。
+	NodeAPI K8sNodeAPIConfig `yaml:"node_api" json:"node_api"`
+}
+
+// K8sNodeAPIConfig k8s.node 的可选只读 API 访问（凭据只在节点侧）：
+// Server 为空 = 未配置（结构化 unsupported）；TokenFile 是 Bearer token
+// 所在文件路径（典型：ServiceAccount token 挂载），凭据本身不进任何
+// 上报负载与控制面存储。
+type K8sNodeAPIConfig struct {
+	// Server API 基址（如 https://127.0.0.1:6443 或 kubelet 端点）。
+	Server string `yaml:"server" json:"server,omitempty"`
+	// NodeName 目标节点名（空 = 系统 hostname）。
+	NodeName string `yaml:"node_name" json:"node_name,omitempty"`
+	// TokenFile Bearer token 凭据文件路径（节点侧只读）。
+	TokenFile string `yaml:"token_file" json:"token_file,omitempty"`
+	// CAFile 自定义 CA 证书（https 自签场景；空 = 系统根）。
+	CAFile string `yaml:"ca_file" json:"ca_file,omitempty"`
 }
 
 // PersistenceConfig 集中声明节点侧三套本地持久化/排队机制的容量、保留期与
@@ -518,6 +553,12 @@ func DefaultConfig() *Config {
 			// 本地计划默认关闭：离线自治需显式声明才启用。
 			Enabled:                 false,
 			OfflineFailureThreshold: 3,
+		},
+		K8s: K8sConfig{
+			// 采集缺省开启（只读、无凭据、逐项降级为结构化 unsupported）；
+			// node_api.server 缺省为空 = k8s.node 不带集群身份。
+			Enabled:           true,
+			ReportIntervalSec: 300,
 		},
 	}
 }
