@@ -4,6 +4,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/logger"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/container"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/cpu"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/disk"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/memory"
@@ -40,6 +41,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 	// Net
 	if cfg.Net.Flow.Interval > 0 {
 		tasks = append(tasks, net.NewFlowTask(cfg))
+	}
+
+	// Container（manage-agent#69：cgroup/netns 容器维度）
+	if cfg.Container.Interval > 0 {
+		tasks = append(tasks, container.NewMetricsTask(cfg))
 	}
 
 	// Disk

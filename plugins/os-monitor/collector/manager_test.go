@@ -31,12 +31,13 @@ func TestNewManager_AllEnabled(t *testing.T) {
 	cfg.Cpu.Usage.Interval = 1
 	cfg.Mem.Usage.Interval = 1
 	cfg.Net.Flow.Interval = 1
+	cfg.Container.Interval = 1
 	cfg.Disk.Usage.Interval = 1
 	cfg.Disk.Util.Interval = 1
 
 	mgr := NewManager(cfg)
-	if len(mgr.Tasks) != 6 {
-		t.Errorf("expected 6 tasks, got %d", len(mgr.Tasks))
+	if len(mgr.Tasks) != 7 {
+		t.Errorf("expected 7 tasks, got %d", len(mgr.Tasks))
 	}
 
 	// 每个任务都应有非空名称
@@ -50,7 +51,8 @@ func TestNewManager_AllEnabled(t *testing.T) {
 	}
 	wantNames := []string{
 		"load_avg", "cpu_usage", "mem_info",
-		"net_flow", "disk_df", "disk_io_util",
+		"net_flow", "container_metrics",
+		"disk_df", "disk_io_util",
 	}
 	for _, n := range wantNames {
 		if !names[n] {

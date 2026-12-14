@@ -54,6 +54,20 @@ type AppConfig struct {
 			MaxGroups int `yaml:"max_groups"`
 		} `yaml:"throttle"`
 	} `yaml:"cgroup"`
+
+	// Container 容器维度指标（manage-agent#69：cgroup/netns 归属）。
+	Container struct {
+		// Interval 采集间隔（秒）；缺省 60，负值显式关闭。
+		Interval int `yaml:"interval"`
+		// TopK 每族（cpu/mem/net）发射的容器 Top-K 上限（0 → 包内默认 16）。
+		TopK int `yaml:"top_k"`
+		// MaxGroups 单轮扫描的 cgroup 目录上限（0 → 包内默认 512）。
+		MaxGroups int `yaml:"max_groups"`
+		// MaxDepth 扫描深度上限（0 → 包内默认 8）。
+		MaxDepth int `yaml:"max_depth"`
+		// MaxIfaces 每容器发射的网络接口上限（0 → 包内默认 4）。
+		MaxIfaces int `yaml:"max_ifaces"`
+	} `yaml:"container"`
 }
 
 // NewAppConfig 从配置文件创建配置对象
@@ -80,6 +94,11 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	//（0 无法与「配置文件缺该段」区分，按缺省处理，关闭用负值）。
 	if cfg.Cgroup.Throttle.Interval == 0 {
 		cfg.Cgroup.Throttle.Interval = 60
+	}
+	// 容器维度指标（manage-agent#69）缺省开启：60s 一轮（序列放大受
+	// Top-K 等上限约束）；关闭同样用负值。
+	if cfg.Container.Interval == 0 {
+		cfg.Container.Interval = 60
 	}
 
 	return &cfg, nil

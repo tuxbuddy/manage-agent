@@ -40,6 +40,19 @@ cgroup:
     # 单轮扫描的 cgroup 目录上限（防目录爆炸的有界扫描）
     max_groups: 512
 
+# 容器维度指标配置（cgroup/netns 归属，manage-agent#69）
+container:
+  # 采集间隔（秒）；负值关闭容器维度（宿主行照常输出）
+  interval: 60
+  # 每族（cpu/mem/net）发射的容器 Top-K 上限（序列基数硬上限）
+  top_k: 16
+  # 单轮扫描的 cgroup 目录上限
+  max_groups: 512
+  # 扫描深度上限
+  max_depth: 8
+  # 每容器发射的网络接口上限（接口 → netns 映射的单容器序列上界）
+  max_ifaces: 4
+
 # 磁盘配置
 disk:
   usage:

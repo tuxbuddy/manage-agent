@@ -64,6 +64,15 @@ disk:
 	if cfg.Disk.Usage.Interval != 60 || cfg.Disk.Util.Interval != 8 {
 		t.Errorf("Disk intervals mismatch: %+v", cfg.Disk)
 	}
+	// 容器维度（manage-agent#69）：本用例未写 container 段 → interval 补
+	// 缺省 60，上限字段保持 0（由采集包补包内默认）。
+	if cfg.Container.Interval != 60 {
+		t.Errorf("default Container.Interval = %d, want 60", cfg.Container.Interval)
+	}
+	if cfg.Container.TopK != 0 || cfg.Container.MaxGroups != 0 ||
+		cfg.Container.MaxDepth != 0 || cfg.Container.MaxIfaces != 0 {
+		t.Errorf("Container 上限字段应保持 0: %+v", cfg.Container)
+	}
 }
 
 func TestNewAppConfig_DefaultsWhenZero(t *testing.T) {
@@ -84,6 +93,15 @@ func TestNewAppConfig_DefaultsWhenZero(t *testing.T) {
 	}
 	if cfg.App.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want info", cfg.App.LogLevel)
+	}
+	// 容器维度（manage-agent#69）：interval 缺省 60、负值原样保留（关闭语义）。
+	if cfg.Container.Interval != 60 {
+		t.Errorf("default Container.Interval = %d, want 60", cfg.Container.Interval)
+	}
+	// 上限字段缺省保持 0（由采集包补包内默认）。
+	if cfg.Container.TopK != 0 || cfg.Container.MaxGroups != 0 ||
+		cfg.Container.MaxDepth != 0 || cfg.Container.MaxIfaces != 0 {
+		t.Errorf("Container 上限字段应保持 0（包内默认）: %+v", cfg.Container)
 	}
 }
 
