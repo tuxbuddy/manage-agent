@@ -1,0 +1,35 @@
+# k8s-enrichment-e2e —— ebpf-sensor CRI 容器关联的真实 K8s 节点联调
+# （manage-agent#63）。刻意只走 workflow_dispatch 手动触发：kind 集群 +
+# BPF 探针属于重资源、且结果依赖宿主内核能力，不进 PR 门禁路径；验收载体
+# 是 scripts/ci/k8s-enrichment-e2e.sh（可本地重复运行，kind 缺失显式 SKIP）。
+name: k8s-enrichment-e2e
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # kind 二进制按 sigs.k8s.io 官方发布安装（版本 pin，升级显式改这里）。
+      # ubuntu-latest 自带 docker 与 kubectl。
+      - name: Install kind
+        run: |
+          curl -fsSL -o /usr/local/bin/kind \
+            https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          chmod +x /usr/local/bin/kind
+          kind version
+      - name: K8s CRI enrichment e2e
+        env:
+          # CI 里前置必须齐全：缺 kind/kubectl/docker 视为红灯而不是 SKIP。
+          K8S_E2E_STRICT: "1"
+        run: ./scripts/ci/k8s-enrichment-e2e.sh
