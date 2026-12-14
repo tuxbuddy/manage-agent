@@ -71,7 +71,7 @@ capabilities:
       side_effects: [bpf_program_load]
       risk_level: medium      # blockio_slow 模板风险级
       approval_required: true
-      map_kib_1cpu: 842
+      map_kib_1cpu: 1484     # #71 三段+IO 大小分布扩 dev_agg（5×32 槽）与 bio_q LRU 后的 1 CPU 上界
     - probe: tcp_retrans
       capability: ebpf.net      # 控制面 net_path 诊断模板引用
       mode: both                # 常驻聚合 + 按需网络路径诊断

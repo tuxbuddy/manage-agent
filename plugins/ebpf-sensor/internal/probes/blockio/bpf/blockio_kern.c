@@ -2,10 +2,25 @@
 /*
  * blockio_kern.c — 块设备 IO 延迟与吞吐探针（manage-agent#11）的 BPF 侧实现。
  *
- * 挂载点：block:block_rq_issue / block:block_rq_complete 经典 tracepoint。
+ * 挂载点：block:block_rq_issue / block:block_rq_complete 经典 tracepoint；
+ * #71 三段定位补挂 block:block_bio_queue（Q）与 block:block_getrq（G）。
+ *
+ * 三段定位（#71，语义对齐华佗 blk_iotrace docs/reference/metrics_zh.md）：
+ *   - Q = bio 进入块层（block_bio_queue，每次 bio 首次提交都触发）；
+ *   - G = 为 bio 获得请求（block_getrq，每个新请求恰好一次；合并 bio 不触发）；
+ *   - D = 请求下发驱动（block_rq_issue，blk_mq_start_request 无条件触发）；
+ *   - C = 完成（block_rq_complete）。
+ *   段定义：Q2G = G − Q（进队列→获得请求）、Q2D = D − Q（进队列→下发驱动，
+ *   含 Q2G，口径与华佗 q2d 指标一致）、D2C = C − D（下发→完成）。
+ *   选 block_getrq 而非 block_rq_insert 作 G：insert 在直发快路径
+ *   （blk_mq_try_issue_directly / plug 直发）不触发，覆盖率随负载系统性偏置；
+ *   getrq 在请求分配处无条件触发，且与 huatuo 的 G（req->start_time_ns，
+ *   请求分配时刻）同点。任一时间戳缺失时对应段**跳过不计**（计数器
+ *   stage_q_missing / stage_g_missing / stage_order_bad 如实上报），绝不伪造。
  *
  * 版本兼容：4.19 → 6.6 两侧 entry 布局经内核源码逐字段核对完全一致
- * （dev/sector/nr_sector/bytes/rwbs/comm 与 dev/sector/nr_sector/error/rwbs），
+ * （dev/sector/nr_sector/bytes/rwbs/comm 与 dev/sector/nr_sector/error/rwbs；
+ * block_bio_queue/block_getrq 同为 dev/sector/nr_sector/rwbs/comm），
  * 因此走经典 tracepoint + 手工 ctx 结构，无 BTF 依赖，老内核（4.19+）可运行。
  *
  * 配对与泄漏（manage-agent#46 正确性审计修正）：
@@ -73,6 +88,19 @@ struct tp_block_rq_complete {
 	__u32 _data_loc_cmd;
 };
 
+/* block_bio / block_get_rq 类 entry（#71 Q/G 时间戳）：4.19–6.x 稳定
+ * ent(8) dev(8) sector(16) nr_sector(24) rwbs[8](28) comm[16](36)，共 52 字节
+ * —— 注意 rwbs 紧跟 nr_sector（char 数组无对齐填充），与 block_rq 类不同。 */
+struct tp_block_bio {
+	__u64 _ent;
+	__u32 dev;
+	__u32 _pad0;
+	__u64 sector;
+	__u32 nr_sector;
+	char rwbs[8];
+	char comm[16];
+};
+
 /* 慢 IO 事件（ringbuf/perfbuf 载荷；bpf2go -type 生成 Go 镜像）。
  * contended：本次配对消费的快照曾被同扇区并发 issue 撞键（伙伴归属
  * 不确定）——用户态据此把事件标 quality=degraded，绝不静默出错数据。 */
@@ -97,7 +125,9 @@ struct rq_key {
 };
 
 struct rq_start_val {
-	__u64 ts;
+	__u64 q_ts;   /* block_bio_queue 时刻（Q；0=缺失） */
+	__u64 g_ts;   /* block_getrq 时刻（G；0=缺失） */
+	__u64 ts;     /* block_rq_issue 时刻（D；0=尚未下发） */
 	__u32 dev;
 	__u32 bytes;
 	__u8 dir;
@@ -113,10 +143,36 @@ struct {
 	__type(value, struct rq_start_val);
 } rq_start SEC(".maps");
 
+/* Q 时间戳暂存（#71）：bio_queue 写入、getrq/issue 消费即删。
+ * LRU：合并 bio（进队列后并入他请求、本键永不完成）的残留条目在压力下
+ * 自动淘汰；读取时带 BIO_Q_TTL 校验——正常 bio→getrq 在同一次提交路径内
+ * 微秒级完成，过期即视为缺失，绝不拿陈旧 Q 与新请求配对。
+ * keep-latest：同键复用（热扇区反复写）时后到 bio 覆盖旧值，消费即删保证
+ * 每个 Q 至多被一个 getrq 取用。 */
+#define BIO_Q_TTL_NS (30ull * 1000000000ull)
+
+struct bio_q_val {
+	__u64 ts;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct rq_key);
+	__type(value, struct bio_q_val);
+} bio_q SEC(".maps");
+
 /* 每设备（major:minor）每 CPU 聚合。errors/rd_errs/wr_errs 是 #44 的
- * 按设备错误聚合（error != 0 的完成，含无 issue 快照的完成）。 */
+ * 按设备错误聚合（error != 0 的完成，含无 issue 快照的完成）。
+ * #71：q2g/q2d/d2c 为三段延迟 log2 直方图，size_slots 为 IO 大小分布
+ * （字节 log2 桶，与用户态 histolog 同定义）——读写方向不拆分（与本探针
+ * blockio.latency 同口径），map 预算公式见 README。 */
 struct dev_agg {
 	__u64 slots[SENSOR_MAX_SLOTS];
+	__u64 q2g_slots[SENSOR_MAX_SLOTS];
+	__u64 q2d_slots[SENSOR_MAX_SLOTS];
+	__u64 d2c_slots[SENSOR_MAX_SLOTS];
+	__u64 size_slots[SENSOR_MAX_SLOTS];
 	__u64 rd_ios;
 	__u64 rd_bytes;
 	__u64 wr_ios;
@@ -151,6 +207,16 @@ struct {
 	__type(key, __u32);
 	__type(value, struct dev_agg);
 } dev_stats SEC(".maps");
+
+/* dev_agg 零值模板（#71：value 增至 ~1.3KiB，放栈上会超 BPF 512B 栈限制）：
+ * 常驻全零 ARRAY，新建条目时整值拷贝（只读指针做 update 源，验证器允许），
+ * 绝不动态写入。 */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct dev_agg);
+} dev_zero SEC(".maps");
 
 /* 慢 IO 令牌桶：dev → {剩余令牌, 上次回填时刻}。LRU 上限 64 设备。 */
 struct slow_token {
@@ -193,6 +259,17 @@ struct blk_counters {
 	__u64 errors;             /* error != 0 的完成 */
 	__u64 key_collisions;     /* 同 (dev,sector) 并发在途 issue（#46：撞键=显式降级信号） */
 	__u64 err_bucket_dropped; /* err_buckets 满导致的桶计数丢失（#44） */
+	/* #71 三段定位：样本数与「跳过不计」的缺失/乱序计数（绝不伪造样本）。 */
+	__u64 stage_q2g;
+	__u64 stage_q2d;
+	__u64 stage_d2c;
+	__u64 stage_q_missing;      /* 完成时缺 Q（bio_queue 未覆盖/未消费到） */
+	__u64 stage_g_missing;      /* 完成时缺 G（getrq 未覆盖） */
+	__u64 stage_order_bad;      /* 时间戳乱序（单调钟下不应出现，防御性计数） */
+	__u64 completes_no_issue;   /* 有快照但从未下发（D 缺失）的完成 */
+	__u64 size_samples;         /* 进入 IO 大小分布的样本数 */
+	__u64 bioq_events;          /* block_bio_queue 触发数（覆盖率观测） */
+	__u64 bioq_expired;         /* 消费时 Q 超 TTL 被拒的次数 */
 };
 
 struct {
@@ -224,9 +301,10 @@ static __always_inline struct dev_agg *dev_agg_of(__u32 dev)
 {
 	struct dev_agg *d = bpf_map_lookup_elem(&dev_stats, &dev);
 	if (!d) {
-		struct dev_agg zero;
-		__builtin_memset(&zero, 0, sizeof(zero));
-		if (bpf_map_update_elem(&dev_stats, &dev, &zero, BPF_NOEXIST) == 0)
+		__u32 zk = 0;
+		struct dev_agg *zero = bpf_map_lookup_elem(&dev_zero, &zk);
+		if (zero &&
+		    bpf_map_update_elem(&dev_stats, &dev, zero, BPF_NOEXIST) == 0)
 			d = bpf_map_lookup_elem(&dev_stats, &dev);
 	}
 	return d;
@@ -240,7 +318,95 @@ static __always_inline __u8 dir_of(const volatile char *rwbs)
 	return (c == 'W' || c == 'D') ? 1 : 0;
 }
 
+/* consume_bio_q 取出并删除键对应的 Q 时间戳（#71）。
+ * 新鲜（≤ BIO_Q_TTL）才返回；过期计 bioq_expired 并按缺失处理（返回 0），
+ * 绝不把陈旧 Q 配给新请求。getrq 与 issue 两条路径共用。 */
+static __always_inline __u64 consume_bio_q(struct rq_key *key, __u64 now,
+					   struct blk_counters *c)
+{
+	struct bio_q_val *bq = bpf_map_lookup_elem(&bio_q, key);
+	__u64 q = 0;
+
+	if (!bq)
+		return 0;
+	if (now >= bq->ts && now - bq->ts <= BIO_Q_TTL_NS)
+		q = bq->ts;
+	else if (c)
+		c->bioq_expired++;
+	bpf_map_delete_elem(&bio_q, key);
+	return q;
+}
+
 /* ---- 程序 ---- */
+
+/* ---- #71 Q/G 时间戳采集 ---- */
+
+SEC("tracepoint/block/block_bio_queue")
+int tp_block_bio_queue(struct tp_block_bio *ctx)
+{
+	struct blk_counters *c = counters();
+	if (c)
+		c->bioq_events++;
+
+	__u64 now = bpf_ktime_get_ns();
+	struct rq_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+	/* keep-latest + 消费即删（见 bio_q map 注释）：同键复用取最新 Q，
+	 * 新鲜条目直接覆盖；并发同键的先到者由 getrq 先消费。 */
+	struct bio_q_val val = { .ts = now };
+	if (bpf_map_update_elem(&bio_q, &key, &val, BPF_ANY) != 0 && c)
+		c->rq_full++; /* LRU 满/竞态失败：Q 缺失可观测，绝不静默 */
+	return 0;
+}
+
+SEC("tracepoint/block/block_getrq")
+int tp_block_getrq(struct tp_block_bio *ctx)
+{
+	struct blk_counters *c = counters();
+	__u64 now = bpf_ktime_get_ns();
+	struct rq_key key = {
+		.dev = ctx->dev,
+		.sector = ctx->sector,
+	};
+
+	/* 消费 Q（本 bio 已获得请求，同步发生在同一次提交路径内）。 */
+	__u64 q_ts = consume_bio_q(&key, now, c);
+
+	/* #46：同 (dev,sector) 已有在途快照（并发同扇区）→ keep-earliest，
+	 * 计数 + contended 标，不跨请求补时间戳。 */
+	struct rq_start_val *exist = bpf_map_lookup_elem(&rq_start, &key);
+	if (exist) {
+		if (c)
+			c->key_collisions++;
+		exist->contended = 1;
+		return 0;
+	}
+
+	struct rq_start_val val;
+	__builtin_memset(&val, 0, sizeof(val));
+	__u64 bio_bytes = (__u64)ctx->nr_sector << 9;
+	val.q_ts = q_ts;
+	val.g_ts = now;
+	val.dev = ctx->dev;
+	val.bytes = bio_bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (__u32)bio_bytes;
+	val.dir = dir_of(ctx->rwbs);
+	val.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+	__builtin_memcpy(val.comm, ctx->comm, sizeof(val.comm));
+	if (bpf_map_update_elem(&rq_start, &key, &val, BPF_NOEXIST) != 0) {
+		/* 区分并发竞态（另一 CPU 刚写入同键）与 map 满。 */
+		struct rq_start_val *again = bpf_map_lookup_elem(&rq_start, &key);
+		if (again) {
+			if (c)
+				c->key_collisions++;
+			again->contended = 1;
+		} else if (c) {
+			c->rq_full++;
+		}
+	}
+	return 0;
+}
 
 SEC("tracepoint/block/block_rq_issue")
 int tp_block_rq_issue(struct tp_block_rq_issue *ctx)
@@ -249,33 +415,52 @@ int tp_block_rq_issue(struct tp_block_rq_issue *ctx)
 	if (c)
 		c->issues++;
 
+	__u64 now = bpf_ktime_get_ns();
 	struct rq_key key = {
 		.dev = ctx->dev,
 		.sector = ctx->sector,
 	};
 
-	/* #46：同 (dev,sector) 已有在途快照（并发同扇区/重试重发）→ keep-earliest
-	 * 保留最早 issue，显式计数 key_collisions 并给快照打 contended 标（用户态
-	 * 据此降级），绝不覆盖也绝不静默。 */
 	struct rq_start_val *exist = bpf_map_lookup_elem(&rq_start, &key);
 	if (exist) {
-		if (c)
-			c->key_collisions++;
-		exist->contended = 1;
+		if (exist->ts == 0) {
+			/* 正常路径：getrq 已建条目，补 D；最终请求大小以
+			 * issue 侧为准（合并/拆分后的实际下发尺寸）。 */
+			exist->ts = now;
+			exist->bytes = ctx->bytes;
+			exist->dir = dir_of(ctx->rwbs);
+			if (!exist->q_ts) {
+				/* getrq 未取到 Q（如 bio_queue 挂载缺失）时
+				 * 再消费一次（getrq 之后才入队的边缘路径）。 */
+				__u64 q = consume_bio_q(&key, now, c);
+				if (q)
+					exist->q_ts = q;
+			}
+		} else {
+			/* 重试/重排队/并发同键：keep-earliest（保留最早 D），
+			 * 显式计数 key_collisions 并打 contended 标（#46）。 */
+			if (c)
+				c->key_collisions++;
+			exist->contended = 1;
+		}
 	} else {
+		/* getrq 未覆盖（flush 请求等无 bio 路径）：建条目，Q/G 缺失
+		 * 如实为 0，完成侧计入 stage_q_missing/stage_g_missing。 */
 		struct rq_start_val val;
 		__builtin_memset(&val, 0, sizeof(val));
-		val.ts = bpf_ktime_get_ns();
+		val.q_ts = consume_bio_q(&key, now, c);
+		val.ts = now;
 		val.dev = ctx->dev;
 		val.bytes = ctx->bytes;
 		val.dir = dir_of(ctx->rwbs);
 		val.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 		__builtin_memcpy(val.comm, ctx->comm, sizeof(val.comm));
 		if (bpf_map_update_elem(&rq_start, &key, &val, BPF_NOEXIST) != 0) {
-			/* 区分并发竞态（另一 CPU 刚写入同键）与 map 满。 */
-			if (bpf_map_lookup_elem(&rq_start, &key)) {
+			struct rq_start_val *again = bpf_map_lookup_elem(&rq_start, &key);
+			if (again) {
 				if (c)
 					c->key_collisions++;
+				again->contended = 1;
 			} else if (c) {
 				c->rq_full++;
 			}
@@ -350,7 +535,9 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 		return 0;
 	}
 	__u64 now = bpf_ktime_get_ns();
-	__u32 delta_us = (__u32)((now - v->ts) / 1000);
+	__u64 q_ts = v->q_ts;
+	__u64 g_ts = v->g_ts;
+	__u64 d_ts = v->ts;
 	__u32 bytes = v->bytes;
 	__u8 dir = v->dir;
 	__u8 contended = v->contended;
@@ -359,11 +546,62 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 	__builtin_memcpy(comm, v->comm, sizeof(comm));
 	bpf_map_delete_elem(&rq_start, &key);
 
-	/* 延迟直方图 + 吞吐聚合（按设备）。 */
-	__u32 slot = sensor_log2_slot(delta_us, SENSOR_MAX_SLOTS);
 	struct dev_agg *d = dev_agg_of(ctx->dev);
+
+	/* #71 三段样本：时间戳齐全才计入对应段，缺失/乱序只计数——
+	 * 段缺失绝不拿别的段凑数，也绝不伪造样本（用户态据此如实上报）。 */
+	if (!q_ts && c)
+		c->stage_q_missing++;
+	if (!g_ts && c)
+		c->stage_g_missing++;
+	if (q_ts && g_ts) {
+		if (g_ts >= q_ts && d) {
+			d->q2g_slots[sensor_log2_slot((g_ts - q_ts) / 1000,
+						     SENSOR_MAX_SLOTS)]++;
+			if (c)
+				c->stage_q2g++;
+		} else if (c) {
+			c->stage_order_bad++;
+		}
+	}
+	if (q_ts && d_ts) {
+		if (d_ts >= q_ts && d) {
+			d->q2d_slots[sensor_log2_slot((d_ts - q_ts) / 1000,
+						     SENSOR_MAX_SLOTS)]++;
+			if (c)
+				c->stage_q2d++;
+		} else if (c) {
+			c->stage_order_bad++;
+		}
+	}
+	if (d_ts) {
+		if (now >= d_ts && d) {
+			d->d2c_slots[sensor_log2_slot((now - d_ts) / 1000,
+						     SENSOR_MAX_SLOTS)]++;
+			if (c)
+				c->stage_d2c++;
+		} else if (c) {
+			c->stage_order_bad++;
+		}
+	} else if (c) {
+		/* 有快照却从未下发（getrq 建条目后 issue 缺失）：总延迟
+		 * 与慢 IO 无从计算，跳过不计，绝不按 0 延迟上报。 */
+		c->completes_no_issue++;
+	}
+
+	/* #71 IO 大小分布：最终请求大小（issue 侧覆盖为合并后尺寸），
+	 * 字节 log2 桶（与用户态 histolog 同定义，>2GiB 钳进末桶）。 */
+	__u64 sz = bytes;
+	if (!sz)
+		sz = (__u64)ctx->nr_sector << 9;
+	if (sz && d) {
+		d->size_slots[sensor_log2_slot(sz, SENSOR_MAX_SLOTS)]++;
+		if (c)
+			c->size_samples++;
+	}
+
+	/* 吞吐聚合（按设备）：完成即计，不依赖 D。 */
 	if (d) {
-		d->slots[slot]++;
 		if (dir) {
 			d->wr_ios++;
 			d->wr_bytes += bytes;
@@ -372,6 +610,14 @@ int tp_block_rq_complete(struct tp_block_rq_complete *ctx)
 			d->rd_bytes += bytes;
 		}
 	}
+
+	if (!d_ts)
+		return 0;
+	__u32 delta_us = (__u32)((now - d_ts) / 1000);
+
+	/* 总延迟直方图（issue→complete 单段，#11 原语义）。 */
+	if (d)
+		d->slots[sensor_log2_slot(delta_us, SENSOR_MAX_SLOTS)]++;
 
 	/* 慢 IO 事件：阈值判断 + 每设备令牌桶限速。 */
 	__u32 key0 = 0;

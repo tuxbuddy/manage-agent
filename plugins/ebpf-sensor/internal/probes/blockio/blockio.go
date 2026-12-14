@@ -6,6 +6,19 @@
 // map 下发可配）时经 ringbuf 上报限速慢 IO 事件（每设备令牌桶，容量 5、
 // 每秒回填 1）。
 //
+// 三段定位与 IO 大小分布（#71，语义对齐华佗 blk_iotrace）：
+//   - 补挂 block:block_bio_queue（Q，bio 进入块层）与 block:block_getrq
+//     （G，为 bio 获得请求）两个可选挂载点，与既有 issue（D）/complete（C）
+//     组成四时间戳；段定义 Q2G=G−Q、Q2D=D−Q（进队列→下发，口径与华佗 q2d
+//     指标一致）、D2C=C−D，另按最终请求大小产出 IO 大小分布（字节 log2 桶）；
+//   - 契约新增 kind：blockio.q2g / blockio.q2d / blockio.d2c（微秒）与
+//     blockio.io_size（字节），每设备每窗口一条直方图批次事件；
+//   - 降级矩阵（绝不伪造段）：bio_queue 挂载失败 → Q2G/Q2D 停发；getrq
+//     挂载失败 → 仅 Q2G 停发（Q2D 只依赖 Q）；单 IO 时间戳缺失 → 该段跳过
+//     不计并计数（stage_q_missing / stage_g_missing / stage_order_bad /
+//     completes_no_issue 进 blockio.stats），已发射段一律带 stages 标签说明
+//     本窗口可用段；issue/complete 挂载失败仍为探针级失败（核心配对）。
+//
 // 配对正确性（#46）：tracepoint 载荷不含 request 身份，键为 (dev, sector)。
 // 同扇区并发在途/重试重发走 keep-earliest（保留最早 issue 快照）并计
 // key_collisions；窗口内出现撞键时该窗口直方图事件标 quality=degraded +
@@ -68,6 +81,15 @@ const Kind = "blockio.latency"
 // KindError 是 #44 坏盘预警事件的共享契约 kind（单位 count，出现即告警）。
 const KindError = "blockio.error"
 
+// #71 三段定位与 IO 大小分布的共享契约 kind。
+// Q2D 口径 = 进队列→下发驱动（含 Q2G，与华佗 blk_iotrace q2d 指标一致）。
+const (
+	KindQ2G    = "blockio.q2g"
+	KindQ2D    = "blockio.q2d"
+	KindD2C    = "blockio.d2c"
+	KindIOSize = "blockio.io_size"
+)
+
 // qualityDegraded 是 Evidence 契约的降级质量标记：数据可用但配对为近似
 // （见包注释 #46 撞键语义），必须与 degraded_reason 同时呈现。
 const qualityDegraded = "degraded"
@@ -103,6 +125,45 @@ const (
 	errCumMaxDev        = 128
 )
 
+// stageSupport 记录 #71 三段挂载结果（降级矩阵的输入，纯数据供单测）。
+// D2C 段依赖的 issue/complete 是探针核心挂载点（失败即 Start 失败），
+// 因此 D2C 恒可用；Q2G 依赖 Q∧G，Q2D 只依赖 Q。
+type stageSupport struct {
+	Q2G bool
+	Q2D bool
+	D2C bool
+}
+
+// stageNames 返回本窗口可用段的稳定列表（事件 stages 标签用）。
+func (s stageSupport) stageNames() string {
+	var parts []string
+	if s.Q2G {
+		parts = append(parts, "q2g")
+	}
+	if s.Q2D {
+		parts = append(parts, "q2d")
+	}
+	if s.D2C {
+		parts = append(parts, "d2c")
+	}
+	return strings.Join(parts, ",")
+}
+
+// unsupported 返回缺失段及原因（Start 时经 probe.status 如实上报）。
+func (s stageSupport) unsupportedReason() string {
+	var parts []string
+	if !s.Q2G {
+		parts = append(parts, "Q2G（需 block_bio_queue + block_getrq）")
+	}
+	if !s.Q2D {
+		parts = append(parts, "Q2D（需 block_bio_queue）")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "挂载缺失停发：" + strings.Join(parts, "、")
+}
+
 // Probe 是块设备 IO 延迟探针。
 type Probe struct {
 	em            probes.Emitter
@@ -112,6 +173,7 @@ type Probe struct {
 	agentID       string
 	rep           features.Report
 	cri           probes.ContainerEnricher // 可选容器富化（#61，nil = 未启用）
+	stages        stageSupport             // #71：三段挂载结果（Start 前为零值）
 
 	devNames   map[uint32]string
 	devNamesMu sync.Mutex
@@ -242,6 +304,7 @@ func (p *Probe) Start(ctx context.Context) error {
 		_ = objs.Close()
 		return fmt.Errorf("set blk_config: %w", err)
 	}
+	// 必备挂载点：issue/complete 是 #11 配对核心，失败即探针失败。
 	for _, tp := range []struct {
 		group, name string
 		prog        *ebpf.Program
@@ -258,6 +321,35 @@ func (p *Probe) Start(ctx context.Context) error {
 		p.links = append(p.links, l)
 		p.mu.Unlock()
 	}
+
+	// #71 可选挂载点：bio_queue（Q）与 getrq（G）。任一失败只停发对应段
+	//（降级矩阵，见包注释），核心延迟采集照常——绝不因可选段拖垮探针。
+	qOK, gOK := false, false
+	if l, err := link.Tracepoint("block", "block_bio_queue", objs.TpBlockBioQueue, nil); err == nil {
+		p.mu.Lock()
+		p.links = append(p.links, l)
+		p.mu.Unlock()
+		qOK = true
+	} else {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe":  Name,
+			"phase":  "degraded",
+			"reason": fmt.Sprintf("block:block_bio_queue 不可用（%v）：Q2G/Q2D 段停发，仅采集 D2C 与总延迟", err),
+		})
+	}
+	if l, err := link.Tracepoint("block", "block_getrq", objs.TpBlockGetrq, nil); err == nil {
+		p.mu.Lock()
+		p.links = append(p.links, l)
+		p.mu.Unlock()
+		gOK = true
+	} else {
+		_ = p.em.EmitSensorRecord("probe.status", map[string]any{
+			"probe":  Name,
+			"phase":  "degraded",
+			"reason": fmt.Sprintf("block:block_getrq 不可用（%v）：Q2G 段停发（Q2D 仍可用）", err),
+		})
+	}
+	p.stages = stageSupport{Q2G: qOK && gOK, Q2D: qOK, D2C: true}
 	rd, err := ringbuf.NewReader(objs.EventsMap)
 	if err != nil {
 		p.closeAll()
@@ -574,7 +666,7 @@ func (p *Probe) emitWindow(st windowStats) error {
 	// 每窗口至多一条，令牌桶限速防风暴；被抑制的条数进 stats 可观测。
 	errEmitted, errDropped := p.emitErrorEvents(st, windowS)
 
-	_ = p.em.EmitSensorRecord("blockio.stats", map[string]any{
+	statsFields := map[string]any{
 		"probe":                Name,
 		"window_start":         st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
 		"window_end":           st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
@@ -594,7 +686,23 @@ func (p *Probe) emitWindow(st windowStats) error {
 		"error_events_emitted": errEmitted,
 		"error_events_dropped": errDropped,
 		"transport":            string(features.TransportRingbuf),
-	})
+		// #71：三段可用性与样本/缺失计数（缺失=跳过不计，绝不伪造）。
+		"stages":               p.stages.stageNames(),
+		"stage_q2g":            st.Counters.StageQ2g,
+		"stage_q2d":            st.Counters.StageQ2d,
+		"stage_d2c":            st.Counters.StageD2c,
+		"stage_q_missing":      st.Counters.StageQ_missing,
+		"stage_g_missing":      st.Counters.StageG_missing,
+		"stage_order_bad":      st.Counters.StageOrderBad,
+		"completes_no_issue":   st.Counters.CompletesNoIssue,
+		"size_samples":         st.Counters.SizeSamples,
+		"bioq_events":          st.Counters.BioqEvents,
+		"bioq_expired":         st.Counters.BioqExpired,
+	}
+	if r := p.stages.unsupportedReason(); r != "" {
+		statsFields["stages_unsupported"] = r
+	}
+	_ = p.em.EmitSensorRecord("blockio.stats", statsFields)
 
 	// #46：窗口内出现同扇区并发在途撞键 → 该窗口直方图整体显式降级。
 	quality := features.QualityValid
@@ -612,44 +720,93 @@ func (p *Probe) emitWindow(st windowStats) error {
 	slowTops := p.snapshotSlowTop()
 
 	for _, d := range st.Devs {
-		if histolog.Total(d.Agg.Slots) == 0 {
-			continue
-		}
-		histJSON, err := json.Marshal(histolog.HistogramMap(d.Agg.Slots))
-		if err != nil {
-			return err
-		}
 		devStr := formatDev(d.Dev)
-		labels := map[string]any{
-			"quality":      quality,
-			"agent_id":     p.agentID,
-			"dev":          devStr,
-			"dev_name":     p.deviceName(d.Dev),
-			"window_start": st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
-			"window_end":   st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
-			"window_s":     windowS,
-			"iops":         float64(d.Agg.RdIos+d.Agg.WrIos) / windowS,
-			"rd_ios":       d.Agg.RdIos,
-			"wr_ios":       d.Agg.WrIos,
-			"rd_bytes":     d.Agg.RdBytes,
-			"wr_bytes":     d.Agg.WrBytes,
+		// baseLabels 每次返回带窗口上下文的新表（各事件独立，互不串改）。
+		baseLabels := func() map[string]any {
+			labels := map[string]any{
+				"quality":      quality,
+				"agent_id":     p.agentID,
+				"dev":          devStr,
+				"dev_name":     p.deviceName(d.Dev),
+				"window_start": st.WindowStart.UTC().Format("2006-01-02T15:04:05Z"),
+				"window_end":   st.WindowEnd.UTC().Format("2006-01-02T15:04:05Z"),
+				"window_s":     windowS,
+				"iops":         float64(d.Agg.RdIos+d.Agg.WrIos) / windowS,
+				"rd_ios":       d.Agg.RdIos,
+				"wr_ios":       d.Agg.WrIos,
+				"rd_bytes":     d.Agg.RdBytes,
+				"wr_bytes":     d.Agg.WrBytes,
+				// #71：本窗口可用段清单（缺段=挂载降级，见包注释降级矩阵）。
+				"stages": p.stages.stageNames(),
+			}
+			if degradedReason != "" {
+				labels["degraded_reason"] = degradedReason
+			}
+			if t, ok := slowTops[d.Dev]; ok && t.Tgid != 0 {
+				labels["top_pid"] = t.Tgid
+				labels["top_slow_count"] = t.Count
+				probes.MergeContainerLabels(labels, p.cri, t.Tgid)
+			}
+			return labels
 		}
-		if degradedReason != "" {
-			labels["degraded_reason"] = degradedReason
+
+		if histolog.Total(d.Agg.Slots) > 0 {
+			histJSON, err := json.Marshal(histolog.HistogramMap(d.Agg.Slots))
+			if err != nil {
+				return err
+			}
+			extra := map[string]any{
+				"throughput_bps": float64(d.Agg.RdBytes+d.Agg.WrBytes) / windowS,
+			}
+			if err := p.em.EmitHistogramBatch(Kind, histJSON, bpfevent.EventOptions{Labels: baseLabels()}, extra); err != nil {
+				return err
+			}
 		}
-		if t, ok := slowTops[d.Dev]; ok && t.Tgid != 0 {
-			labels["top_pid"] = t.Tgid
-			labels["top_slow_count"] = t.Count
-			probes.MergeContainerLabels(labels, p.cri, t.Tgid)
-		}
-		extra := map[string]any{
-			"throughput_bps": float64(d.Agg.RdBytes+d.Agg.WrBytes) / windowS,
-		}
-		if err := p.em.EmitHistogramBatch(Kind, histJSON, bpfevent.EventOptions{Labels: labels}, extra); err != nil {
-			return err
+
+		// #71：三段延迟与 IO 大小分布（未挂载段/零样本不出现在批次里）。
+		for _, sb := range stageBatches(p.stages, d.Agg) {
+			histJSON, err := json.Marshal(histolog.HistogramMap(sb.slots))
+			if err != nil {
+				return err
+			}
+			samples := histolog.Total(sb.slots)
+			extra := map[string]any{"stage_samples": samples}
+			if sb.kind == KindIOSize {
+				extra = map[string]any{"size_samples": samples}
+			}
+			if err := p.em.EmitHistogramBatch(sb.kind, histJSON, bpfevent.EventOptions{Labels: baseLabels()}, extra); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// stageBatch 是一个待发射的阶段/大小分布直方图（#71，纯数据供单测）。
+type stageBatch struct {
+	kind      string
+	slots     []uint64
+	supported bool
+}
+
+// stageBatches 组装本设备本窗口可发射的阶段与大小分布批次（#71 降级矩阵
+// 的纯函数形态）：段未挂载（挂载失败，见 Start）或窗口零样本的候选被剔除
+// ——绝不发射空直方图，也绝不拿别的段凑数。
+// IO 大小分布不依赖额外挂载点（取自完成侧请求大小），恒为可发射候选。
+func stageBatches(s stageSupport, agg DevStats) []stageBatch {
+	cands := []stageBatch{
+		{kind: KindQ2G, slots: agg.Q2GSlots, supported: s.Q2G},
+		{kind: KindQ2D, slots: agg.Q2DSlots, supported: s.Q2D},
+		{kind: KindD2C, slots: agg.D2CSlots, supported: s.D2C},
+		{kind: KindIOSize, slots: agg.SizeSlots, supported: true},
+	}
+	out := make([]stageBatch, 0, len(cands))
+	for _, c := range cands {
+		if c.supported && c.slots != nil && histolog.Total(c.slots) > 0 {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // ---- 数据与帮助（纯逻辑，供单测） ----
@@ -899,6 +1056,11 @@ type DevStats struct {
 	Errors  uint64 // #44：窗口内 error != 0 的完成数
 	RdErrs  uint64
 	WrErrs  uint64
+	// #71：三段延迟与 IO 大小分布的 log2 槽计数（与 Slots 同定义）。
+	Q2GSlots []uint64
+	Q2DSlots []uint64
+	D2CSlots []uint64
+	SizeSlots []uint64
 }
 
 // ErrSample 是 #44 错误明细采样的用户态形态（与 C 侧 err_sample 对应）。
@@ -939,9 +1101,19 @@ type rqKey struct {
 func aggregateDev(perCPU []blockioDevAgg) DevStats {
 	var out DevStats
 	out.Slots = make([]uint64, histolog.MaxSlots)
+	out.Q2GSlots = make([]uint64, histolog.MaxSlots)
+	out.Q2DSlots = make([]uint64, histolog.MaxSlots)
+	out.D2CSlots = make([]uint64, histolog.MaxSlots)
+	out.SizeSlots = make([]uint64, histolog.MaxSlots)
 	for _, c := range perCPU {
 		for i := 0; i < histolog.MaxSlots && i < len(c.Slots); i++ {
 			out.Slots[i] += c.Slots[i]
+		}
+		for i := 0; i < histolog.MaxSlots && i < len(c.Q2gSlots); i++ {
+			out.Q2GSlots[i] += c.Q2gSlots[i]
+			out.Q2DSlots[i] += c.Q2dSlots[i]
+			out.D2CSlots[i] += c.D2cSlots[i]
+			out.SizeSlots[i] += c.SizeSlots[i]
 		}
 		out.RdIos += c.RdIos
 		out.RdBytes += c.RdBytes
@@ -967,6 +1139,16 @@ func aggregateCounters(perCPU []blockioBlkCounters) blockioBlkCounters {
 		out.Errors += c.Errors
 		out.KeyCollisions += c.KeyCollisions
 		out.ErrBucketDropped += c.ErrBucketDropped
+		out.StageQ2g += c.StageQ2g
+		out.StageQ2d += c.StageQ2d
+		out.StageD2c += c.StageD2c
+		out.StageQ_missing += c.StageQ_missing
+		out.StageG_missing += c.StageG_missing
+		out.StageOrderBad += c.StageOrderBad
+		out.CompletesNoIssue += c.CompletesNoIssue
+		out.SizeSamples += c.SizeSamples
+		out.BioqEvents += c.BioqEvents
+		out.BioqExpired += c.BioqExpired
 	}
 	return out
 }

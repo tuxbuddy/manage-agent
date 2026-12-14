@@ -13,6 +13,11 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type blockioBioQ_val struct {
+	_  structs.HostLayout
+	Ts uint64
+}
+
 type blockioBlkCounters struct {
 	_                structs.HostLayout
 	Issues           uint64
@@ -24,18 +29,32 @@ type blockioBlkCounters struct {
 	Errors           uint64
 	KeyCollisions    uint64
 	ErrBucketDropped uint64
+	StageQ2g         uint64
+	StageQ2d         uint64
+	StageD2c         uint64
+	StageQ_missing   uint64
+	StageG_missing   uint64
+	StageOrderBad    uint64
+	CompletesNoIssue uint64
+	SizeSamples      uint64
+	BioqEvents       uint64
+	BioqExpired      uint64
 }
 
 type blockioDevAgg struct {
-	_       structs.HostLayout
-	Slots   [32]uint64
-	RdIos   uint64
-	RdBytes uint64
-	WrIos   uint64
-	WrBytes uint64
-	Errors  uint64
-	RdErrs  uint64
-	WrErrs  uint64
+	_         structs.HostLayout
+	Slots     [32]uint64
+	Q2gSlots  [32]uint64
+	Q2dSlots  [32]uint64
+	D2cSlots  [32]uint64
+	SizeSlots [32]uint64
+	RdIos     uint64
+	RdBytes   uint64
+	WrIos     uint64
+	WrBytes   uint64
+	Errors    uint64
+	RdErrs    uint64
+	WrErrs    uint64
 }
 
 type blockioErrBucketKey struct {
@@ -64,6 +83,8 @@ type blockioRqKey struct {
 
 type blockioRqStartVal struct {
 	_         structs.HostLayout
+	Q_ts      uint64
+	G_ts      uint64
 	Ts        uint64
 	Dev       uint32
 	Bytes     uint32
@@ -85,14 +106,18 @@ type blockioSlowToken struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	blockioMapBioQ               = "bio_q"
 	blockioMapBlkConfig          = "blk_config"
 	blockioMapBlkCounters        = "blk_counters"
 	blockioMapDevStats           = "dev_stats"
+	blockioMapDevZero            = "dev_zero"
 	blockioMapErrBuckets         = "err_buckets"
 	blockioMapErrSamples         = "err_samples"
 	blockioMapEventsMap          = "events_map"
 	blockioMapRqStart            = "rq_start"
 	blockioMapSlowToken          = "slow_token"
+	blockioProgTpBlockBioQueue   = "tp_block_bio_queue"
+	blockioProgTpBlockGetrq      = "tp_block_getrq"
 	blockioProgTpBlockRqComplete = "tp_block_rq_complete"
 	blockioProgTpBlockRqIssue    = "tp_block_rq_issue"
 )
@@ -139,6 +164,8 @@ type blockioSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type blockioProgramSpecs struct {
+	TpBlockBioQueue   *ebpf.ProgramSpec `ebpf:"tp_block_bio_queue"`
+	TpBlockGetrq      *ebpf.ProgramSpec `ebpf:"tp_block_getrq"`
 	TpBlockRqComplete *ebpf.ProgramSpec `ebpf:"tp_block_rq_complete"`
 	TpBlockRqIssue    *ebpf.ProgramSpec `ebpf:"tp_block_rq_issue"`
 }
@@ -147,9 +174,11 @@ type blockioProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type blockioMapSpecs struct {
+	BioQ        *ebpf.MapSpec `ebpf:"bio_q"`
 	BlkConfig   *ebpf.MapSpec `ebpf:"blk_config"`
 	BlkCounters *ebpf.MapSpec `ebpf:"blk_counters"`
 	DevStats    *ebpf.MapSpec `ebpf:"dev_stats"`
+	DevZero     *ebpf.MapSpec `ebpf:"dev_zero"`
 	ErrBuckets  *ebpf.MapSpec `ebpf:"err_buckets"`
 	ErrSamples  *ebpf.MapSpec `ebpf:"err_samples"`
 	EventsMap   *ebpf.MapSpec `ebpf:"events_map"`
@@ -183,9 +212,11 @@ func (o *blockioObjects) Close() error {
 //
 // It can be passed to loadBlockioObjects or ebpf.CollectionSpec.LoadAndAssign.
 type blockioMaps struct {
+	BioQ        *ebpf.Map `ebpf:"bio_q"`
 	BlkConfig   *ebpf.Map `ebpf:"blk_config"`
 	BlkCounters *ebpf.Map `ebpf:"blk_counters"`
 	DevStats    *ebpf.Map `ebpf:"dev_stats"`
+	DevZero     *ebpf.Map `ebpf:"dev_zero"`
 	ErrBuckets  *ebpf.Map `ebpf:"err_buckets"`
 	ErrSamples  *ebpf.Map `ebpf:"err_samples"`
 	EventsMap   *ebpf.Map `ebpf:"events_map"`
@@ -195,9 +226,11 @@ type blockioMaps struct {
 
 func (m *blockioMaps) Close() error {
 	return _BlockioClose(
+		m.BioQ,
 		m.BlkConfig,
 		m.BlkCounters,
 		m.DevStats,
+		m.DevZero,
 		m.ErrBuckets,
 		m.ErrSamples,
 		m.EventsMap,
@@ -216,12 +249,16 @@ type blockioVariables struct {
 //
 // It can be passed to loadBlockioObjects or ebpf.CollectionSpec.LoadAndAssign.
 type blockioPrograms struct {
+	TpBlockBioQueue   *ebpf.Program `ebpf:"tp_block_bio_queue"`
+	TpBlockGetrq      *ebpf.Program `ebpf:"tp_block_getrq"`
 	TpBlockRqComplete *ebpf.Program `ebpf:"tp_block_rq_complete"`
 	TpBlockRqIssue    *ebpf.Program `ebpf:"tp_block_rq_issue"`
 }
 
 func (p *blockioPrograms) Close() error {
 	return _BlockioClose(
+		p.TpBlockBioQueue,
+		p.TpBlockGetrq,
 		p.TpBlockRqComplete,
 		p.TpBlockRqIssue,
 	)

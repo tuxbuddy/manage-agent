@@ -48,7 +48,10 @@ type EventKind struct {
 // EDAC 纠错计数，disk-health 插件经 data_type=42 产出）；
 // cpu.throttling 为 manage-service#47 节流证据扩展（cgroup cpu.stat 的
 // nr_throttled/nr_periods 窗口占比，os-monitor 插件经 data_type=42 产出，
-// evidence-contract §4 已登记）。
+// evidence-contract §4 已登记）；
+// blockio.q2g / q2d / d2c / io_size 为 #71 三段定位扩展（Q2G=进队列→获得
+// 请求、Q2D=进队列→下发驱动（含 Q2G）、D2C=下发→完成，语义对齐华佗
+// blk_iotrace；io_size 为首个 unit=bytes 的 kind）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
@@ -69,6 +72,10 @@ var EventKinds = []EventKind{
 	{Kind: "disk.smart", Unit: "count", Description: "磁盘 SMART 劣化计数"},
 	{Kind: "memory.edac", Unit: "count", Description: "EDAC 内存纠错计数"},
 	{Kind: "cpu.throttling", Unit: "percent", Description: "CPU 节流占比（nr_throttled/nr_periods）"},
+	{Kind: "blockio.q2g", Unit: "microseconds", Description: "块 I/O 延迟 Q2G（进队列→获得请求）"},
+	{Kind: "blockio.q2d", Unit: "microseconds", Description: "块 I/O 延迟 Q2D（进队列→下发驱动）"},
+	{Kind: "blockio.d2c", Unit: "microseconds", Description: "块 I/O 延迟 D2C（下发→完成）"},
+	{Kind: "blockio.io_size", Unit: "bytes", Description: "块 I/O 大小分布"},
 }
 
 // KindOf 查 kind 对应的定义。

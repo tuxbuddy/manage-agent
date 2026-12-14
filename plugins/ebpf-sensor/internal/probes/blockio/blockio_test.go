@@ -828,3 +828,297 @@ func TestEmitWindowTopSlowNoEnricher(t *testing.T) {
 		t.Fatalf("富化器缺席不得出现容器键: %v", row.labels)
 	}
 }
+
+// ---- #71 三段定位（Q2G/Q2D/D2C）与 IO 大小分布 ----
+
+// stageSlots 构造落在指定微秒值上的 log2 槽计数（单样本）。
+func stageSlots(us uint64) []uint64 {
+	s := make([]uint64, histolog.MaxSlots)
+	s[histolog.Log2Slot(us)] = 1
+	return s
+}
+
+// stageDevAgg 构造三段+大小分布全有样本的设备聚合。
+func stageDevAgg(dev uint32) DevStats {
+	return DevStats{
+		Slots:      stageSlots(1000),
+		Q2GSlots:   stageSlots(300),  // → slot 9，le=512µs
+		Q2DSlots:   stageSlots(700),  // → slot 10，le=1024µs
+		D2CSlots:   stageSlots(5000), // → slot 13，le=8192µs
+		SizeSlots: stageSlots(3000), // 字节 3000 → slot 12，le=4096
+		RdIos:     4,
+		RdBytes:   16384,
+	}
+}
+
+// TestStageBatchesDegradationMatrix 校验 #71 降级矩阵（纯函数）：
+// 挂载缺失的段与零样本段绝不进入发射候选——不伪造、不发空直方图。
+func TestStageBatchesDegradationMatrix(t *testing.T) {
+	full := stageDevAgg((254 << 20) | 1)
+	cases := []struct {
+		name  string
+		s     stageSupport
+		agg   DevStats
+		want  []string
+	}{
+		{
+			name: "全部挂载：三段+大小分布齐发",
+			s:    stageSupport{Q2G: true, Q2D: true, D2C: true},
+			agg:  full,
+			want: []string{KindQ2G, KindQ2D, KindD2C, KindIOSize},
+		},
+		{
+			name: "bio_queue 挂载失败：Q2G/Q2D 停发，仅 D2C+大小分布",
+			s:    stageSupport{Q2G: false, Q2D: false, D2C: true},
+			agg:  full,
+			want: []string{KindD2C, KindIOSize},
+		},
+		{
+			name: "仅 getrq 挂载失败：Q2G 停发，Q2D 只依赖 Q 仍可用",
+			s:    stageSupport{Q2G: false, Q2D: true, D2C: true},
+			agg:  full,
+			want: []string{KindQ2D, KindD2C, KindIOSize},
+		},
+		{
+			name: "段零样本剔除：仅 D2C 有样本（大小分布槽缺失同样剔除）",
+			s:    stageSupport{Q2G: true, Q2D: true, D2C: true},
+			agg:  DevStats{D2CSlots: stageSlots(2000)},
+			want: []string{KindD2C},
+		},
+		{
+			name: "全零样本：不发射任何批次",
+			s:    stageSupport{Q2G: true, Q2D: true, D2C: true},
+			agg:  DevStats{Q2GSlots: make([]uint64, histolog.MaxSlots), Q2DSlots: make([]uint64, histolog.MaxSlots), D2CSlots: make([]uint64, histolog.MaxSlots), SizeSlots: make([]uint64, histolog.MaxSlots)},
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stageBatches(tc.s, tc.agg)
+			if len(got) != len(tc.want) {
+				t.Fatalf("批次数 = %d, want %d (%+v)", len(got), len(tc.want), got)
+			}
+			for i, w := range tc.want {
+				if got[i].kind != w {
+					t.Fatalf("第 %d 个批次 kind = %s, want %s", i, got[i].kind, w)
+				}
+			}
+		})
+	}
+}
+
+// stageWindow 构造三段+大小分布全样本的窗口快照（无撞键 → base valid）。
+func stageWindow(end time.Time, counters blockioBlkCounters) windowStats {
+	dev := uint32((254 << 20) | 1)
+	if counters.Issues == 0 {
+		counters.Issues = 4
+		counters.Completes = 4
+	}
+	return windowStats{
+		WindowStart: end.Add(-15 * time.Second),
+		WindowEnd:   end,
+		Devs:        []devAgg{{Dev: dev, Agg: stageDevAgg(dev)}},
+		DevKeys:     []uint32{dev},
+		Counters:    counters,
+	}
+}
+
+// TestEmitWindowStageEvents 校验三段与大小分布批次事件：kind/单位/p99 桶
+// 上界、stages 标签与契约校验（stage math + 契约）。
+func TestEmitWindowStageEvents(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p.stages = stageSupport{Q2G: true, Q2D: true, D2C: true}
+
+	end := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	if err := p.emitWindow(stageWindow(end, blockioBlkCounters{})); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+
+	want := map[string]float64{
+		Kind:       4096, // 总延迟 slot12 → le=4096µs（stageSlots(1000)→slot10? 见下）
+		KindQ2G:    512,
+		KindQ2D:    1024,
+		KindD2C:    8192,
+		KindIOSize: 4096,
+	}
+	// 总延迟样本1000µs → Log2Slot(1000)=10 → le=1024。
+	want[Kind] = 1024
+
+	seen := map[string]histRow{}
+	for _, row := range fe.histogram {
+		seen[row.kind] = row
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("应发射 %d 种批次，got %d: %+v", len(want), len(seen), seen)
+	}
+	for kind, le := range want {
+		row, ok := seen[kind]
+		if !ok {
+			t.Fatalf("缺少 %s 批次", kind)
+		}
+		if err := bpfevent.ValidateHistogram(row.histJSON); err != nil {
+			t.Fatalf("%s 直方图未过契约: %v", kind, err)
+		}
+		ev, err := bpfevent.HistogramBatchEvent(row.histJSON, kind, "2026-12-15T09:00:00Z", "ref")
+		if err != nil {
+			t.Fatalf("%s 批次事件构造失败: %v", kind, err)
+		}
+		if err := bpfevent.ValidateEventMap(ev); err != nil {
+			t.Fatalf("%s 事件未过契约: %v", kind, err)
+		}
+		if v, _ := ev["value"].(float64); v != le {
+			t.Fatalf("%s p99 桶上界 = %v, want %v", kind, v, le)
+		}
+		if row.labels["stages"] != "q2g,q2d,d2c" {
+			t.Fatalf("%s stages 标签 = %v", kind, row.labels["stages"])
+		}
+		if row.labels["quality"] != features.QualityValid {
+			t.Fatalf("%s 无撞键窗口 quality = %v", kind, row.labels["quality"])
+		}
+	}
+	// 单位随 kind（io_size=bytes，其余=microseconds）。
+	if ek, _ := bpfevent.KindOf(KindIOSize); ek.Unit != "bytes" {
+		t.Fatalf("blockio.io_size 单位应为 bytes, got %s", ek.Unit)
+	}
+}
+
+// TestEmitWindowStageDegradedOnCollision 校验撞键窗口的阶段事件同样降级
+// （配对近似影响全部段），且降级事件仍过契约校验。
+func TestEmitWindowStageDegradedOnCollision(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p.stages = stageSupport{Q2G: true, Q2D: true, D2C: true}
+
+	end := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	st := stageWindow(end, blockioBlkCounters{KeyCollisions: 2})
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	for _, row := range fe.histogram {
+		if row.kind == Kind {
+			continue
+		}
+		if row.labels["quality"] != qualityDegraded {
+			t.Fatalf("%s 撞键窗口 quality = %v, want degraded", row.kind, row.labels["quality"])
+		}
+		reason, _ := row.labels["degraded_reason"].(string)
+		if !strings.Contains(reason, "2") {
+			t.Fatalf("%s degraded_reason 应含撞键次数: %q", row.kind, reason)
+		}
+		if err := bpfevent.ValidateHistogram(row.histJSON); err != nil {
+			t.Fatalf("%s 降级直方图未过契约: %v", row.kind, err)
+		}
+	}
+}
+
+// TestEmitWindowStageStatsCounters 校验 blockio.stats 携带三段样本/缺失
+// 计数与可用段清单；挂载降级时带 stages_unsupported（诚实可见）。
+func TestEmitWindowStageStatsCounters(t *testing.T) {
+	fe := &fakeEmitter{}
+	p := New(fe, 15*time.Second, 100*time.Millisecond, "agent-b1")
+	p.stages = stageSupport{Q2G: false, Q2D: true, D2C: true} // bio_queue 缺失
+
+	end := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	st := stageWindow(end, blockioBlkCounters{
+		StageQ2d: 3, StageD2c: 4, StageQ_missing: 1,
+		StageG_missing: 2, StageOrderBad: 1, CompletesNoIssue: 1,
+		SizeSamples: 4, BioqEvents: 10, BioqExpired: 1,
+	})
+	if err := p.emitWindow(st); err != nil {
+		t.Fatalf("emitWindow: %v", err)
+	}
+	var stats map[string]any
+	for _, r := range fe.records {
+		if r["record"] == "blockio.stats" {
+			stats = r
+		}
+	}
+	if stats == nil {
+		t.Fatal("缺少 blockio.stats")
+	}
+	for k, want := range map[string]any{
+		"stages":             "q2d,d2c",
+		"stage_q2g":          uint64(0),
+		"stage_q2d":          uint64(3),
+		"stage_d2c":          uint64(4),
+		"stage_q_missing":    uint64(1),
+		"stage_g_missing":    uint64(2),
+		"stage_order_bad":    uint64(1),
+		"completes_no_issue": uint64(1),
+		"size_samples":       uint64(4),
+		"bioq_events":        uint64(10),
+		"bioq_expired":       uint64(1),
+	} {
+		if got := stats[k]; got != want {
+			t.Fatalf("stats[%s] = %v, want %v", k, got, want)
+		}
+	}
+	unsup, _ := stats["stages_unsupported"].(string)
+	if !strings.Contains(unsup, "Q2G") || !strings.Contains(unsup, "block_bio_queue") {
+		t.Fatalf("stages_unsupported 应说明 Q2G 与缺失挂载点: %q", unsup)
+	}
+	// 挂载降级下 Q2G 不发射，但 Q2D/D2C/大小分布照发。
+	kinds := map[string]bool{}
+	for _, row := range fe.histogram {
+		kinds[row.kind] = true
+	}
+	if kinds[KindQ2G] {
+		t.Fatal("Q2G 挂载缺失时不得发射 blockio.q2g")
+	}
+	for _, k := range []string{KindQ2D, KindD2C, KindIOSize} {
+		if !kinds[k] {
+			t.Fatalf("应发射 %s", k)
+		}
+	}
+}
+
+// TestStageNamesAndUnsupportedReason 校验可用段清单与降级原因文案。
+func TestStageNamesAndUnsupportedReason(t *testing.T) {
+	if got := (stageSupport{true, true, true}).stageNames(); got != "q2g,q2d,d2c" {
+		t.Fatalf("全可用清单 = %q", got)
+	}
+	if got := (stageSupport{false, true, true}).stageNames(); got != "q2d,d2c" {
+		t.Fatalf("Q2G 缺失清单 = %q", got)
+	}
+	if got := (stageSupport{false, false, true}).stageNames(); got != "d2c" {
+		t.Fatalf("仅 D2C 清单 = %q", got)
+	}
+	if got := (stageSupport{true, true, true}).unsupportedReason(); got != "" {
+		t.Fatalf("全可用不应有降级原因: %q", got)
+	}
+	r := (stageSupport{false, false, true}).unsupportedReason()
+	if !strings.Contains(r, "Q2G") || !strings.Contains(r, "Q2D") {
+		t.Fatalf("降级原因应含缺失段: %q", r)
+	}
+}
+
+// TestAggregateStageSlots 校验三段/大小分布槽与阶段计数的跨 CPU 聚合。
+func TestAggregateStageSlots(t *testing.T) {
+	mk := func(base uint64) [32]uint64 {
+		var a [32]uint64
+		a[3] = base
+		return a
+	}
+	perCPU := []blockioDevAgg{
+		{Q2gSlots: mk(2), Q2dSlots: mk(3), D2cSlots: mk(4), SizeSlots: mk(5)},
+		{Q2gSlots: mk(1), Q2dSlots: mk(1), D2cSlots: mk(1), SizeSlots: mk(1)},
+	}
+	got := aggregateDev(perCPU)
+	if got.Q2GSlots[3] != 3 || got.Q2DSlots[3] != 4 || got.D2CSlots[3] != 5 || got.SizeSlots[3] != 6 {
+		t.Fatalf("阶段槽聚合错误: q2g=%v q2d=%v d2c=%v size=%v",
+			got.Q2GSlots[3], got.Q2DSlots[3], got.D2CSlots[3], got.SizeSlots[3])
+	}
+	cnt := aggregateCounters([]blockioBlkCounters{
+		{StageQ2g: 1, StageQ2d: 2, StageD2c: 3, StageQ_missing: 4, StageG_missing: 5,
+			StageOrderBad: 6, CompletesNoIssue: 7, SizeSamples: 8, BioqEvents: 9, BioqExpired: 10},
+		{StageQ2g: 1, StageQ2d: 2, StageD2c: 3, StageQ_missing: 4, StageG_missing: 5,
+			StageOrderBad: 6, CompletesNoIssue: 7, SizeSamples: 8, BioqEvents: 9, BioqExpired: 10},
+	})
+	if cnt.StageQ2g != 2 || cnt.StageQ2d != 4 || cnt.StageD2c != 6 ||
+		cnt.StageQ_missing != 8 || cnt.StageG_missing != 10 || cnt.StageOrderBad != 12 ||
+		cnt.CompletesNoIssue != 14 || cnt.SizeSamples != 16 || cnt.BioqEvents != 18 ||
+		cnt.BioqExpired != 20 {
+		t.Fatalf("阶段计数聚合错误: %+v", cnt)
+	}
+}
