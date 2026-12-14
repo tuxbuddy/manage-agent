@@ -15,9 +15,12 @@ import (
 // 进程级 Top-K 快照（Epic#12 §1「进程级 Top-K」，manage-service#54）。
 //
 // 口径：每个采集窗口按「CPU 占用百分比」与「常驻内存」各取 Top-N 个进程，
-// 作为普通指标样本经既有 metrics 上报链路送控制面（落 ClickHouse / 关系库）。
-// 排名由控制面按「同一节点 + 同一时间点」重算（manage-service 的 TopK 查询），
-// 节点侧只负责**截断与打标签**——不在节点侧固化排名，避免两侧口径分裂。
+// 按控制面已落地的 Top-K 上报契约（POST /api/v1/agents/:agent_id/topk，
+// metric 必带保留前缀 topk.）送控制面，落指标面 metric_samples
+// （ClickHouse 镜像 / 关系库，保留期同 METRIC_RETENTION_HOURS）。
+// 排名由控制面重算——摄取侧按 value 降序截断到 K，查询侧按「同一节点 +
+// 同一时间点」排名；节点侧只负责**截断与组条目**，不在节点侧固化排名，
+// 避免两侧口径分裂。
 //
 // 为什么走 /proc 而不是 eBPF：进程级 Top-K 回答的是「谁在占资源」的资源
 // 视角，/proc 只读遍历即可覆盖任意 Linux 发行版（不依赖内核探针与特权）
@@ -25,16 +28,18 @@ import (
 //
 // 为什么不上本地 Prometheus 抓取面：进程维度进 label 会让抓取面基数爆炸
 // （每进程一条时间序列），且抓取面没有标签承载能力 ⇒ 进程级 Top-K 只走
-// 控制台推送面（enable_metrics 通道）。
+// 控制台推送面。
 
 const (
 	// MetricProcessTopCPU / MetricProcessTopRSS 是进程级 Top-K 的两个指标名。
-	// 控制面按这两个名字做 Top-K 查询（manage-service internal/app/metric）。
-	MetricProcessTopCPU = "process_top_cpu_pct"
-	MetricProcessTopRSS = "process_top_rss_kb"
+	// 前缀 topk. 是控制面的保留前缀（toptelemetry.MetricPrefix），缺了会被
+	// 摄取面 400 拒收；控制面按这两个名字做 Top-K 查询。
+	MetricProcessTopCPU = "topk.process.cpu_pct"
+	MetricProcessTopRSS = "topk.process.rss_kb"
 
 	// topKDefaultN 是每窗口每指标的默认 Top-N 条数；topKMaxN 是硬上限
-	// （配置超出按此夹紧）——高基数控制的最后一道闸。
+	// （配置超出按此夹紧）——节点侧高基数控制的第一道闸；控制面摄取侧
+	// 还会按 K=10 再截一刀（超出部分计 over_k），查询侧另有 top_n 上限。
 	topKDefaultN = 10
 	topKMaxN     = 50
 	// topKDefaultMaxProcs 是单次扫描的 /proc 进程数上限（防 /proc 遍历风暴）。
@@ -57,8 +62,7 @@ type procEntry struct {
 // processTopKCollector 采集进程级 Top-K 快照。
 //
 // 差分状态（CPU 上一次的 jiffies）保存在实例内：采集器**不做并发**，
-// 每轮一个实例顺序执行 ⇒ 无需加锁；抓取面（NewHostSource）不复用本采集器
-// （抓取面无标签承载能力，见文件头注释）。
+// 每轮一个实例顺序执行 ⇒ 无需加锁。
 type processTopKCollector struct {
 	procRoot string
 	topN     int
@@ -86,10 +90,10 @@ func newProcessTopKCollector(cfg config.ControlPlaneConfig) *processTopKCollecto
 	}
 }
 
-// Collect 采集一轮进程级 Top-K 快照，返回普通指标样本。
+// Collect 采集一轮进程级 Top-K 快照，返回可直接上报的快照序列。
 //
 // 首次采样没有 CPU 差分基准 ⇒ 只出内存榜（CPU 榜从第二轮开始有值）。
-func (c *processTopKCollector) Collect(now time.Time) []MetricSample {
+func (c *processTopKCollector) Collect(now time.Time) []TopKSnapshot {
 	entries := c.scan()
 	if len(entries) == 0 {
 		return nil
@@ -111,7 +115,8 @@ func (c *processTopKCollector) Collect(now time.Time) []MetricSample {
 		}
 	}
 	// 更新差分基准：记录**全部**进程（不只是进榜的），否则未进榜进程会
-	// 永远没有差分基准、CPU 榜失真。
+	// 永远没有差分基准、CPU 榜失真。差分键用 proc_key（pid + 启动时刻）：
+	// pid 被复用后是另一个进程，不能拿旧进程的 jiffies 当它的基准。
 	c.lastCPU = make(map[string]uint64, len(entries))
 	for _, e := range entries {
 		c.lastCPU[e.procKey] = e.cpuJiffies
@@ -119,22 +124,28 @@ func (c *processTopKCollector) Collect(now time.Time) []MetricSample {
 	c.lastAt = now
 
 	ts := now.Unix()
-	out := make([]MetricSample, 0, c.topN*2)
-	out = append(out, c.rankSamples(entries, func(e procEntry) (float64, bool) {
+	cpuEntries := c.rankEntries(entries, func(e procEntry) (float64, bool) {
 		v, ok := cpu[e.procKey]
 		return v, ok
-	}, MetricProcessTopCPU, ts)...)
-	out = append(out, c.rankSamples(entries, func(e procEntry) (float64, bool) {
+	})
+	rssEntries := c.rankEntries(entries, func(e procEntry) (float64, bool) {
 		return float64(e.rssKB), true
-	}, MetricProcessTopRSS, ts)...)
+	})
+	out := make([]TopKSnapshot, 0, 2)
+	if len(cpuEntries) > 0 {
+		out = append(out, TopKSnapshot{Metric: MetricProcessTopCPU, TS: ts, Entries: cpuEntries})
+	}
+	if len(rssEntries) > 0 {
+		out = append(out, TopKSnapshot{Metric: MetricProcessTopRSS, TS: ts, Entries: rssEntries})
+	}
 	return out
 }
 
-// rankSamples 按值降序取前 Top-N 个进程，输出指标样本。
+// rankEntries 按值降序取前 Top-N 个进程，输出上报契约条目。
 // 同值时按 pid 升序 ⇒ 结果确定（便于测试与人工对账）。
-func (c *processTopKCollector) rankSamples(entries []procEntry,
-	value func(procEntry) (float64, bool), metric string, ts int64,
-) []MetricSample {
+func (c *processTopKCollector) rankEntries(entries []procEntry,
+	value func(procEntry) (float64, bool),
+) []TopKEntry {
 	type ranked struct {
 		entry procEntry
 		value float64
@@ -156,15 +167,15 @@ func (c *processTopKCollector) rankSamples(entries []procEntry,
 	if len(items) > c.topN {
 		items = items[:c.topN]
 	}
-	out := make([]MetricSample, 0, len(items))
+	out := make([]TopKEntry, 0, len(items))
 	for _, item := range items {
-		out = append(out, MetricSample{
-			Metric: metric, Value: item.value, TS: ts,
-			Tags: map[string]string{
-				"pid":      strconv.FormatUint(item.entry.pid, 10),
-				"comm":     item.entry.comm,
-				"proc_key": item.entry.procKey,
-			},
+		// 条目只带契约三字段（pid/comm/value）：维度白名单由控制面强制，
+		// 节点侧不塞额外标签（塞了也会被控制面丢弃）。pid 在 Linux 上限
+		// 4194304（pid_max 上限），uint32 转换安全。
+		out = append(out, TopKEntry{
+			PID:   uint32(item.entry.pid), //nolint:gosec // pid_max 上限内
+			Comm:  item.entry.comm,
+			Value: item.value,
 		})
 	}
 	return out
@@ -243,7 +254,8 @@ func parseProcStat(raw string) (procEntry, error) {
 	}
 	return procEntry{
 		pid: pid, comm: comm,
-		// proc_key 用 pid + 进程启动时刻 ⇒ pid 复用不会把两个进程混成一条序列。
+		// proc_key 只作节点侧 CPU 差分键（不进上报契约——控制面维度白名单
+		// 是 pid/comm/container）：pid 复用后是另一个进程，不能沿用旧基准。
 		procKey:    fmt.Sprintf("%d:%d", pid, starttime),
 		cpuJiffies: utime + stime,
 		rssKB:      rssPages * procPageSizeKB,

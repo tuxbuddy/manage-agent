@@ -205,8 +205,9 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	}
 }
 
-// runProcessTopKLoop 周期采集进程级 Top-K 快照并上报（Epic#12 §1「进程级
-// Top-K」，manage-service#54）。
+// runProcessTopKLoop 周期采集进程级 Top-K 快照并按控制面契约上报
+// （Epic#12 §1「进程级 Top-K」，manage-service#54：POST /agents/:id/topk，
+// metric 带保留前缀 topk.）。
 //
 // 独立周期（不与主机指标面同频）：进程级序列是控制面存储容量的主要增量之一
 // （1000 节点 × 2 指标 × Top-10 × 60s ⇒ 约 +2.9% 样本/日），一个较慢的周期
@@ -227,18 +228,23 @@ func runProcessTopKLoop(ctx context.Context, client *Client, agentID func() uint
 		if id == 0 {
 			return
 		}
-		samples := collector.Collect(time.Now())
-		if len(samples) == 0 {
+		snapshots := collector.Collect(time.Now())
+		if len(snapshots) == 0 {
 			return
 		}
-		if err := client.UploadMetrics(ctx, id, samples); err != nil {
-			if ctx.Err() == nil {
-				log.Warn("upload process top-k failed", logx.ErrKey, err)
+		// 每个指标一个快照（契约是一次一个 metric），逐个上报：一个指标
+		// 失败不拖累另一个，计数按快照粒度如实反映。
+		for _, snap := range snapshots {
+			if err := client.UploadTopK(ctx, id, snap); err != nil {
+				if ctx.Err() == nil {
+					log.Warn("upload process top-k failed",
+						logx.ErrKey, err, "metric", snap.Metric)
+				}
+				metrics.ProcessTopKPushTotal.WithLabelValues("error").Inc()
+				continue
 			}
-			metrics.ProcessTopKPushTotal.WithLabelValues("error").Inc()
-			return
+			metrics.ProcessTopKPushTotal.WithLabelValues("success").Inc()
 		}
-		metrics.ProcessTopKPushTotal.WithLabelValues("success").Inc()
 	}
 	upload()
 	ticker := time.NewTicker(jitterInterval(interval))
