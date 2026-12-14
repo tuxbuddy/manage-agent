@@ -82,6 +82,10 @@ func main() {
 		"趋势状态文件路径（相对工作目录；读写均 best-effort）")
 	smartTimeout := flag.Duration("smart-timeout", 8*time.Second,
 		"单设备 SMART 读取超时（USB 桥接卡死不得拖垮整轮）")
+	forensicsCooldown := flag.Duration("forensics-cooldown", DefaultForensicsCooldown,
+		"同设备只读取证的冷却时长（事件触发；负值关闭取证面）")
+	forensicsTimeout := flag.Duration("forensics-timeout", DefaultForensicsTimeout,
+		"单条取证命令的超时上限")
 	flag.Parse()
 
 	setWorkingDir()
@@ -91,7 +95,8 @@ func main() {
 
 	ctx, cancel := signalContext()
 	defer cancel()
-	res := collectAll(ctx, *lookback, *statePath, *smartTimeout)
+	res := collectAll(ctx, *lookback, *statePath, *smartTimeout,
+		*forensicsCooldown, *forensicsTimeout)
 
 	groups := buildGroups(&res)
 	data := &agent.MetricsData{
@@ -106,7 +111,18 @@ func main() {
 	// Evidence Contract v0 证据面（issue #59）：坏盘/EDAC 预警与源缺席记录
 	// 按 data_type=42 推送（控制面 bpftelemetry 摄取，可按 resource_id 查回）。
 	// 无 findings 时不发帧（指标面已承载健康状态）。
-	evidence := buildEvidence(&res, nodeResourceID(), time.Now())
+	resourceID := nodeResourceID()
+	evidence := buildEvidence(&res, resourceID, time.Now())
+	// 事件触发取证记录（issue #74）与 findings 共享单轮上限（findings 优先）。
+	forensicEv := buildForensicEvidence(res.Forensics, resourceID, time.Now())
+	if over := len(evidence) + len(forensicEv) - maxEvidenceRecords; over > 0 {
+		if over < len(forensicEv) {
+			forensicEv = forensicEv[:len(forensicEv)-over]
+		} else {
+			forensicEv = nil
+		}
+	}
+	evidence = append(evidence, forensicEv...)
 	if err := pushEvidence(PluginName, PluginVersion, evidence); err != nil {
 		fmt.Fprintf(os.Stderr, "push evidence failed: %v\n", err)
 		os.Exit(1)
@@ -122,11 +138,15 @@ type collectEnv struct {
 	scanKmsg  func(cutoffUS int64) KmsgScan // /dev/kmsg 扫描
 	uptime    func() (float64, error)       // /proc/uptime
 	smart     *smartCollector               // smartctl / nvme-cli 探测结果
+	// forensics 是事件触发取证面（issue #74）；nil = 关闭（单测注入假实现）。
+	forensics *forensicsCollector
+	// forensicsCooldown 是同设备取证冷却时长；<=0 关闭取证面。
+	forensicsCooldown time.Duration
 }
 
-// defaultEnv 是生产环境的采集面。
-func defaultEnv() collectEnv {
-	return collectEnv{
+// defaultEnv 是生产环境的采集面（cooldown<=0 时取证面关闭）。
+func defaultEnv(forensicsCooldown, forensicsTimeout time.Duration) collectEnv {
+	env := collectEnv{
 		blockRoot: "/sys/block",
 		edacRoot:  "/sys/devices/system/edac",
 		hwmonRoot: "/sys/class/hwmon",
@@ -134,11 +154,18 @@ func defaultEnv() collectEnv {
 		uptime:    uptimeSeconds,
 		smart:     newSmartCollector(),
 	}
+	if forensicsCooldown > 0 {
+		env.forensics = newForensicsCollector(forensicsTimeout)
+		env.forensicsCooldown = forensicsCooldown
+	}
+	return env
 }
 
 // collectAll 执行一轮完整采集（生产采集面；单测经 collectAllEnv 注入）。
-func collectAll(ctx context.Context, lookback time.Duration, statePath string, smartTimeout time.Duration) CollectResult {
-	return collectAllEnv(ctx, defaultEnv(), lookback, statePath, smartTimeout)
+func collectAll(ctx context.Context, lookback time.Duration, statePath string,
+	smartTimeout, forensicsCooldown, forensicsTimeout time.Duration) CollectResult {
+	return collectAllEnv(ctx, defaultEnv(forensicsCooldown, forensicsTimeout),
+		lookback, statePath, smartTimeout)
 }
 
 // collectAllEnv 执行一轮完整采集（枚举磁盘 → SMART → kmsg 兜底 → EDAC →
@@ -250,6 +277,53 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 		})
 	}
 
+	// 事件触发的只读取证（issue #74）：触发判定 → 冷却检查 → 协议取证 →
+	// 结论进 res.Forensics（指标/证据面），执行时刻进状态（跨轮冷却）。
+	// 冷却期原始事件由上面的 kmsg 归属计数与 buildEvidence 独立保存。
+	forensicTimes := map[string]string{}
+	if res.StateOK {
+		for k, v := range prev.Forensics {
+			forensicTimes[k] = v
+		}
+	}
+	forensicRan := false
+	if env.forensics != nil && env.forensicsCooldown > 0 {
+		nowT := time.Now().UTC().Truncate(time.Second)
+		executed := 0
+		var skipped []string
+		for i := range res.Devices {
+			d := &res.Devices[i]
+			var pv *devState
+			if res.StateOK {
+				if s, ok := prev.Devices[d.Dev]; ok {
+					pv = &s
+				}
+			}
+			trigger := forensicTrigger(d.KmsgErrors, d.SMART, pv)
+			if trigger == "" {
+				continue
+			}
+			if executed >= maxForensicsPerRound {
+				// 单轮设备上限：未执行的下轮触发仍在（不丢失，只延后）。
+				skipped = append(skipped, d.Dev)
+				continue
+			}
+			fr := runDeviceForensics(ctx, env.forensics, d.Dev, trigger,
+				forensicTimes[d.Dev], env.forensicsCooldown, nowT)
+			res.Forensics = append(res.Forensics, fr)
+			if fr.Executed {
+				executed++
+				forensicTimes[d.Dev] = nowT.Format(time.RFC3339)
+				forensicRan = true
+			}
+		}
+		if len(skipped) > 0 {
+			res.Note = joinNote(res.Note,
+				"取证单轮上限 "+itoa(maxForensicsPerRound)+" 台，未执行下轮继续: "+
+					strings.Join(skipped, ","))
+		}
+	}
+
 	// 采集覆盖度：主来源 = SMART；不可达时 kmsg 兜底；双不可用 unsupported。
 	switch {
 	case diskErr != nil && !res.Kmsg.Available:
@@ -280,8 +354,14 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 		res.Note = joinNote(res.Note, "未发现候选磁盘（/sys/block 无 sd/vd/nvme 等整盘）")
 	}
 
-	// 趋势状态落盘（best-effort；有 SMART 数据才更新基线）。
-	if res.StateOK && len(newState.Devices) > 0 {
+	// 趋势状态落盘（best-effort；有 SMART 数据才更新基线）。取证冷却
+	// 时间戳随状态持久化；仅取证更新（本轮无可写 SMART 基线）时保留上一轮
+	// 趋势基线，绝不清掉。
+	newState.Forensics = forensicTimes
+	if forensicRan && len(newState.Devices) == 0 {
+		newState.Devices = prev.Devices
+	}
+	if res.StateOK && (len(newState.Devices) > 0 || forensicRan) {
 		if err := saveState(statePath, newState); err != nil {
 			res.Note = joinNote(res.Note, "趋势状态写入失败: "+firstLine(err.Error()))
 		}

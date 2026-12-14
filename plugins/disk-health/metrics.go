@@ -29,7 +29,7 @@ type CollectResult struct {
 	Note    string // 附注（次要来源不可用、状态文件异常等）
 	Devices []DeviceResult
 	Kmsg    KmsgScan
-	EDAC    EDACResult // EDAC 内存纠错采集结论（issue #57）
+	EDAC    EDACResult  // EDAC 内存纠错采集结论（issue #57）
 	Hwmon   HwmonResult // hwmon 采集结论（issue #58）
 	// PlatformRisks 是无法归属到磁盘的芯片温度越界（issue #58 判据 3，
 	// 指标以 scope=platform 进 disk_health.risk）。
@@ -37,6 +37,9 @@ type CollectResult struct {
 	// Lookback 是 kmsg 兜底扫描的时间窗口（证据 window 用，issue #59）。
 	Lookback time.Duration
 	StateOK  bool // 趋势状态可用（可读或首跑可建）
+	// Forensics 是本轮事件触发的只读取证结论（issue #74；含 cooldown
+	// 抑制态——抑制行只出指标不出证据）。
+	Forensics []ForensicResult
 }
 
 // metricTagTrunc 是单标签值长度上限（防单条消息膨胀；SDK 单帧 200KB）。
@@ -119,6 +122,23 @@ func buildGroups(res *CollectResult) []*agent.MetricGroup {
 				Tags:     map[string]string{"dev": d.Dev, "window": "kmsg-lookback"},
 			})
 		}
+	}
+
+	// 事件触发取证（issue #74）：每台触发设备一条状态（cooldown 抑制也发，
+	// 冷却期的原始事件计数由既有 kmsg_io_errors / disk.smart 承载）。
+	for _, fr := range res.Forensics {
+		tags := map[string]string{"dev": fr.Dev, "trigger": fr.Trigger}
+		if fr.Source != "" {
+			tags["source"] = fr.Source
+		}
+		if len(fr.Reasons) > 0 {
+			tags["reason"] = truncTag(strings.Join(fr.Reasons, "; "))
+		}
+		status := fr.Status
+		metrics = append(metrics, &agent.Metric{
+			Name: "disk_health.forensics.status", TsNs: now,
+			StrValue: &status, Tags: tags,
+		})
 	}
 
 	// 全局 kmsg 扫描覆盖度（下界语义）。

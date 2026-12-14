@@ -75,11 +75,11 @@ var (
 // Evidence 是 Evidence Contract v0 证据对象（§2 字段）+ bpf-event/v1 信封
 // 字段（schema/labels，data_type=42 摄取校验必填/可选）。
 type Evidence struct {
-	EvidenceID  string `json:"evidence_id"`
-	ResourceID  string `json:"resource_id"`
-	Source      string `json:"source"`
-	Kind        string `json:"kind"`
-	ObservedAt  string `json:"observed_at"`
+	EvidenceID  string   `json:"evidence_id"`
+	ResourceID  string   `json:"resource_id"`
+	Source      string   `json:"source"`
+	Kind        string   `json:"kind"`
+	ObservedAt  string   `json:"observed_at"`
 	Value       *float64 `json:"value,omitempty"`
 	Unit        string   `json:"unit,omitempty"`
 	Window      string   `json:"window,omitempty"`
@@ -91,6 +91,13 @@ type Evidence struct {
 	// Labels 承载发现维度（dev/attr/mc…）；unsupported 记录同步携带
 	// quality/reason（控制面 labels 列级可见，对齐 ebpf-sensor 质量标注口径）。
 	Labels map[string]string `json:"labels,omitempty"`
+	// CollectionStatus 是事件触发取证的状态（issue #74；ok/partial/
+	// unsupported/timeout/error），与 quality 的映射见 buildForensicEvidence。
+	CollectionStatus string `json:"collection_status,omitempty"`
+	// NVMe / SCSI 是只读取证节（issue #74；字段对齐华佗，随记录透传，
+	// bpf-event 校验忽略未知字段）。
+	NVMe *NVMeForensics `json:"nvme,omitempty"`
+	SCSI *SCSIForensics `json:"scsi,omitempty"`
 }
 
 // validate 按 Evidence Contract §2/§3 校验证据对象（bpf-event 侧规则由
@@ -193,6 +200,7 @@ func windowString(d time.Duration) string {
 //   - EDAC：mc 计数非零 → memory.edac（valid，value=ue，labels 带 ce/ue）；
 //   - 源缺席（SMART/kmsg/EDAC 不可用）→ 对应 kind 的 unsupported + reason
 //     记录（value 为线格式必填占位 0，语义由 quality+reason 承载）。
+//
 // 有界：单轮 ≤ maxEvidenceRecords 条。
 func buildEvidence(res *CollectResult, resourceID string, now time.Time) []Evidence {
 	observed := now.UTC().Truncate(time.Second).Format(time.RFC3339)
@@ -300,6 +308,100 @@ func buildEvidence(res *CollectResult, resourceID string, now time.Time) []Evide
 	}
 	if !res.EDAC.Available && res.EDAC.Reason != "" {
 		add(unsupported(KindMemoryEDAC, "EDAC 源不可用: "+res.EDAC.Reason, nil))
+	}
+	return out
+}
+
+// forensicValue 是取证记录的 value：头条缺陷/介质错误计数（取证节承载
+// 细节；无该字段时为 0——语义由 collection_status + nvme/scsi 节承载，
+// 绝不拿其它读数冒充）。
+func forensicValue(fr ForensicResult) float64 {
+	if fr.NVMe != nil && fr.NVMe.MediaErrorsTotal != nil {
+		return float64(*fr.NVMe.MediaErrorsTotal)
+	}
+	if fr.SCSI != nil {
+		if fr.SCSI.GrownDefectCount != nil {
+			return float64(*fr.SCSI.GrownDefectCount)
+		}
+		if fr.SCSI.PendingDefects != nil {
+			return float64(fr.SCSI.PendingDefects.Count)
+		}
+	}
+	return 0
+}
+
+// buildForensicEvidence 把事件触发的只读取证结论转成 Evidence Contract v0
+// 记录（issue #74 判据：对齐契约、复用既有发射链路）：
+//   - kind 复用已登记的 disk.smart（共享 kind 表与控制面 ingest 白名单
+//     均已在册；nvme/scsi 取证节与 collection_status 随记录透传，bpf 校验
+//     忽略未知字段）；
+//   - cooldown 抑制（Executed=false）→ 不发证据：原始事件已由
+//     buildEvidence 独立记录，冷却期不丢事件、也不伪造取证；
+//   - ok/partial → quality=valid + value=头条计数；partial 的原因进
+//     labels（契约规定 valid 不得携带 reason）；
+//   - unsupported/timeout/error → quality=unsupported/error + reason
+//     （value 为线格式必填占位 0，语义由 quality+reason 承载）。
+//
+// 有界：单轮 ≤ maxEvidenceRecords 条。
+func buildForensicEvidence(recs []ForensicResult, resourceID string, now time.Time) []Evidence {
+	if len(recs) == 0 {
+		return nil
+	}
+	observed := now.UTC().Truncate(time.Second).Format(time.RFC3339)
+	ids := newEvidenceIDs(now)
+	out := make([]Evidence, 0, len(recs))
+	for _, fr := range recs {
+		if !fr.Executed || fr.Status == ForensicCooldown {
+			continue // 未执行（冷却抑制）：无取证可呈报
+		}
+		if len(out) >= maxEvidenceRecords {
+			break
+		}
+		labels := map[string]string{
+			"dev":               fr.Dev,
+			"trigger":           fr.Trigger,
+			"collection_status": fr.Status,
+		}
+		if fr.Source != "" {
+			labels["source"] = fr.Source
+		}
+		reason := truncTag(strings.Join(fr.Reasons, "; "))
+		value := forensicValue(fr)
+
+		var quality string
+		switch fr.Status {
+		case ForensicOK, ForensicPartial:
+			quality = QualityValid
+			if reason != "" {
+				// partial：原因只进 labels（valid 不得带 reason）。
+				labels["reason"] = reason
+			}
+		case ForensicUnsupported:
+			quality = QualityUnsupported
+		case ForensicTimeout, ForensicError:
+			quality = QualityError
+		default:
+			quality = QualityError // 未知状态按 error 兜底（不冒充正常）
+		}
+		if quality != QualityValid {
+			if reason == "" {
+				reason = "取证 " + fr.Status // 契约 §3：非 valid 必带 reason（结构化兜底）
+			}
+			labels["quality"] = quality
+			labels["reason"] = reason
+		}
+
+		e := Evidence{
+			EvidenceID: ids.nextID(), ResourceID: resourceID, Source: evidenceSource,
+			Kind: KindDiskSmart, ObservedAt: observed, Value: fptr(value),
+			Unit: evidenceUnit, Window: "instant", Quality: quality,
+			Schema: evidenceSchema, Labels: labels,
+			CollectionStatus: fr.Status, NVMe: fr.NVMe, SCSI: fr.SCSI,
+		}
+		if quality != QualityValid {
+			e.Reason = reason
+		}
+		out = append(out, e)
 	}
 	return out
 }

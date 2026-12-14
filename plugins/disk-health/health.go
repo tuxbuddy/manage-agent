@@ -112,6 +112,9 @@ type devState struct {
 // stateFile 是趋势状态整体（落盘在插件工作目录，读写均 best-effort）。
 type stateFile struct {
 	Devices map[string]devState `json:"devices"`
+	// Forensics 是设备 → 上次取证完成时刻（RFC3339），驱动跨轮冷却
+	//（issue #74）；缺席 = 无冷却记录（旧状态文件自然兼容）。
+	Forensics map[string]string `json:"forensics,omitempty"`
 }
 
 func loadState(path string) (stateFile, error) {
@@ -125,6 +128,9 @@ func loadState(path string) (stateFile, error) {
 	}
 	if st.Devices == nil {
 		st.Devices = map[string]devState{}
+	}
+	if st.Forensics == nil {
+		st.Forensics = map[string]string{}
 	}
 	return st, nil
 }
@@ -154,8 +160,8 @@ type assessInput struct {
 	SMARTErr      string
 	KmsgErrors    int64
 	KmsgAvailable bool
-	Prev          *devState // nil = 无趋势基线
-	StateOK       bool      // 状态文件可读写（趋势可用）
+	Prev          *devState    // nil = 无趋势基线
+	StateOK       bool         // 状态文件可读写（趋势可用）
 	Temp          *TempFinding // nil = 无温度越界（issue #58）
 }
 
