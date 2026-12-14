@@ -24,9 +24,11 @@ jobs:
       # ubuntu-latest 自带 docker 与 kubectl。
       - name: Install kind
         run: |
-          curl -fsSL -o /usr/local/bin/kind \
+          # runner 上直接 curl 到 /usr/local/bin 再 chmod 会 Operation not permitted
+          # (run 49223670167)——先下到临时目录再 sudo install。
+          curl -fsSL -o "$RUNNER_TEMP/kind" \
             https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
-          chmod +x /usr/local/bin/kind
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
           kind version
       - name: K8s CRI enrichment e2e
         env:
