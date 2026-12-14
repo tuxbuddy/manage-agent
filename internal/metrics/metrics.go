@@ -245,6 +245,9 @@ func CPOp(method, path string) string {
 		return "inventory"
 	case "metrics":
 		return "metrics_push"
+	case "topk":
+		// 进程级 Top-K 快照上报（manage-service#54 的 agent 面）。
+		return "topk_push"
 	case "artifacts":
 		if method == "GET" {
 			return "artifact_download"

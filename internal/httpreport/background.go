@@ -205,6 +205,27 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	}
 }
 
+// pushProcessTopK 把一轮快照逐个推给控制面（契约一次一个 metric）。
+//
+// 逐个上报：一个指标失败不拖累另一个，计数按快照粒度如实反映；失败不缓存
+// 重传（Top-K 是「当前占资源的快照」，过期即无价值）。抽成独立函数是为了
+// 让上报面可用 httptest 直接断言（见 process_topk_loop_test.go）。
+func pushProcessTopK(ctx context.Context, client *Client, id uint64,
+	snapshots []TopKSnapshot, log logx.Logger,
+) {
+	for _, snap := range snapshots {
+		if err := client.UploadTopK(ctx, id, snap); err != nil {
+			if ctx.Err() == nil {
+				log.Warn("upload process top-k failed",
+					logx.ErrKey, err, "metric", snap.Metric)
+			}
+			metrics.ProcessTopKPushTotal.WithLabelValues("error").Inc()
+			continue
+		}
+		metrics.ProcessTopKPushTotal.WithLabelValues("success").Inc()
+	}
+}
+
 // runProcessTopKLoop 周期采集进程级 Top-K 快照并按控制面契约上报
 // （Epic#12 §1「进程级 Top-K」，manage-service#54：POST /agents/:id/topk，
 // metric 带保留前缀 topk.）。
@@ -232,19 +253,7 @@ func runProcessTopKLoop(ctx context.Context, client *Client, agentID func() uint
 		if len(snapshots) == 0 {
 			return
 		}
-		// 每个指标一个快照（契约是一次一个 metric），逐个上报：一个指标
-		// 失败不拖累另一个，计数按快照粒度如实反映。
-		for _, snap := range snapshots {
-			if err := client.UploadTopK(ctx, id, snap); err != nil {
-				if ctx.Err() == nil {
-					log.Warn("upload process top-k failed",
-						logx.ErrKey, err, "metric", snap.Metric)
-				}
-				metrics.ProcessTopKPushTotal.WithLabelValues("error").Inc()
-				continue
-			}
-			metrics.ProcessTopKPushTotal.WithLabelValues("success").Inc()
-		}
+		pushProcessTopK(ctx, client, id, snapshots, log)
 	}
 	upload()
 	ticker := time.NewTicker(jitterInterval(interval))

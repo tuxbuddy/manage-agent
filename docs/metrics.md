@@ -91,7 +91,7 @@ Grafana 面板：导入 [dashboards/manage-agent.json](dashboards/manage-agent.j
 
 `op` 为有界枚举：`register / heartbeat / repository_configs / repository_ack /
 plugin_data / command_poll / command_result / ops_poll / ops_result / inventory /
-metrics_push / artifact_download / artifact_upload / other`（新增端点必须先在
+metrics_push / topk_push / artifact_download / artifact_upload / other`（新增端点必须先在
 `metrics.CPOp` 登记，未登记一律折叠 `other`）；`result ∈ {success, error}`。
 
 ### 遥测管道（插件数据分级上报）
@@ -178,6 +178,7 @@ other`（未知状态折叠 `other`，基数不外溢）。
 | `inventory_uploads_total` | counter | `result` | 清单上报尝试 |
 | `inventory_collection_duration_seconds` | histogram | – | 单轮采集+上报耗时（含 rpm -qa） |
 | `inventory_last_success_timestamp_seconds` | gauge | – | 最近成功时间（告警用） |
+| `process_top_k_push_total` | counter | `result` | 进程级 Top-K 快照上报控制面的结果（按快照粒度，缺省关闭时恒 0） |
 
 ### 自助升级
 
