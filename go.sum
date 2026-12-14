@@ -18,8 +18,8 @@ github.com/mattn/go-sqlite3 v1.14.54 h1:7h104S6K1P+RSCcY/nQRhIsREhyQ6oVkpRwHzMg3
 github.com/mattn/go-sqlite3 v1.14.54/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
-github.com/oekit/core v0.23.0 h1:HLbo7jvveKXyapSFLKUS6h/mmW8vzsJZtuyD8/xAPzo=
-github.com/oekit/core v0.23.0/go.mod h1:F8uu2Bo3S0gFo+ruhaLdz4zLW5HYJKcQfWFZmKBq8Zo=
+github.com/oekit/core v0.23.1 h1:7HmAdB/YxP1hm9ba1KcdIla8YHyK5c571ujDjziTh/I=
+github.com/oekit/core v0.23.1/go.mod h1:nD/dfEkGpfOIqnFyTSGkfcQD2nZalUdME77gnvg4kWk=
 github.com/oekit/logx v0.15.1 h1:Z/VySW7bvXfi4QEHnIaiUUcChzcq2t2F8RIaHJPLu2U=
 github.com/oekit/logx v0.15.1/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
 github.com/oekit/metrics v0.4.4 h1:QoyjmdLHa63t40IwlFlKkyeq/UuC5zzCSTgvCwCe4PY=
