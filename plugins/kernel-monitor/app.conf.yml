@@ -129,3 +129,12 @@ host_basics:
 numa:
   enabled: false
   interval: 10
+
+# 网络软中断面（#90：/proc/net/softnet_stat 每 CPU 六列 + /proc/softirqs 每向量
+# 每 CPU 计数，序列 = CPU 数 ×（6+10）——96 核 ≈ 1500 条）。
+# **enabled 默认 false**：基数大，且只对高网络负载节点（网关/负载均衡/高包量）
+# 有诊断价值——按节点角色显式开；开启后 interval 缺省 10s。任一文件缺失 →
+# unsupported。
+softnet:
+  enabled: false
+  interval: 10

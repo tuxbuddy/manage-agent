@@ -123,6 +123,16 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"numa"`
 
+	// Softnet 网络软中断面（#90）：/proc/net/softnet_stat 每 CPU 六列 +
+	// /proc/softirqs 每向量每 CPU 计数，序列 = CPU 数 ×（6+10）。**默认
+	// false**：大核数节点基数明显（96 核 ≈ 1500 条），只对高网络负载节点
+	//（网关/负载均衡/高包量）有诊断价值——按节点角色显式开；未开启零读
+	// proc 文件零序列。
+	Softnet struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"softnet"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -165,6 +175,10 @@ const (
 	// DefaultNumaInterval 是 numa 开启时的缺省采集间隔（#94）：
 	// 仅在 numa.enabled=true 且未配置 interval 时生效。
 	DefaultNumaInterval = 10
+
+	// DefaultSoftnetInterval 是 softnet 开启时的缺省采集间隔（#90）：
+	// 仅在 softnet.enabled=true 且未配置 interval 时生效。
+	DefaultSoftnetInterval = 10
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -215,6 +229,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Numa.Enabled && cfg.Numa.Interval <= 0 {
 		cfg.Numa.Interval = DefaultNumaInterval
+	}
+	if cfg.Softnet.Enabled && cfg.Softnet.Interval <= 0 {
+		cfg.Softnet.Interval = DefaultSoftnetInterval
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

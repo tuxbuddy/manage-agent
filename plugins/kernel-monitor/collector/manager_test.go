@@ -197,6 +197,31 @@ func TestNewManager_NumaEnabled(t *testing.T) {
 	}
 }
 
+// TestNewManager_SoftnetDefaultOff #90 softnet 默认关：配置了 interval 也不
+// 注册任务（enabled=false → 零读 proc 文件零序列）。
+func TestNewManager_SoftnetDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Softnet.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register softnet task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_SoftnetEnabled enabled+interval 才注册。
+func TestNewManager_SoftnetEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Softnet.Enabled = true
+	cfg.Softnet.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "softnet" {
+		t.Fatalf("expected exactly [softnet], got %v", mgr.Tasks)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()

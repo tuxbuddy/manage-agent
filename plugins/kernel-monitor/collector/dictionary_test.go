@@ -472,6 +472,28 @@ func emittedNames(t *testing.T) map[string]bool {
 	numaTask.ProcZoneinfoPath = numaZoneinfo
 	mv(numaTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// softnet（#90）：15 列 softnet_stat 单 CPU 行 + 全向量 softirqs 单 CPU
+	// 夹具（列映射 v6.6+ 口径；cpu 标签有界）。
+	softnetDir := t.TempDir()
+	var snRow strings.Builder
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(&snRow, "%08x ", i+1)
+	}
+	writeC(filepath.Join(softnetDir, "softnet_stat"), snRow.String()+"\n")
+	var sqFile strings.Builder
+	sqFile.WriteString("           CPU0\n")
+	for vi, v := range net.DefaultSoftirqVectors {
+		fmt.Fprintf(&sqFile, "%10s: %d\n", v, vi*10)
+	}
+	writeC(filepath.Join(softnetDir, "softirqs"), sqFile.String())
+	softnetCfg := &config.AppConfig{}
+	softnetCfg.Softnet.Enabled = true
+	softnetCfg.Softnet.Interval = 10
+	softnetTask := net.NewSoftnetTask(softnetCfg)
+	softnetTask.SoftnetStatPath = filepath.Join(softnetDir, "softnet_stat")
+	softnetTask.SoftirqsPath = filepath.Join(softnetDir, "softirqs")
+	mv(softnetTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

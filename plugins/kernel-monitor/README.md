@@ -20,6 +20,7 @@
 | `cpufreq` | `enabled` + `interval` | `false` / `10` | CPU 调频 cur/max/governor（#91，CPU 数 × 2~3 序列；默认关） |
 | `host_basics` | `enabled` + `interval` | `false` / `10` | FD/熵池/taint/进程计数/pid 上限 9 序列（#93，默认关） |
 | `numa` | `enabled` + `interval` | `false` / `10` | node meminfo 16 字段 + zoneinfo 水位 11 字段（#94，node×zone 放大；默认关） |
+| `softnet` | `enabled` + `interval` | `false` / `10` | softnet_stat 六列 + softirqs 向量计数（#90，CPU 数 × 16；默认关） |
 | `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
 | `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
@@ -114,3 +115,21 @@
   `Node 0 Node 0 Total: …` 两种布局；老内核缺 pgscan_* 字段 → 该字段缺席。
   `/sys/devices/system/node` 缺失（UMA 机/容器）→ 结构化 unsupported；
   单节点机 node0 照常采（D3-A）。
+
+## #90 网络软中断面（softnet）
+
+- `softnet.enabled=true` 时读 `/proc/net/softnet_stat`（每 CPU 一行 16 进制）
+  与 `/proc/softirqs`（每向量每 CPU 计数），输出
+  `kernel_monitor.softnet.{processed, dropped, time_squeeze, cpu_collision,
+  received_rps, flow_limit_count}`（标签 cpu 有界）与
+  `kernel_monitor.softirqs.handled_total`（标签 cpu+vector，vector 为有界
+  枚举 HI/TIMER/NET_TX/NET_RX/BLOCK/IRQ_POLL/TASKLET/SCHED/HRTIMER/RCU）。
+- 列映射（net/core/net-procfs.c softnet_seq_show 固定映射）：前 3 列全内核
+  稳定；col8 `cpu_collision` 旧内核为真实计数、较新内核（v6.6+）已弃用恒 0
+  （内核原值照报，help 注明）；col9/col10 为 received_rps/flow_limit_count；
+  列数不符只报前 3 列，不猜未识别列；≥13 列内核用 col12 的 CPU 序号作标签
+  （缺失退行序）。
+- 与 ebpf-sensor irq 探针互补：探针给「单次软中断耗时分布」，本面给
+  「积压/丢弃/计数」——dropped 与 time_squeeze 增长是 NET_RX 处理不过来的
+  直接证据。
+- 任一文件缺失 → 结构化 unsupported（两文件自 2.6 起同批存在）。

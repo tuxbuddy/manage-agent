@@ -103,6 +103,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewNumaTask(cfg))
 	}
 
+	// 网络软中断面（#90）：softnet_stat 六列 + softirqs 向量计数，默认关。
+	if cfg.Softnet.Enabled && cfg.Softnet.Interval > 0 {
+		tasks = append(tasks, net.NewSoftnetTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 
