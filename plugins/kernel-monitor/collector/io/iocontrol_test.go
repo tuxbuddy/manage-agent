@@ -20,7 +20,9 @@ func writeFixture(t *testing.T, path, content string) {
 	}
 }
 
-// newIOTaskWithRoot 构造指向夹具根的 IOTask。
+// newIOTaskWithRoot 构造指向夹具根的 IOTask。设备号解析根同样指到夹具内
+// 的缺席目录，让 resolveDevice 确定性回落 MAJ:MIN——不覆写时 Linux 测试
+// 主机（CI runner）上 8:0 会经真实 /sys/dev/block 解析成 sda，期望键失配。
 func newIOTaskWithRoot(t *testing.T, root string, topK, maxGroups int) *IOTask {
 	t.Helper()
 	cfg := &config.AppConfig{}
@@ -28,6 +30,7 @@ func newIOTaskWithRoot(t *testing.T, root string, topK, maxGroups int) *IOTask {
 	cfg.IO.MaxGroups = maxGroups
 	task := NewIOTask(cfg)
 	task.Root = root
+	task.SysDevRoot = filepath.Join(root, "absent-sys-dev-block")
 	return task
 }
 
@@ -132,6 +135,43 @@ func TestIOControl_CollectRootAndLeaf(t *testing.T) {
 	}
 	if _, ok := got["kernel_monitor.io.max.rbps|/docker/abc.scope|8:16"]; ok {
 		t.Errorf("leaf all-max io.max must produce no samples")
+	}
+}
+
+// TestIOControl_DeviceResolution 覆盖设备号解析的两侧分支：夹具内模拟
+// /sys/dev/block/<maj:min> → ../block/<name> 符号链接时解析出盘名，缺席时
+// 回落 MAJ:MIN（两分支都不引入新标签维度）。
+func TestIOControl_DeviceResolution(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "io.stat"), "8:0 rbytes=1048576 wbytes=2097152 rios=1024 wios=2048 dbytes=100 dios=5\n")
+	// 模拟 /sys/dev/block/8:0 -> ../../block/nvme0n1（内核真实形态是相对链接）
+	sysdev := filepath.Join(root, "sysdev")
+	if err := os.MkdirAll(filepath.Join(root, "block"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.MkdirAll(sysdev, 0o755); err != nil {
+		t.Fatalf("mkdir sysdev: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "block", "nvme0n1"), filepath.Join(sysdev, "8:0")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	cfg := &config.AppConfig{}
+	cfg.IO.TopK = 16
+	cfg.IO.MaxGroups = 512
+	task := NewIOTask(cfg)
+	task.Root = root
+	task.SysDevRoot = sysdev
+	got := collect(t, task)
+	if e, ok := got["kernel_monitor.io.stat.rbytes|/|nvme0n1"]; !ok || e.value != 1048576 {
+		t.Errorf("resolved device = %+v, want nvme0n1 rbytes 1048576", e)
+	}
+
+	// 回落分支：解析根指向缺席目录 → device 保留 MAJ:MIN
+	task.SysDevRoot = filepath.Join(root, "absent-sys-dev-block")
+	got = collect(t, task)
+	if e, ok := got["kernel_monitor.io.stat.rbytes|/|8:0"]; !ok || e.value != 1048576 {
+		t.Errorf("fallback device = %+v, want 8:0 rbytes 1048576", e)
 	}
 }
 

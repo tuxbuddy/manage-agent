@@ -35,6 +35,10 @@ type IOTask struct {
 	cfg *config.AppConfig
 	// root 是 cgroup 挂载根（默认 /sys/fs/cgroup），测试可覆写为夹具目录。
 	Root string
+	// sysDevRoot 是设备号解析根（默认 /sys/dev/block）。测试可覆写为夹具
+	// 目录实现确定性回落：真实 Linux 主机上 8:0 会被解析成 sda，测试期望
+	// 的 MAJ:MIN 回落分支便不再成立（kernel-monitor 首次进 CI 矩阵暴露）。
+	SysDevRoot string
 }
 
 // NewIOTask 创建 cgroup io 控制面采集任务。
@@ -44,8 +48,9 @@ func NewIOTask(cfg *config.AppConfig) *IOTask {
 			Name:     "io_control",
 			Interval: cfg.IO.Interval,
 		},
-		cfg:  cfg,
-		Root: "/sys/fs/cgroup",
+		cfg:        cfg,
+		Root:       "/sys/fs/cgroup",
+		SysDevRoot: "/sys/dev/block",
 	}
 }
 
@@ -143,7 +148,7 @@ func (t *IOTask) cgroupMetrics(
 
 	// io.stat：逐设备完成计数（内核累计 → 字典标 counter）
 	for majmin, fields := range stat {
-		tags := map[string]string{"cgroup": path, "device": resolveDevice(majmin)}
+		tags := map[string]string{"cgroup": path, "device": t.resolveDevice(majmin)}
 		for _, key := range StatFields {
 			if v, ok := fields[key]; ok {
 				add("kernel_monitor.io.stat."+key, v, tags)
@@ -152,7 +157,7 @@ func (t *IOTask) cgroupMetrics(
 	}
 	// io.max：限速参数（配置值 → gauge）
 	for majmin, fields := range max {
-		tags := map[string]string{"cgroup": path, "device": resolveDevice(majmin)}
+		tags := map[string]string{"cgroup": path, "device": t.resolveDevice(majmin)}
 		for _, key := range MaxFields {
 			if v, ok := fields[key]; ok {
 				add("kernel_monitor.io.max."+key, v, tags)
@@ -170,7 +175,7 @@ func (t *IOTask) cgroupMetrics(
 	}
 	// io.cost.model：逐设备成本模型
 	for majmin, fields := range model {
-		tags := map[string]string{"cgroup": path, "device": resolveDevice(majmin)}
+		tags := map[string]string{"cgroup": path, "device": t.resolveDevice(majmin)}
 		for _, key := range ModelFields {
 			if v, ok := fields[key]; ok {
 				add("kernel_monitor.io.cost.model."+key, v, tags)
@@ -373,10 +378,10 @@ func relCgroupPath(root, dir string) string {
 	return "/" + filepath.ToSlash(rel)
 }
 
-// resolveDevice 把 MAJ:MIN 解析成盘名（/sys/dev/block/<maj:min> 符号链接），
+// resolveDevice 把 MAJ:MIN 解析成盘名（sysDevRoot/<maj:min> 符号链接），
 // 解析失败回落 MAJ:MIN 原文——仍是设备有界集，不引入新维度。
-func resolveDevice(majmin string) string {
-	target, err := os.Readlink(filepath.Join("/sys/dev/block", majmin))
+func (t *IOTask) resolveDevice(majmin string) string {
+	target, err := os.Readlink(filepath.Join(t.SysDevRoot, majmin))
 	if err != nil {
 		return majmin
 	}
