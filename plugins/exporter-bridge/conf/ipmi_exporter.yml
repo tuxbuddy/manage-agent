@@ -1,0 +1,28 @@
+# ipmi_exporter 桥接实例（manage-agent#100：BMC 带外硬件传感器——主板/CPU/
+# 内存/电源/风扇温度与状态，补 hwmon（#58）带内盲区）。
+#
+# 默认 enabled: false。能力探测（requires）：/dev/ipmi* 不存在 → 结构化
+# unsupported（capability_missing）：零子进程、零采集、零序列。
+# D1（采纳）：随包 ipmi_exporter + 要求主机有 FreeIPMI 工具
+#（ipmimonitoring/ipmi-sensors，走发行版包安装）；FreeIPMI 缺失或权限不足
+#（本地 collector 需 root）→ 抓取显式失败进自观测（scrape_error 可诊断）。
+# D2：本地 collector 先行（本机 BMC）；远程 BMC（target+凭据管理）后续。
+#
+# 与带内互补不重复：带内芯片（hwmon）vs BMC 带外传感器（ipmi_*）。
+exporter:
+  name: ipmi_exporter
+  enabled: false
+  requires:
+    any_of:
+      - { kind: glob, value: /dev/ipmi* }
+  exec:
+    path: /opt/manage-agent/plugins/exporter_bridge/bin/ipmi_exporter
+    args:
+      - --web.listen-address=127.0.0.1:9290
+      # FreeIPMI 工具路径按发行版调整（Debian/Ubuntu: /usr/sbin）
+      - --freeipmi.path=/usr/sbin
+  port: 9290
+  # 传感器面变化慢，采集间隔放宽
+  interval: 60
+  # 序列 ≈ 传感器数 × 指标数；标签 sensor/unit 有界，超限截断并计数
+  max_series: 1000
