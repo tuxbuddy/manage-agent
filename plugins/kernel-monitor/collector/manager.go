@@ -93,6 +93,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewCpufreqTask(cfg))
 	}
 
+	// 宿主基础计数（#93）：FD/熵池/taint/进程计数/pid 上限，9 条常量序列，默认关。
+	if cfg.HostBasics.Enabled && cfg.HostBasics.Interval > 0 {
+		tasks = append(tasks, kernel.NewHostBasicsTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

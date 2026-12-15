@@ -133,6 +133,35 @@ func TestNewAppConfig_CpufreqDefaults(t *testing.T) {
 	}
 }
 
+// TestNewAppConfig_HostBasicsDefaults #93 host_basics 双门：默认关不补
+// interval；enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_HostBasicsDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.HostBasics.Enabled {
+		t.Error("host_basics.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\nhost_basics:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.HostBasics.Enabled || cfg.HostBasics.Interval != DefaultHostBasicsInterval {
+		t.Errorf("enabled host_basics defaults wrong: %+v", cfg.HostBasics)
+	}
+}
+
 // TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
 // false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
 // interval=10，默认关保持未注册。

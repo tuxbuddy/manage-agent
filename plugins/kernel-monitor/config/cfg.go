@@ -105,6 +105,15 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"cpufreq"`
 
+	// HostBasics 宿主基础计数（#93）：file-nr/file-max、熵池、tainted、
+	// procs_running/blocked、forks、pid_max，常量 9 条宿主级序列。**默认
+	// false**：开销可忽略但按「新能力默认关」纪律走开关，按节点角色/运维
+	// 模板显式开；未开启零读文件零序列。
+	HostBasics struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"host_basics"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -139,6 +148,10 @@ const (
 	// DefaultCpufreqInterval 是 cpufreq 开启时的缺省采集间隔（#91）：
 	// 仅在 cpufreq.enabled=true 且未配置 interval 时生效。
 	DefaultCpufreqInterval = 10
+
+	// DefaultHostBasicsInterval 是 host_basics 开启时的缺省采集间隔（#93）：
+	// 仅在 host_basics.enabled=true 且未配置 interval 时生效。
+	DefaultHostBasicsInterval = 10
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -183,6 +196,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Cpufreq.Enabled && cfg.Cpufreq.Interval <= 0 {
 		cfg.Cpufreq.Interval = DefaultCpufreqInterval
+	}
+	if cfg.HostBasics.Enabled && cfg.HostBasics.Interval <= 0 {
+		cfg.HostBasics.Interval = DefaultHostBasicsInterval
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

@@ -147,6 +147,31 @@ func TestNewManager_TimexCpufreqSelectiveEnable(t *testing.T) {
 	}
 }
 
+// TestNewManager_HostBasicsDefaultOff #93 host_basics 默认关：配置了 interval
+// 也不注册任务（enabled=false → 零读文件零序列）。
+func TestNewManager_HostBasicsDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.HostBasics.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register host_basics task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_HostBasicsEnabled enabled+interval 才注册。
+func TestNewManager_HostBasicsEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.HostBasics.Enabled = true
+	cfg.HostBasics.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "host_basics" {
+		t.Fatalf("expected exactly [host_basics], got %v", mgr.Tasks)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()

@@ -18,6 +18,7 @@
 | `pressure` | `enabled` + `interval` | `false` / `10` | PSI `some/full`（#79，+15 序列/节点；默认关） |
 | `timex` | `enabled` + `interval` | `false` / `10` | adjtimex(2) 时钟状态 7 序列（#87，默认关） |
 | `cpufreq` | `enabled` + `interval` | `false` / `10` | CPU 调频 cur/max/governor（#91，CPU 数 × 2~3 序列；默认关） |
+| `host_basics` | `enabled` + `interval` | `false` / `10` | FD/熵池/taint/进程计数/pid 上限 9 序列（#93，默认关） |
 | `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
 | `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
@@ -83,3 +84,17 @@
   #58）拼「温度 → 降频」证据链。
 - 离线 CPU 缺 cpufreq 目录 → 跳过不伪造 0；VM/容器/无调频驱动（整体无
   cpu*/cpufreq）→ 结构化 unsupported。
+
+## #93 宿主基础计数（host_basics）
+
+- `host_basics.enabled=true` 时读取 procfs/sysctl 小文件，输出 9 条宿主级
+  序列：`kernel_monitor.host_basics.{files_allocated, files_max,
+  entropy_avail_bits, entropy_pool_size_bits, tainted, procs_running,
+  procs_blocked, forks_total, pid_max}`。
+- 口径：`files_allocated` 取 `file-nr` 第 1 列，`files_max` 优先 `file-max`
+  （不可读时回落 `file-nr` 第 3 列）；`forks_total` = `/proc/stat` 的
+  `processes` 行（rate() 即 fork 速率）；`tainted` 位掩码原值（0=干净）。
+  os-monitor `cpu_load`（loadavg 前 3 字段）保持不动，procs running/blocked
+  落本 collector（向后兼容）。
+- 缺文件（老内核/容器/受限环境）→ 逐项缺席不伪造 0；全部缺席 → 结构化
+  unsupported。

@@ -425,6 +425,26 @@ func emittedNames(t *testing.T) map[string]bool {
 	cpufreqTask.SysCpuDir = cpufreqRoot
 	mv(cpufreqTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// host_basics（#93）：sysctl 目录 + /proc/stat 夹具，覆盖全部 9 条序列。
+	hbFsDir := t.TempDir()
+	hbKernelDir := t.TempDir()
+	hbStat := filepath.Join(t.TempDir(), "stat")
+	writeC(filepath.Join(hbFsDir, "file-nr"), "19840\t0\t1048576\n")
+	writeC(filepath.Join(hbFsDir, "file-max"), "1048576\n")
+	writeC(filepath.Join(hbKernelDir, "random", "entropy_avail"), "3584\n")
+	writeC(filepath.Join(hbKernelDir, "random", "poolsize"), "4096\n")
+	writeC(filepath.Join(hbKernelDir, "tainted"), "4096\n")
+	writeC(filepath.Join(hbKernelDir, "pid_max"), "4194304\n")
+	writeC(hbStat, "cpu  100 0 200 3000 0 0 0 0 0 0\nintr 123456\nctxt 98765\nbtime 1600000000\nprocesses 67890\nprocs_running 3\nprocs_blocked 1\n")
+	hbCfg := &config.AppConfig{}
+	hbCfg.HostBasics.Enabled = true
+	hbCfg.HostBasics.Interval = 10
+	hbTask := kernel.NewHostBasicsTask(hbCfg)
+	hbTask.SysFsDir = hbFsDir
+	hbTask.SysKernelDir = hbKernelDir
+	hbTask.ProcStatPath = hbStat
+	mv(hbTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

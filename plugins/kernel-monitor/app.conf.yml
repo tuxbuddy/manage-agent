@@ -112,3 +112,11 @@ timex:
 cpufreq:
   enabled: false
   interval: 10
+
+# 宿主基础计数（#93：file-nr/file-max、熵池、tainted、procs_running/blocked、
+# forks、pid_max，常量 9 序列）。**enabled 默认 false**：开销可忽略但按
+# 「新能力默认关」纪律走开关，按节点角色/运维模板显式开；开启后 interval
+# 缺省 10s。缺文件逐项缺席不伪造 0，全部缺席 → unsupported。
+host_basics:
+  enabled: false
+  interval: 10
