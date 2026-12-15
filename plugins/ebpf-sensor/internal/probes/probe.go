@@ -43,6 +43,9 @@ type Options struct {
 	// BudgetSpecProvider 的探针在 Start 前以未加载的 CollectionSpec 估算
 	// 占用，超预算的探针被拒绝启动并输出结构化 budget.status。
 	Budget *budget.Budget
+	// OnStarted 在所有探针 Start 完成后调用一次（可选；#83 开销自观测在其
+	// 中启动采样循环——此时 BPF 对象已加载，基线快照可立即建立）。
+	OnStarted func()
 }
 
 // BudgetSpecProvider 是探针可选实现的预算核算接口：返回未加载的
@@ -161,12 +164,12 @@ func Run(ctx context.Context, list []Probe, rep features.Report, opts Options, e
 						"reason": err.Error(),
 					})
 					_ = em.EmitSensorRecord("budget.status", map[string]any{
-						"phase":       "overload",
-						"probe":       p.Name(),
-						"estimate":    est,
-						"reserved":    opts.Budget.Used(),
-						"limit":       opts.Budget.Limit(),
-						"action":      "probe rejected (structured overload status)",
+						"phase":    "overload",
+						"probe":    p.Name(),
+						"estimate": est,
+						"reserved": opts.Budget.Used(),
+						"limit":    opts.Budget.Limit(),
+						"action":   "probe rejected (structured overload status)",
 					})
 					continue
 				}
@@ -219,6 +222,9 @@ func Run(ctx context.Context, list []Probe, rep features.Report, opts Options, e
 	// 没有任何探针被启动（全部降级/禁用）时直接返回，不做无意义的常驻。
 	if started == 0 {
 		return startErr
+	}
+	if opts.OnStarted != nil {
+		opts.OnStarted()
 	}
 
 	// 等待 ctx 结束（或全部 TTL 到期）后回收所有探针。

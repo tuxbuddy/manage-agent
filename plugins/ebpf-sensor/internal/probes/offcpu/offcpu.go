@@ -118,7 +118,8 @@ type Probe struct {
 	mu       sync.Mutex
 	links    []io.Closer
 	core     coreMaps
-	stacksOn bool // 当前加载的对象是否含内核栈采集
+	prog     *ebpf.Program // 当前加载的 tracepoint 程序（开销自观测，#83）
+	stacksOn bool          // 当前加载的对象是否含内核栈采集
 	cleanup  func() error
 	degraded []string
 	// pendingDegraded 是 Start 回退链记录、待首个聚合窗口发射的降级原因。
@@ -252,6 +253,7 @@ func (p *Probe) Start(ctx context.Context) error {
 	p.mu.Lock()
 	p.links = append(p.links, l)
 	p.core = core
+	p.prog = prog
 	p.stacksOn = stacksOn
 	p.cleanup = cleanup
 	p.pendingDegraded = degradeWhy
@@ -284,6 +286,7 @@ func (p *Probe) Close() error {
 		p.cleanup = nil
 	}
 	p.core = coreMaps{}
+	p.prog = nil
 	if len(errs) > 0 {
 		return fmt.Errorf("close offcpu probe: %s", strings.Join(errs, "; "))
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/overhead"
 )
 
 // readRecords 解析发射器写出的 JSON Lines。
@@ -127,5 +128,18 @@ func TestParseProbeList(t *testing.T) {
 	}
 	if none := parseProbeList("nope"); len(none) != 0 {
 		t.Fatalf("未知探针应为空: %v", none)
+	}
+}
+
+// TestOverheadIntervalDefaultOff #83 验收：开销自观测默认关闭（interval=0），
+// 默认路径不构造采样器（不启动采样循环、不调 bpf info 系统调用）。
+func TestOverheadIntervalDefaultOff(t *testing.T) {
+	if defaultOverheadInterval != 0 {
+		t.Fatalf("defaultOverheadInterval = %v, want 0（默认关）", defaultOverheadInterval)
+	}
+	var buf bytes.Buffer
+	em := emit.New(&buf, "", "node-1")
+	if s := overhead.New(em, defaultOverheadInterval, []overhead.Target{{Name: "sched_runqlat"}}, nil); s != nil {
+		t.Fatal("默认间隔 0 不应构造采样器")
 	}
 }

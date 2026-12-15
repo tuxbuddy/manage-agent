@@ -115,6 +115,15 @@ func EstimateSpec(spec *ebpf.CollectionSpec, cpus int) int64 {
 	return total
 }
 
+// EstimateMap 估算单个 MapSpec 的内核内存占用（字节）；cpus <= 0 时按
+// runtime CPU 数。供开销自观测（#83）逐 map 对照实际 memlock。
+func EstimateMap(ms *ebpf.MapSpec, cpus int) int64 {
+	if cpus <= 0 {
+		cpus = runtime.NumCPU()
+	}
+	return estimateMap(ms, cpus)
+}
+
 func estimateMap(ms *ebpf.MapSpec, cpus int) int64 {
 	vs := int64(ms.ValueSize)
 	ks := int64(ms.KeySize)

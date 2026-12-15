@@ -2,6 +2,7 @@ name: ebpf_sensor
 # 常驻 Daemon 生命周期（#7）落地前，默认以 doctor 模式输出能力报告；默认禁用，按策略启用。
 # 探针常驻模式（JSON Lines 事件到 stdout）：args: -probe sched -interval 30s
 # 诊断模式（TTL 到期自动卸载）：args: -probe all -ttl 60s
+# 开销自观测（#83，默认关闭）：args: -probe sched -overhead-interval 30s
 cron: "@every 1h"
 exec_path: /opt/manage-agent/plugins/ebpf_sensor/ebpf_sensor
 args: -doctor

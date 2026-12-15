@@ -45,6 +45,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/emit"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/lease"
+	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/overhead"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/anomaly"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes/blockio"
@@ -61,6 +62,11 @@ import (
 
 // pluginVersion 是插件版本（与 ebpf_sensor.yml 保持一致）。
 const pluginVersion = "v0.2.0"
+
+// defaultOverheadInterval 是探针开销自观测的默认采样间隔（0 = 关闭）。
+// #83 定案：默认关——不启动采样循环、不调用 bpf info 系统调用；运维排查
+// 「是不是探针开销大」时用 -overhead-interval 30s 显式开启。
+const defaultOverheadInterval = overhead.DefaultInterval
 
 func main() {
 	// #52 常驻开销门槛（rss_peak ≤ 50 MiB、cpu_steady ≤ 1%）的运行时收敛：
@@ -93,6 +99,7 @@ func main() {
 	policyFile := flag.String("policy-file", "", "节点本地策略 YAML（#29）；指定后 -probe 启动前执行 CheckAction(\"diagnosis.probe\")，拒绝时记录 DENIED_BY_LOCAL_POLICY 审计并以退出码 3 拒绝")
 	ttl := flag.Duration("ttl", 0, "探针自动卸载 TTL；>0 时到期强制卸载（诊断模式）")
 	mapBudget := flag.Int64("map-budget", budget.DefaultBytes, "BPF map 内存预算上限（字节；<=0 取默认 32MiB，#14）")
+	overheadInterval := flag.Duration("overhead-interval", defaultOverheadInterval, "探针开销自观测采样间隔（默认 0=关闭；>0 显式开启，建议 30s；#83）")
 	detectTimeout := flag.Duration("timeout", 10*time.Second, "单次能力探测的超时时间")
 	memstatsEvery := flag.Duration("memstats-every", 0, "每 N 秒向 stderr 输出一行 runtime.ReadMemStats 诊断（#52 归因用；0=关闭）")
 	cpuprofile := flag.String("cpuprofile", "", "把 CPU profile 写入该文件（#52 归因用；默认关闭）")
@@ -132,6 +139,7 @@ func main() {
 			slowFsync:            *slowFsync,
 			ttl:                  *ttl,
 			mapBudget:            *mapBudget,
+			overheadInterval:     *overheadInterval,
 			offcpuThreshold:      *offcpuThreshold,
 			profileDuration:      *profileDuration,
 			profileFreq:          *profileFreq,
@@ -211,17 +219,18 @@ func runDoctor(timeout time.Duration) {
 
 // probeOptions 是 runProbes 的参数集合（探针选择、窗口、诊断与授权选项）。
 type probeOptions struct {
-	list            string
-	interval        time.Duration
-	slowIO          time.Duration
-	slowFsync       time.Duration
-	ttl             time.Duration
-	mapBudget       int64
-	offcpuThreshold time.Duration
-	profileDuration time.Duration
-	profileFreq     int
-	profilePID      int
-	profileCgroup   string
+	list             string
+	interval         time.Duration
+	slowIO           time.Duration
+	slowFsync        time.Duration
+	ttl              time.Duration
+	mapBudget        int64
+	overheadInterval time.Duration
+	offcpuThreshold  time.Duration
+	profileDuration  time.Duration
+	profileFreq      int
+	profilePID       int
+	profileCgroup    string
 	// Build ID → debuginfo 符号源（epic#15 验收②）：本地搜索根逗号分隔、
 	// debuginfod 显式开启 + 基址；默认离线安全（零外呼）。
 	profileDebugDirs     string
@@ -426,12 +435,50 @@ func runProbes(opts probeOptions) int {
 		return 2
 	}
 
-	runOpts := probes.Options{Interval: interval, TTL: ttl, Budget: budget.New(mapBudget)}
+	// #83 开销自观测（默认关）：仅当 -overhead-interval > 0 时构造采样器；
+	// 默认关闭路径不调用 SpecForBudget、不启动 goroutine、不触任何 bpf info。
+	bud := budget.New(mapBudget)
+	var ovSampler *overhead.Sampler
+	if opts.overheadInterval > 0 {
+		ovSampler = overhead.New(em, opts.overheadInterval, overheadTargets(run), bud)
+	}
+	runOpts := probes.Options{
+		Interval: interval, TTL: ttl, Budget: bud,
+		OnStarted: func() {
+			if ovSampler != nil {
+				go ovSampler.Run(ctx)
+			}
+		},
+	}
 	if err := probes.Run(ctx, run, rep, runOpts, em); err != nil {
 		fmt.Fprintf(os.Stderr, "probe run: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// overheadTargets 把已构造的探针列表包装为开销采样目标（#83）：收集各探针
+// 已加载 BPF 对象的遍历函数与 CollectionSpec 逐 map 预算估算（与 budget.status
+// 同源）。无 BPF 资源的探针（profile_oncpu）只报告空列表。
+func overheadTargets(run []probes.Probe) []overhead.Target {
+	cpus := runtime.NumCPU()
+	targets := make([]overhead.Target, 0, len(run))
+	for _, p := range run {
+		tgt := overhead.Target{Name: p.Name()}
+		if w, ok := p.(probes.ResourceWalker); ok {
+			tgt.Walk = w.WalkResources
+		}
+		if bp, ok := p.(probes.BudgetSpecProvider); ok {
+			if spec, err := bp.SpecForBudget(); err == nil && spec != nil {
+				tgt.MapEstimates = make(map[string]int64, len(spec.Maps))
+				for name, ms := range spec.Maps {
+					tgt.MapEstimates[name] = budget.EstimateMap(ms, cpus)
+				}
+			}
+		}
+		targets = append(targets, tgt)
+	}
+	return targets
 }
 
 // errString 错误转字符串（nil → 空串），用于结构化记录。
