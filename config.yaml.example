@@ -208,6 +208,15 @@ control_plane:
   enable_inventory: false
   inventory_interval_sec: 21600
   artifact_dir: ""
+  # 进程级 Top-K（manage-service#54）与进程域 FD/线程榜（#80）：
+  # enable_process_top_k 缺省 false——进程级序列是控制面存储的主要增量之一；
+  # top_k_extra_fields 缺省 false——FD/线程榜是长周期泄漏趋势观测（fd 大户
+  # 与 RSS/CPU 榜可不相交，排序需全量值，开启后每进程每 tick 多读一次
+  # /proc/<pid>/status），适合数据库/网关节点，边缘节点无意义。
+  # enable_process_top_k: false
+  # process_top_k_top_n: 10
+  # process_top_k_interval_sec: 60
+  # process_top_k_extra_fields: false
 
 # 独立自助升级通道（self-update）：agent 自己拉清单、自己校验、自己替换二进制，
 # 不依赖控制面任务、也不依赖 SSH。仅适用于 systemd 直装的裸机 / VM；

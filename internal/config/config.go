@@ -341,6 +341,14 @@ type ControlPlaneConfig struct {
 	ProcessTopKIntervalSec int `yaml:"process_top_k_interval_sec" json:"process_top_k_interval_sec,omitempty"`
 	// ProcessTopKMaxProcesses 单次扫描的 /proc 进程数上限；缺省 4096。
 	ProcessTopKMaxProcesses int `yaml:"process_top_k_max_processes" json:"process_top_k_max_processes,omitempty"`
+	// ProcessTopKExtraFields 开启进程域 FD/线程榜（manage-agent#80）：
+	// 在 CPU/RSS 榜之外增发 topk.process.fd_size / topk.process.nthreads
+	// 两个独立 Top-K 榜（fd 是 fd 上限扩容值 FDSize，非实际打开数，help
+	// 口径见字典）。**缺省 false**——fd/线程榜用于长周期泄漏趋势（数据库/
+	// 网关类节点价值大，边缘节点无意义），且开启后每进程每 tick 多读一次
+	// /proc/<pid>/status（进程数有界，最坏 max_processes 次/tick）；
+	// fd 大户与 RSS/CPU 榜可完全不相交，排序需要全量值，无法只读榜单进程。
+	ProcessTopKExtraFields bool `yaml:"process_top_k_extra_fields" json:"process_top_k_extra_fields,omitempty"`
 	// EnableInventory 开启软件包/补丁/插件/系统参数清单上报。
 	EnableInventory bool `yaml:"enable_inventory" json:"enable_inventory,omitempty"`
 	// InventoryIntervalSec 清单上报周期；缺省 6 小时，最小 5 分钟。

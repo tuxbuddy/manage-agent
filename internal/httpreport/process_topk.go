@@ -37,6 +37,15 @@ const (
 	MetricProcessTopCPU = "topk.process.cpu_pct"
 	MetricProcessTopRSS = "topk.process.rss_kb"
 
+	// MetricProcessTopFD / MetricProcessTopThreads 是进程域 FD/线程榜
+	//（manage-agent#80，process_top_k_extra_fields 开关默认关）。独立榜：
+	// TopKEntry 契约三字段不变，控制面按前缀路由自动可见。
+	// fd_size 口径 = /proc/<pid>/status 的 FDSize（fd 上限扩容值，非实际
+	// 打开数——精确打开数要 readdir /proc/<pid>/fd，开销随 fd 数线性，
+	// 立项 D1-A 判定零开销的 FDSize 先行）。
+	MetricProcessTopFD      = "topk.process.fd_size"
+	MetricProcessTopThreads = "topk.process.nthreads"
+
 	// topKDefaultN 是每窗口每指标的默认 Top-N 条数；topKMaxN 是硬上限
 	// （配置超出按此夹紧）——节点侧高基数控制的第一道闸；控制面摄取侧
 	// 还会按 K=10 再截一刀（超出部分计 over_k），查询侧另有 top_n 上限。
@@ -57,6 +66,10 @@ type procEntry struct {
 	procKey    string
 	cpuJiffies uint64
 	rssKB      int64
+	// fdSize / nThreads 来自 /proc/<pid>/status（#80）：
+	// 仅 process_top_k_extra_fields=true 时填充，否则恒 0（零值=缺席）。
+	fdSize   int64
+	nThreads int64
 }
 
 // processTopKCollector 采集进程级 Top-K 快照。
@@ -67,8 +80,10 @@ type processTopKCollector struct {
 	procRoot string
 	topN     int
 	maxProcs int
-	lastCPU  map[string]uint64
-	lastAt   time.Time
+	// extraFields 开启 FD/线程榜（#80，默认关）：scan 时顺带读 status。
+	extraFields bool
+	lastCPU     map[string]uint64
+	lastAt      time.Time
 }
 
 // newProcessTopKCollector 按配置构造采集器（配置越界按硬上限夹紧）。
@@ -86,7 +101,8 @@ func newProcessTopKCollector(cfg config.ControlPlaneConfig) *processTopKCollecto
 	}
 	return &processTopKCollector{
 		procRoot: "/proc", topN: topN, maxProcs: maxProcs,
-		lastCPU: map[string]uint64{},
+		extraFields: cfg.ProcessTopKExtraFields,
+		lastCPU:     map[string]uint64{},
 	}
 }
 
@@ -137,6 +153,29 @@ func (c *processTopKCollector) Collect(now time.Time) []TopKSnapshot {
 	}
 	if len(rssEntries) > 0 {
 		out = append(out, TopKSnapshot{Metric: MetricProcessTopRSS, TS: ts, Entries: rssEntries})
+	}
+	// #80：FD/线程榜（开关开启时；无 CPU 差分依赖，首轮即有值）。
+	// 零值=读缺席（status 缺行/读失败），跳过不进榜——0 fd/0 线程不是
+	// 合法进程状态，进榜会伪造「空跑进程」。
+	if c.extraFields {
+		fdEntries := c.rankEntries(entries, func(e procEntry) (float64, bool) {
+			if e.fdSize <= 0 {
+				return 0, false
+			}
+			return float64(e.fdSize), true
+		})
+		threadEntries := c.rankEntries(entries, func(e procEntry) (float64, bool) {
+			if e.nThreads <= 0 {
+				return 0, false
+			}
+			return float64(e.nThreads), true
+		})
+		if len(fdEntries) > 0 {
+			out = append(out, TopKSnapshot{Metric: MetricProcessTopFD, TS: ts, Entries: fdEntries})
+		}
+		if len(threadEntries) > 0 {
+			out = append(out, TopKSnapshot{Metric: MetricProcessTopThreads, TS: ts, Entries: threadEntries})
+		}
 	}
 	return out
 }
@@ -206,9 +245,43 @@ func (c *processTopKCollector) scan() []procEntry {
 		if err != nil {
 			continue
 		}
+		// #80：开关开启时同一遍遍历顺带读 status（fd/线程榜排序需要全量值
+		// ——fd 大户与 RSS/CPU 榜可完全不相交，无法只读榜单进程；读失败
+		// 进程退出竞态）字段置 0 不阻塞其余字段。
+		if c.extraFields {
+			if sraw, serr := os.ReadFile(filepath.Join(c.procRoot, de.Name(), "status")); serr == nil {
+				entry.fdSize, entry.nThreads, _ = parseProcStatus(string(sraw))
+			}
+		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// parseProcStatus 解析 /proc/<pid>/status 中 #80 需要的两行：
+// `Threads:\t<n>` 与 `FDSize:\t<n>`。缺行返回该字段 0（调用方以 0=缺席处理，
+// 榜单排序时跳过零值——0 线程/0 fd 不是合法进程状态，真实读到的最小值是 1）。
+func parseProcStatus(raw string) (fdSize, threads int64, err error) {
+	for _, line := range strings.Split(raw, "\n") {
+		switch {
+		case strings.HasPrefix(line, "FDSize:"):
+			v, perr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "FDSize:")), 10, 64)
+			if perr != nil {
+				return 0, 0, fmt.Errorf("bad FDSize: %w", perr)
+			}
+			fdSize = v
+		case strings.HasPrefix(line, "Threads:"):
+			v, perr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "Threads:")), 10, 64)
+			if perr != nil {
+				return 0, 0, fmt.Errorf("bad Threads: %w", perr)
+			}
+			threads = v
+		}
+	}
+	if fdSize == 0 && threads == 0 {
+		return 0, 0, fmt.Errorf("no FDSize/Threads lines in status")
+	}
+	return fdSize, threads, nil
 }
 
 // parseProcStat 解析 /proc/<pid>/stat。

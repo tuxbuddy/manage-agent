@@ -217,6 +217,17 @@ Top-N 个进程，按控制面 Top-K 上报契约 `POST /api/v1/agents/:agent_id
 | --- | --- | --- |
 | `topk.process.cpu_pct` | `pid`、`comm`、`value` | 单核口径的 CPU 占用百分比（100% = 一个核跑满，与 top 一致） |
 | `topk.process.rss_kb` | `pid`、`comm`、`value` | 常驻内存（KiB） |
+| `topk.process.fd_size`（#80，开关开时） | `pid`、`comm`、`value` | fd 上限扩容值（status `FDSize`，**非实际打开数**）——泄漏趋势与斜率看这里 |
+| `topk.process.nthreads`（#80，开关开时） | `pid`、`comm`、`value` | 线程数（status `Threads`）——线程池失控/线程泄漏趋势 |
+
+**进程域 FD/线程榜**（#80，`control_plane.process_top_k_extra_fields`，**缺省
+false**）：在 CPU/RSS 榜之外增发两个独立榜，用于长周期进程劣化（fd 泄漏、
+线程池失控）的趋势观测。fd 大户与 RSS/CPU 榜可完全不相交（排序需要全量值），
+开启后每进程每 tick 多读一次 `/proc/<pid>/status`（进程数有界，最坏
+`process_top_k_max_processes` 次/tick；status 读失败的进程跳过不进榜）。
+口径如实：`fd_size` 是 fd 上限扩容值而非精确打开数（精确计数需 readdir
+`/proc/<pid>/fd`，开销随 fd 数线性，立项 D1-A 判定零开销口径先行）。适合
+数据库/网关类节点开启，边缘节点无意义。
 
 - **契约对齐**：指标名必带控制面保留前缀 `topk.`（`toptelemetry.MetricPrefix`，
   缺前缀摄取面 400 拒收）；条目字段与控制面 `Entry` 逐字段一致。`container`
