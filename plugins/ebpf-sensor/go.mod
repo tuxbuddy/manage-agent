@@ -6,9 +6,9 @@ require (
 	github.com/oekit/logx v0.15.1 // indirect
 	github.com/oekit/pkg v0.82.0 // indirect
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
