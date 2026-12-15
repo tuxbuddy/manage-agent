@@ -25,6 +25,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
+	"github.com/tuxbuddy/manage-agent/internal/plugin"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
 
@@ -357,6 +358,19 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	pluginServer, pluginReporter := startPluginSocket(runCtx, cfg, appCfg, client, ids.id, dataDir, log)
 	if pluginServer != nil {
 		defer pluginServer.Stop()
+	}
+	// 常驻插件事件流（#81）：开关开启时把遥测管道 sink 接线到插件管理器
+	// （plugin.Manager 通过可选接口暴露；测试替身不实现则跳过）。关闭时
+	// 不构造 sink、不启动批量化 goroutine。
+	if appCfg != nil && appCfg.Telemetry.BPFStream.Enabled && pluginReporter != nil {
+		if attacher, ok := plugins.(interface{ SetBPFStreamSink(plugin.BPFStreamSink) }); ok {
+			sink := NewBPFStreamSink(runCtx, pluginReporter, log, BPFStreamOptions{})
+			defer sink.Close()
+			attacher.SetBPFStreamSink(sink)
+			log.Info("bpf stream telemetry enabled",
+				"batch_window", bpfStreamDefaultWindow,
+				"batch_max_lines", bpfStreamDefaultMaxLines)
+		}
 	}
 
 	// 本地计划调度（#43）：edge.enabled 时在离线窗口内执行只读计划，

@@ -35,6 +35,16 @@ const (
 	tierArtifacts telemetryTier = "artifacts"
 )
 
+// bpf-event/v1 类型化遥测的 data_type（对齐 manage-service
+// internal/app/plugindata/typed.go 白名单；旧 plugin.proto 的 DataType
+// 枚举尚未分配这两值，节点侧按整数转换）：
+//   - 41 = 直方图批次（record=histogram 产物）；
+//   - 42 = 内核事件（bpf-event/v1 契约事件）。
+const (
+	dataTypeBPFHistogram   agent.DataType = 41
+	dataTypeBPFKernelEvent agent.DataType = 42
+)
+
 // telemetryMaxDecoded 是分类时 zlib 解压+反序列化的载荷上限，防止恶意
 // 或损坏的压缩包撑爆内存。
 const telemetryMaxDecoded = 4 << 20
@@ -44,7 +54,12 @@ const telemetryMaxDecoded = 4 << 20
 // 走该形态，不能因为分类失败而改变丢弃策略。
 func classifyTelemetry(data []byte) telemetryTier {
 	switch decodePluginDataType(data) {
-	case agent.DataType_TMLogsType, agent.DataType_OTLPLogsType:
+	case agent.DataType_TMLogsType, agent.DataType_OTLPLogsType,
+		dataTypeBPFHistogram, dataTypeBPFKernelEvent:
+		// bpf 直方图/内核事件是低频高诊断价值证据，必须走 events 级
+		// （队列 + 磁盘 spool 补发，断链不丢、原始 observed_at 保留）。
+		// 它们封装为 PluginData 而非 TMLogs，历史实现会误落入 metrics
+		// 内存队列（满则丢最旧）——这里显式归入 events 级。
 		return tierEvents
 	case agent.DataType_TMByteType, agent.DataType_TMTsByteType:
 		return tierArtifacts

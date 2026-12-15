@@ -105,6 +105,20 @@ persistence:
     replay_rate_per_sec: 20      # 恢复后补发限速（条/秒，issue #43）；防长断线恢复瞬间打爆控制面
   watermark_percent: 80          # 水位告警阈值（%）
 
+# 遥测增强开关（manage-agent#81）
+telemetry:
+  # 常驻插件事件流接入（默认关闭）：开启后 agent 插件管理器为启用的常驻
+  # 插件（mode: daemon 或 timeout<0 常驻 cron）接管 stdout，逐行有界读取：
+  #   - bpf-event/v1 契约事件 → PluginData(data_type=42，内核事件批次)
+  #   - record=histogram 直方图产物 → PluginData(data_type=41，直方图批次)
+  # 两者经既有遥测管道 events 级（内存队列 + 磁盘 spool）上送，断链不丢、
+  # 原始 observed_at 保留；probe.status / *.stats 等本地记录只转
+  # manage_agent_* 指标与结构化日志，不进控制面事件表。
+  # 关闭时：不接管 stdout、不启动读 goroutine、零增量 CPU/内存与上行流量。
+  # 常驻探针事件是持续流量（写入与存储基数增长），按节点角色显式开启。
+  bpf_stream:
+    enabled: false
+
 # 边缘节点离线自治（issue #43）。
 # 离线探测（edge.Tracker）在 HTTP 控制面模式下始终启用：心跳/轮询传输
 # 失败连击达到阈值即记录离线窗口，起止随心跳 edge 块与

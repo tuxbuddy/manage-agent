@@ -354,3 +354,46 @@ persistence:
 		t.Fatalf("replay_rate_per_sec = %d, want 5", cfg.Persistence.TelemetrySpool.ReplayRatePerSec)
 	}
 }
+
+// TestDefaultConfig_BPFStreamDisabled（#81 验收）：telemetry.bpf_stream.enabled
+// 缺省必须为 false——不开启就零开销，必须显式打开才接管常驻插件 stdout。
+func TestDefaultConfig_BPFStreamDisabled(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Telemetry.BPFStream.Enabled {
+		t.Fatal("Telemetry.BPFStream.Enabled should default to false")
+	}
+}
+
+// TestLoadConfig_BPFStream 验证 telemetry.bpf_stream.enabled 的 YAML 解析
+// 与规范化往返（Materialize → Parse 版本稳定）。
+func TestLoadConfig_BPFStream(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := `
+telemetry:
+  bpf_stream:
+    enabled: true
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Telemetry.BPFStream.Enabled {
+		t.Fatal("telemetry.bpf_stream.enabled not parsed")
+	}
+	// 规范化往返：序列化后再解析保持一致。
+	raw, err := yamlMarshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	round, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse round-trip: %v", err)
+	}
+	if !round.Telemetry.BPFStream.Enabled {
+		t.Fatal("round-trip lost telemetry.bpf_stream.enabled")
+	}
+}

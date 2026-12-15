@@ -108,9 +108,10 @@ metrics_push / topk_push / artifact_download / artifact_upload / other`（新增
 | `telemetry_upload_duration_seconds` | histogram | `tier` | 单条上传耗时（含预算内重试） |
 | `telemetry_queue_depth` | gauge | `tier` | 内存队列深度（metrics/events/artifacts = 256/512/64） |
 | `telemetry_spool_items` / `telemetry_spool_bytes` | gauge | – | 磁盘积压深度与字节数 |
+| `bpf_stream_local_records_total` | counter | `plugin` | 常驻插件 stdout 本地记录（`probe.status`/`*.stats` 等，不进控制面事件表；manage-agent#81） |
 
 `tier ∈ {metrics, events, artifacts}`；`reason ∈ {queue_overflow, upload_failed,
-spool_write_failed}`。
+spool_write_failed}`。bpf 直方图(41)/内核事件(42) 归 events 级。
 
 ### 本地持久化容量（issue #42）
 

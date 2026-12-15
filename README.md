@@ -133,6 +133,13 @@ agent/
 - 生产环境下 **mTLS 证书必须由 asset-manager 签发**，不要使用示例证书。
 - `cgroup` 相关参数（CPU / 内存上限）默认开启保守值，可按宿主机资源调高。
 
+### 遥测与观测开关
+
+| 配置项 | 默认 | 说明 |
+| --- | --- | --- |
+| `telemetry.bpf_stream.enabled` | `false` | 为启用的常驻插件（`mode: daemon` / `timeout<0`）接管 stdout，`bpf-event/v1` 事件 → data_type 42、`record=histogram` → data_type 41，走遥测管道 events 级（队列 + spool 补发，原始 `observed_at` 不丢）；`probe.status`/`*.stats` 本地记录只转本地日志/`manage_agent_bpf_stream_local_records_total` 指标，不进控制面事件表。关闭时不接管 stdout、零开销。常驻探针为持续流量，按节点角色（核心业务节点开 / 边缘节点关）显式开启。 |
+| `persistence.telemetry_spool.*` | 见示例 | 遥测 events/artifacts 磁盘 spool 容量、保留期与补发限速（#8/#42/#43）。 |
+
 ## 受管节点操作系统
 
 Agent 按**操作系统家族**适配，不针对单一发行版写死逻辑：

@@ -150,6 +150,16 @@ var (
 		Help:      "插件遥测单条消息上传耗时分布（秒，含预算内重试）。",
 		Buckets:   []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30},
 	}, []string{"tier"})
+
+	// BPFStreamLocalRecords 是常驻插件 stdout 本地记录（probe.status /
+	// *.stats 等）累计条数（manage-agent#81，D3-A）：本地记录不进控制面
+	// 事件表，只在本地指标面/结构化日志留痕；plugin 标签来自受管插件配置，
+	// 基数有界。
+	BPFStreamLocalRecords = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "bpf_stream_local_records_total",
+		Help:      "常驻插件 stdout 本地记录（probe.status/*.stats 等）累计条数，按插件划分。",
+	}, []string{"plugin"})
 )
 
 // ObserveCP 记录一次控制面请求（op 由 CPOp 归类，保证基数有界）。
@@ -179,6 +189,14 @@ func ObserveOps(status string, d time.Duration) {
 // ObserveTelemetryUpload 记录一条插件遥测上传耗时。
 func ObserveTelemetryUpload(tier string, d time.Duration) {
 	TelemetryUploadDuration.WithLabelValues(tier).Observe(d.Seconds())
+}
+
+// ObserveBPFStreamLocal 记录一条常驻插件 stdout 本地记录（不进控制面）。
+func ObserveBPFStreamLocal(plugin string) {
+	if plugin == "" {
+		plugin = "unknown"
+	}
+	BPFStreamLocalRecords.WithLabelValues(plugin).Inc()
 }
 
 // StatusResult 把命令/运维的状态串归一为有界枚举：未知值一律折叠成
@@ -276,6 +294,7 @@ func allCollectors() []prometheus.Collector {
 		InventoryUploadsTotal, InventoryDuration, InventoryLastSuccess,
 		SelfupdateRoundsTotal, SelfupdateUpdatesTotal,
 		TelemetryUploadDuration,
+		BPFStreamLocalRecords,
 		VersionInfo,
 		&agentSelfCollector{},
 		&hostCollector{},

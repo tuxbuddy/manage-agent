@@ -22,8 +22,29 @@ type Config struct {
 	SelfUpdate        SelfUpdateConfig   `yaml:"self_update" json:"self_update"`
 	Metrics           MetricsConfig      `yaml:"metrics" json:"metrics"`
 	Persistence       PersistenceConfig  `yaml:"persistence" json:"persistence"`
+	Telemetry         TelemetryConfig    `yaml:"telemetry" json:"telemetry"`
 	Edge              EdgeConfig         `yaml:"edge" json:"edge"`
 	K8s               K8sConfig          `yaml:"k8s" json:"k8s"`
+}
+
+// TelemetryConfig 是遥测增强开关（manage-agent#81）。
+type TelemetryConfig struct {
+	// BPFStream 是常驻 daemon 插件 stdout 事件流接入控制面遥测管道的开关。
+	// 默认关闭（enabled=false）：不接管插件 stdout、不启动读 goroutine、
+	// 零增量 CPU/内存与上行流量。开启后仅对启用的常驻插件（mode: daemon
+	// 或历史 timeout<0 常驻 cron）生效：bpf-event/v1 契约事件与
+	// record=histogram 产物分别封装为 data_type=42/41，走 events 级遥测
+	// 管道（队列 + 磁盘 spool 补发，原始 observed_at 不丢）；probe.status /
+	// *.stats 等本地记录只转结构化日志与本地指标，不进控制面事件表。
+	// 常驻探针事件是持续流量，会带来控制面写入与存储基数增长——按节点
+	// 角色（核心业务节点开 / 边缘节点关）由运维显式决策。
+	BPFStream BPFStreamConfig `yaml:"bpf_stream" json:"bpf_stream"`
+}
+
+// BPFStreamConfig 是常驻插件事件流开关。
+type BPFStreamConfig struct {
+	// Enabled 显式开启常驻插件事件流接入；缺省 false。
+	Enabled bool `yaml:"enabled" json:"enabled"`
 }
 
 // K8sConfig 节点侧 K8s 元数据采集与上报（manage-service#40）：

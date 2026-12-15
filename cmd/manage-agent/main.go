@@ -525,9 +525,18 @@ func connectionSupervisor(
 
 		// 插件管理器
 		pluginManager, pluginErr := plugin.NewPluginManager(cfg, log)
+		var bpfSink *httpreport.BPFStreamSink
 		if pluginErr != nil {
 			log.Error("failed to start plugin manager", logx.ErrKey, pluginErr)
 		} else {
+			// 常驻插件事件流（#81）：旧 TCP 帧模式同样接入遥测 sink
+			// （reporter.Report 兼容）。HTTP 模式由 httpreport.Run 接线。
+			if cfg.Telemetry.BPFStream.Enabled {
+				bpfSink = httpreport.NewBPFStreamSink(epochCtx, reporter, log, httpreport.BPFStreamOptions{})
+				pluginManager.SetBPFStreamSink(bpfSink)
+				log.Info("bpf stream telemetry enabled",
+					"mode", "tcp", "batch_window", 5*time.Second, "batch_max_lines", 200)
+			}
 			pluginManager.Start()
 			metrics.SetPluginSource(func() []metrics.PluginSnapshot {
 				return pluginSnapshots(pluginManager.Snapshot())
@@ -554,6 +563,9 @@ func connectionSupervisor(
 			if pluginManager != nil {
 				pluginManager.Stop()
 			}
+			if bpfSink != nil {
+				bpfSink.Close()
+			}
 			return
 		}
 
@@ -565,6 +577,9 @@ func connectionSupervisor(
 		dataChanServer.Stop()
 		if pluginManager != nil {
 			pluginManager.Stop()
+		}
+		if bpfSink != nil {
+			bpfSink.Close()
 		}
 		conn.Close()
 

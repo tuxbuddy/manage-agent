@@ -54,6 +54,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-agent/internal/sensorline"
 )
 
 const (
@@ -89,6 +90,9 @@ const (
 	maxCaptureLines = 4000
 	// maxSensorStderr 是 sensor stderr 捕获上限。
 	maxSensorStderr = 64 << 10
+	// diagnosisMaxLineBytes 是诊断路径单行上限（profile.artifact 单行可达
+	// ~1MiB；给足宽限但仍有界，超长行丢弃并计入 dropped）。
+	diagnosisMaxLineBytes = 8 << 20
 )
 
 // diagnosisTemplate 是节点侧白名单模板条目：模板名 → 探针与证据口径。
@@ -356,9 +360,10 @@ func validCgroupParam(raw string) bool {
 
 // sensorCapture 线程安全地捕获 sensor stdout：执行器的 Wait 保证所有 Write
 // 在进程退出后完成，因此 stop 之后捕获即完整。
+// 行切分与 JSON 行分类复用 internal/sensorline（与常驻事件流路径同一套）。
 type sensorCapture struct {
 	mu      sync.Mutex
-	pending []byte
+	lineBuf *sensorline.LineBuffer
 	lines   []string
 	events  []map[string]any
 	histos  []map[string]any
@@ -366,26 +371,21 @@ type sensorCapture struct {
 	dropped int
 }
 
-func newSensorCapture() *sensorCapture { return &sensorCapture{} }
+func newSensorCapture() *sensorCapture {
+	return &sensorCapture{lineBuf: sensorline.NewLineBuffer(diagnosisMaxLineBytes)}
+}
 
 // Write 实现行切分（sensor 按行写 JSON；profile.artifact 单行可达 ~1MiB）。
 func (c *sensorCapture) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pending = append(c.pending, p...)
-	for {
-		index := bytes.IndexByte(c.pending, '\n')
-		if index < 0 {
-			break
-		}
-		line := string(c.pending[:index])
-		c.pending = c.pending[index+1:]
-		c.addLineLocked(line)
+	if c.lineBuf == nil {
+		c.lineBuf = sensorline.NewLineBuffer(diagnosisMaxLineBytes)
 	}
-	// 无换行的异常洪水兜底（不应发生：sensor 每条记录自带换行）。
-	if len(c.pending) > 8<<20 {
-		c.pending = c.pending[:0]
-		c.dropped++
+	before := c.lineBuf.Truncated()
+	c.lineBuf.Feed(p, c.addLineLocked)
+	if truncated := c.lineBuf.Truncated() - before; truncated > 0 {
+		c.dropped += int(truncated)
 	}
 	return len(p), nil
 }
@@ -400,17 +400,14 @@ func (c *sensorCapture) addLineLocked(line string) {
 		return
 	}
 	c.lines = append(c.lines, line)
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(line), &obj); err != nil {
-		return // 非 JSON 行只留原文（stderr 混入等）
-	}
-	switch {
-	case obj["schema"] == "bpf-event/v1":
-		c.events = append(c.events, obj)
-	case obj["record"] == "histogram":
-		c.histos = append(c.histos, obj)
-	case obj["record"] != nil:
-		c.records = append(c.records, obj)
+	rec := sensorline.Classify(line)
+	switch rec.Kind {
+	case sensorline.KindEvent:
+		c.events = append(c.events, rec.Object)
+	case sensorline.KindHistogram:
+		c.histos = append(c.histos, rec.Object)
+	case sensorline.KindLocal:
+		c.records = append(c.records, rec.Object)
 	}
 }
 
@@ -465,8 +462,7 @@ func (c *sensorCapture) lastRecord(name string) (map[string]any, bool) {
 }
 
 func recordName(record map[string]any) string {
-	name, _ := record["record"].(string)
-	return name
+	return sensorline.RecordName(record)
 }
 
 // probeStarted 报告是否有探针真正挂载（probe.status phase=started）。

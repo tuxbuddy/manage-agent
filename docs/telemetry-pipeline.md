@@ -15,8 +15,24 @@ eBPF Sensor（#1）产出三类价值与体量不同的数据。此前全量走�
 | 层级 | DataType | 内存队列 | 溢出/上传失败策略 |
 | --- | --- | --- | --- |
 | metrics | TMMetrics*/TMTsMetric/OTLPMetrics/Prometheus/Traces 及解析失败 | 256，丢最旧 | metrics：丢弃并计数；events/artifacts：落盘 spool |
-| events | TMLogs/OTLPLogs | 512 | 落盘 spool（不丢），落盘失败才丢弃并计数 |
+| events | TMLogs/OTLPLogs、bpf 直方图(41)/内核事件(42) | 512 | 落盘 spool（不丢），落盘失败才丢弃并计数 |
 | artifacts | TMByte/TsByte 透传字节流 | 64 | 同 events |
+
+常驻插件事件流（manage-agent#81）：`telemetry.bpf_stream.enabled: true` 时
+插件管理器为启用的常驻插件（`mode: daemon` / `timeout<0`）接管 stdout，逐行
+有界读取（单行上限 1MiB，超长丢弃并告警），经 `internal/sensorline` 共享
+分类器（与诊断任务路径同一套）分流：
+
+- `schema == "bpf-event/v1"` → PluginData(data_type=42)，按 5s / 200 行 /
+  1MiB 批量走本管道 events 级（队列 + spool 补发，原始 `observed_at` 保留）；
+- `record == "histogram"` → 与同 `artifact_ref` 的事件配对补齐 unit/labels/
+  source/resource_id，封装为 manage-service typed.go 约定的直方图批次形态
+  （data_type=41）走 events 级；
+- `record` 其他值（`probe.status` / `*.stats` 等）→ 只写结构化日志与
+  `manage_agent_bpf_stream_local_records_total{plugin}` 指标，不进控制面
+  事件表（kind 表零污染）。
+
+开关默认 `false`：关闭时不接管 stdout、不启动读 goroutine、无任何上行流量。
 
 - 上传通道按级隔离：每级独立 goroutine 与独立超时预算（默认 30s/3 次
   尝试），大指标批次不再阻塞关键事件（`TestPluginReporter_EventsNotStarvedByMetrics`）。

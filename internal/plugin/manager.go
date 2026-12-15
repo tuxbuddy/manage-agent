@@ -104,6 +104,15 @@ type Manager struct {
 	daemons   map[string]*daemonSupervisor
 	daemonWG  sync.WaitGroup
 	daemonCtx context.Context
+
+	// streamEnabled 来自 telemetry.bpf_stream.enabled（默认 false，#81）。
+	// streamSink 由遥测管道注入；接线前的少量早期记录暂存在 streamPending。
+	streamEnabled        bool
+	streamMu             sync.Mutex
+	streamSink           BPFStreamSink
+	streamPending        []pendingStreamRecord
+	streamPendingDropped int64
+	streamDropWarned     bool
 }
 
 // NewPluginManager 扫描 config.PluginsConfDir 下的插件配置文件（yaml），
@@ -119,6 +128,7 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 		schedStops:     make(map[string]context.CancelFunc),
 		daemons:        make(map[string]*daemonSupervisor),
 		records:        make(map[string]RunRecord),
+		streamEnabled:  config != nil && config.Telemetry.BPFStream.Enabled,
 		log:            log,
 	}
 	files, err := os.ReadDir(config.PluginsConfDir)
@@ -701,6 +711,15 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	cmd := exec.Command(plugin.ExecPath, plugin.ResolvedArgs()...)
 	cmd.SysProcAttr = buildSysProcAttr(plugin)
 
+	// 常驻插件事件流接管（#81）：开关关闭时完全不碰 cmd.Stdout（不创建
+	// 管道/读 goroutine，零增量开销，行为与历史逐字节一致）；开启时仅对
+	// 常驻插件接管，os/exec 的拷贝 goroutine 在 Wait 前排空所有 stdout 行。
+	var streamWriter *bpfStreamWriter
+	if m.streamEnabled && plugin.Enable && isResidentPlugin(plugin) {
+		streamWriter = newBPFStreamWriter(plugin.Name, plugin.Version, m.log, m.handleStreamRecord)
+		cmd.Stdout = streamWriter
+	}
+
 	startTime := time.Now()
 	err := cmd.Start()
 	if err != nil {
@@ -715,6 +734,11 @@ func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	// 启动一个goroutine，等待返回，将error写入doneCh，用于回收进程
 	go func() {
 		err := rp.Cmd.Wait()
+		// Wait 已等待 stdout 拷贝 goroutine 排空：立刻刷出该插件未满窗批次，
+		// 最后窗口事件不必等批量化定时器。
+		if streamWriter != nil {
+			m.flushStream(plugin.Name)
+		}
 		m.recordExit(plugin.Name, err)
 		rp.doneCh <- err
 		close(rp.doneCh)

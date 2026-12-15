@@ -81,6 +81,8 @@ func TestClassifyTelemetry(t *testing.T) {
 		{"prometheus", agent.DataType_PrometheusMetricsType, tierMetrics},
 		{"kernel event log", agent.DataType_TMLogsType, tierEvents},
 		{"otlp logs", agent.DataType_OTLPLogsType, tierEvents},
+		{"bpf histogram", dataTypeBPFHistogram, tierEvents},
+		{"bpf kernel event", dataTypeBPFKernelEvent, tierEvents},
 		{"flamegraph bytes", agent.DataType_TMByteType, tierArtifacts},
 		{"ts bytes", agent.DataType_TMTsByteType, tierArtifacts},
 	}
