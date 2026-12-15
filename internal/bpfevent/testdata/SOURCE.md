@@ -6,9 +6,9 @@
 | --- | --- |
 | 来源仓库 | tuxbuddy/system-monitor |
 | 来源路径 | docs/superpowers/specs/2026-12-12-bpf-event-vectors.json |
-| 来源 commit | fde3d51696c4c75c029d18680d7398c4304c8749 |
+| 来源 commit | 622618a76b5f92b2a1f4d2b96f0871ac63bf7d2c |
 | 引用 | main |
-| sha256 | 08580304f447957c854ddf987e6eb9cd67faa2c18522b040e2c8068eab3531cb |
-| 同步日期 | 2026-12-14T16:59:51Z |
+| sha256 | f77614646b73e7ff30e0c34d8a820b00684bccd201ee231e56b79f57a1dd4bd3 |
+| 同步日期 | 2026-12-15T17:34:24Z |
 
 Rust 侧同名实现：`crates/monitor-core/src/probeschema.rs`（错误码必须逐字一致）。
