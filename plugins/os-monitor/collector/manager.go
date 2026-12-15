@@ -72,6 +72,12 @@ func NewManager(cfg *config.AppConfig) *Manager {
 	if cfg.Disk.Util.Interval > 0 {
 		tasks = append(tasks, disk.NewIoUtilTask(cfg))
 	}
+	// fs_health（manage-agent#88）：inode / 只读挂载面——独立开关默认关，
+	// enabled 且 interval>0 才注册（未开启零 statfs、零读 mountinfo、
+	// 零序列，disk_df 等既有输出与现状逐字节一致）。
+	if cfg.Disk.FsHealth.Enabled && cfg.Disk.FsHealth.Interval > 0 {
+		tasks = append(tasks, disk.NewFsHealthTask(cfg))
+	}
 
 	return &Manager{
 		cfg:   cfg,

@@ -61,9 +61,22 @@ disk:
   util:
     # 磁盘IO采集间隔（秒）
     interval: 30
+  fs_health:
+    # 文件系统 inode 使用率 / 只读挂载面（manage-agent#88）：**enabled 默认
+    # false**——未开启不注册任务、零 statfs、零读 /proc/self/mountinfo、零新
+    # 序列，disk_df 等既有输出与现状逐字节一致；开启后每挂载点新增 2~3 条
+    # 序列（disk_inode_usage / disk_inode_free / fs_readonly，标签
+    # mountpoint/fstype 有界）——按节点角色（日志/缓存/容器镜像密集节点，
+    # 易踩 inode 耗尽或 ext4/xfs 出错转只读）由运维显式打开。
+    enabled: false
+    # 采集间隔（秒）；enabled=true 且未配置时缺省 60
+    interval: 60
+    # 单轮发射挂载点上限（标签基数硬上限；0 → 包内默认 64，超限截断并以
+    # fs_mounts_truncated 如实计数）
+    max_mounts: 64
 
 # 指标名 include/exclude 过滤（manage-agent#76），缺省不过滤。
-# key 为采集任务名：load_avg / cpu_usage / mem_info / net_flow / disk_df / disk_io_util
+# key 为采集任务名：load_avg / cpu_usage / mem_info / net_flow / disk_df / disk_io_util / disk_fs_health
 # included 非空即白名单（必须命中其一）；excluded 命中一律拒绝（优先于 included）；
 # 正则为子串匹配，想整串匹配请自行加 ^...$ 锚点；坏正则 fail-open（仅打日志不裁剪）。
 # filters:
