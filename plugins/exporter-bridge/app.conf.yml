@@ -1,0 +1,46 @@
+# exporter-bridge 插件配置（manage-agent#97：通用 Prometheus exporter 桥接底座）
+#
+# 本插件是「零实例也可运行」的空转底座：全部 exporter 实例独立放在
+# conf/*.yml（#96 node_exporter / #98 blackbox_exporter / #99 nvidia_gpu_exporter
+# / #100 ipmi_exporter / #101 process_exporter），且逐实例 enabled 默认 false——
+# 未启用不拉子进程、不抓取、零序列。启用 = 改对应实例 yml 的 enabled: true
+# （并确保随包二进制/端点可用）。新增 exporter = 新增一个实例文件。
+#
+# agent 侧注册见 exporter_bridge.yml（enable: false，双层默认关）。
+
+# 应用配置
+app:
+  # 汇总推送间隔（秒）：Runtime 各实例按各自 interval 抓取进缓冲，这里
+  # 统一批量上行（sdk.PushMetricsDataBatch，TsNs=抓取时刻）
+  push_interval: 60
+  # 日志级别: debug, info, warn, error
+  log_level: "info"
+
+# 桥接底座全局参数
+bridge:
+  # 同时处于在途的抓取/拨测上限
+  concurrency: 4
+  # 单次 HTTP 抓取/拨测超时（秒）
+  timeout_seconds: 10
+  # 子进程崩溃重启指数退避：基数 / 上限（毫秒），成功启动后重置
+  restart_backoff_ms: 1000
+  restart_backoff_max_ms: 30000
+  # 子进程 SIGTERM 后的退出宽限（秒），超时 SIGKILL
+  stop_grace_seconds: 5
+  # 子进程健康检查等待（秒）：GET /metrics 直到 200
+  health_timeout_seconds: 15
+  # 健康检查轮询间隔（毫秒）
+  health_poll_ms: 100
+  # 响应体读取上限（字节）：有界读取，超限按错误处理（不无界吞内存）
+  max_body_bytes: 10485760
+  # 逐实例 max_series 缺省值：单轮导出序列硬上限（超限截断并累计计数，不静默）
+  default_max_series: 2000
+  # 待推送缓冲条目上限（超限丢最旧）
+  max_buffered_items: 20000
+
+# 内联实例（可选）。常规放法是 conf/*.yml 每文件一个 exporter: 节；
+# 这里留空仅为格式示例（测试也用同构内联构造）：
+# exporters:
+#   - name: demo
+#     enabled: false
+#     endpoint: http://127.0.0.1:9100
