@@ -33,6 +33,10 @@ build:
 	$(PLUGIN_CGO) ./plugins/os-monitor/build.sh
 	$(PLUGIN_CGO) ./plugins/sysinfo-collector/build.sh
 	$(PLUGIN_CGO) ./plugins/kernel-monitor/build.sh
+	# kmsg-monitor（#89）/ exporter-bridge（#97）新插件：骨架同款 build.sh
+	# 产 bin/plugins/<bin>/ + bin/plugin-conf/<清单>.yml，随 tar 包分发。
+	$(PLUGIN_CGO) ./plugins/kmsg-monitor/build.sh
+	$(PLUGIN_CGO) ./plugins/exporter-bridge/build.sh
 
 test:
 	go test ./... -short
