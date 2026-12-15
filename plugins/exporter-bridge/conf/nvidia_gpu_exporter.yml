@@ -1,0 +1,28 @@
+# nvidia_gpu_exporter 桥接实例（manage-agent#99：NVIDIA GPU 观测，#77
+# 「不自研厂商 SDK」的落地路径）。
+#
+# 默认 enabled: false。能力探测（requires）：/proc/driver/nvidia 与
+# nvidia-smi 皆缺失（无驱动/无 GPU）→ 结构化 unsupported
+#（capability_missing）：零子进程、零抓取、零序列，不刷屏、不影响其他实例。
+#
+# 后端（D2）：默认 nvml 进程内读取；驱动/权限不可用的机器可显式追加
+# --collect.backend=exec 回落 nvidia-smi 静态二进制（零 C 绑定）。
+# 选型（D1）：utkuozdemir/nvidia_gpu_exporter（MIT，静态二进制，NVML/
+# nvidia-smi 双后端）；dcgm-exporter（需 DCGM，偏容器/集群形态）按 #77
+# 优先级另批评估。
+exporter:
+  name: nvidia_gpu_exporter
+  enabled: false
+  requires:
+    any_of:
+      - { kind: file, value: /proc/driver/nvidia }
+      - { kind: command, value: nvidia-smi }
+  exec:
+    path: /opt/manage-agent/plugins/exporter_bridge/bin/nvidia_gpu_exporter
+    args:
+      - --web.listen-address=127.0.0.1:9835
+      # - --collect.backend=exec   # NVML 不可用时的回落后端（显式改配）
+  port: 9835
+  interval: 30
+  # GPU 节点指标面约数十条序列；标签 gpu/uuid/name 等有界
+  max_series: 500
