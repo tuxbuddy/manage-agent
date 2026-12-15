@@ -88,3 +88,46 @@ func TestManager_Collect_NoTriggeredTasksReturnsNil(t *testing.T) {
 		t.Errorf("Collect with no tasks should return empty, got %d", len(got))
 	}
 }
+
+// TestNewManager_FsHealthDisabledNoTask（manage-agent#88 回归，红绿可判）：
+// disk.fs_health.enabled=false（默认）不注册 fs_health 任务——零 statfs、
+// 零读 mountinfo、零新序列，采集输出与现状逐字节一致。
+func TestNewManager_FsHealthDisabledNoTask(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Disk.Usage.Interval = 1 // 既有 disk_df 照常
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 {
+		t.Fatalf("expected 1 task (disk_df), got %d", len(mgr.Tasks))
+	}
+	if mgr.Tasks[0].GetName() != "disk_df" {
+		t.Errorf("task = %q, want disk_df", mgr.Tasks[0].GetName())
+	}
+}
+
+// TestNewManager_FsHealthEnabledRegisters enabled=true 且 interval>0 才注册。
+func TestNewManager_FsHealthEnabledRegisters(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Disk.FsHealth.Enabled = true
+	cfg.Disk.FsHealth.Interval = 60
+
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 {
+		t.Fatalf("expected 1 task (disk_fs_health), got %d", len(mgr.Tasks))
+	}
+	if mgr.Tasks[0].GetName() != "disk_fs_health" {
+		t.Errorf("task = %q, want disk_fs_health", mgr.Tasks[0].GetName())
+	}
+}
+
+// TestNewManager_FsHealthEnabledZeroIntervalNotRegistered enabled=true 但
+// interval<=0：不注册（interval<=0 的任务会永不触发）。
+func TestNewManager_FsHealthEnabledZeroIntervalNotRegistered(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Disk.FsHealth.Enabled = true
+	cfg.Disk.FsHealth.Interval = 0
+
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("expected 0 tasks, got %d", len(mgr.Tasks))
+	}
+}

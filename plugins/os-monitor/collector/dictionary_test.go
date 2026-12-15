@@ -2,6 +2,7 @@ package collector
 
 import (
 	"encoding/csv"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -141,6 +142,27 @@ func emittedNames(t *testing.T) map[string]bool {
 		TimeSpentRead: 100, TimeSpentWriting: 100, TimeSpendIo: 1000,
 	}
 	add(disk.CalcIoUtilMetrics("sda", ioLast, ioCur, 1.0, 1_000_000_000))
+
+	// disk_fs_health（#88，默认关——开启后产出的名字全集须在字典在册）：
+	// mountinfo 夹具 + 夹具 statfs，覆盖可写/只读挂载（fs_readonly 双值、
+	// inode 两指标），并构造截断夹具覆盖 fs_mounts_truncated。
+	fsEntries := disk.ParseMountinfo(
+		"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n" +
+			"96 22 8:2 /boot /boot ro - ext4 /dev/sda2 ro\n")
+	fsMetrics := disk.BuildFsHealthMetrics(
+		fsEntries,
+		func(mp string) (disk.FsStat, error) {
+			if mp == "/" {
+				return disk.FsStat{Files: 1000, Ffree: 250}, nil
+			}
+			if mp == "/boot" {
+				return disk.FsStat{Files: 100, Ffree: 50}, nil
+			}
+			return disk.FsStat{}, fmt.Errorf("no such mount")
+		},
+		1, // 上限 1：候选 2 条 → 截断 1，覆盖 fs_mounts_truncated
+		1_000_000_000)
+	add(fsMetrics)
 
 	// net_flow：两次网卡统计采样夹具
 	flowLast := map[string]*net.NetStats{

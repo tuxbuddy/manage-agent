@@ -7,6 +7,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// fs_health（manage-agent#88）包内缺省值（仅 enabled=true 时生效）。
+const (
+	// DefaultFsHealthInterval 是 fs_health 开启且未配置 interval 时的
+	// 采集间隔（秒）。
+	DefaultFsHealthInterval = 60
+	// DefaultFsHealthMaxMounts 是单轮发射挂载点上限（标签基数硬上限）。
+	DefaultFsHealthMaxMounts = 64
+)
+
 // AppConfig 应用配置结构
 type AppConfig struct {
 	App struct {
@@ -50,6 +59,18 @@ type AppConfig struct {
 		Util struct {
 			Interval int `yaml:"interval"` // 磁盘IO采集间隔
 		} `yaml:"util"`
+
+		// FsHealth 文件系统 inode / 只读挂载面（manage-agent#88）：
+		// **enabled 默认 false**——未开启不注册任务、零 statfs、零读
+		// /proc/self/mountinfo、零新序列，disk_df 等既有输出与现状逐字节
+		// 一致；开启后每挂载点新增 2~3 条序列（mountpoint/fstype 标签有界，
+		// 单轮上限 max_mounts）——按节点角色（日志/缓存/容器镜像密集节点）
+		// 由运维显式打开。
+		FsHealth struct {
+			Enabled   bool `yaml:"enabled"`   // 默认 false；显式开启
+			Interval  int  `yaml:"interval"`  // 采集间隔（秒）；开启且缺省 60
+			MaxMounts int  `yaml:"max_mounts"` // 单轮发射挂载点上限（0 → 包内默认 64）
+		} `yaml:"fs_health"`
 	} `yaml:"disk"`
 
 	// Cgroup cgroup 观测面（manage-service#47 节流证据）。
@@ -108,6 +129,14 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	// Top-K 等上限约束）；关闭同样用负值。
 	if cfg.Container.Interval == 0 {
 		cfg.Container.Interval = 60
+	}
+	// fs_health（manage-agent#88）：独立开关默认关——enabled=true 且未配置
+	// interval 时才补缺省 60s（与 disk.usage/util 的 30s 同域但变化更慢）。
+	if cfg.Disk.FsHealth.Enabled && cfg.Disk.FsHealth.Interval <= 0 {
+		cfg.Disk.FsHealth.Interval = DefaultFsHealthInterval
+	}
+	if cfg.Disk.FsHealth.MaxMounts <= 0 {
+		cfg.Disk.FsHealth.MaxMounts = DefaultFsHealthMaxMounts
 	}
 
 	return &cfg, nil
