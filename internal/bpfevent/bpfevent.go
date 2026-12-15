@@ -53,7 +53,9 @@ type EventKind struct {
 // 请求、Q2D=进队列→下发驱动（含 Q2G）、D2C=下发→完成，语义对齐华佗
 // blk_iotrace；io_size 为首个 unit=bytes 的 kind）；
 // kernel.hung_task / kernel.softlockup 为 #73 内核异常事件扩展（hung_task
-// 检测器与软死锁 watchdog 事件，逐条 value=1 计数，含容器归属标签）。
+// 检测器与软死锁 watchdog 事件，逐条 value=1 计数，含容器归属标签）；
+// profile.oncpu 为 #84 On-CPU 采样产物契约化扩展（value=采样样本数，
+// artifact_ref 指向 folded 火焰图制品）。
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},

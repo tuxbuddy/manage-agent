@@ -184,9 +184,16 @@ func TestParseLostAndHeader(t *testing.T) {
 
 // ---- 发射截断 ----
 
+type recEvent struct {
+	Kind  string
+	Value float64
+	Opts  bpfevent.EventOptions
+}
+
 type recEmitter struct {
 	mu      sync.Mutex
 	records []map[string]any
+	events  []recEvent
 }
 
 func (r *recEmitter) snapshot() []map[string]any {
@@ -195,7 +202,16 @@ func (r *recEmitter) snapshot() []map[string]any {
 	return append([]map[string]any(nil), r.records...)
 }
 
+func (r *recEmitter) eventsSnapshot() []recEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recEvent(nil), r.events...)
+}
+
 func (r *recEmitter) EmitEvent(kind string, value float64, opts bpfevent.EventOptions) error {
+	r.mu.Lock()
+	r.events = append(r.events, recEvent{Kind: kind, Value: value, Opts: opts})
+	r.mu.Unlock()
 	return nil
 }
 

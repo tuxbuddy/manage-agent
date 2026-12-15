@@ -123,6 +123,7 @@ var diagnosisTemplates = map[string]diagnosisTemplate{
 		Probes:             []string{"profile"},
 		RequiredCapability: "ebpf.oncpu",
 		ProducesArtifact:   true,
+		EventKindPrefixes:  []string{"profile."},
 		RecordNames:        []string{"profile.artifact", "profile.pprof"},
 	},
 	"sched_offcpu": {

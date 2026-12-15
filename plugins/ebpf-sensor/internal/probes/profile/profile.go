@@ -45,6 +45,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/internal/bpfevent"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/features"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/ksym"
 	"github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor/internal/probes"
@@ -52,6 +53,10 @@ import (
 
 // Name 是探针标识。
 const Name = "profile_oncpu"
+
+// Kind 是 On-CPU 采样产出的 bpf-event/v1 契约 kind（#84；unit=count，
+// value=本次采样总样本数，artifact_ref 指向 folded 火焰图制品）。
+const Kind = "profile.oncpu"
 
 const (
 	defaultInterval = 15 * time.Second
@@ -65,9 +70,12 @@ const (
 	sampleBufferCap = 4096
 )
 
-// Sample 是一条 On-CPU 采样的用户态形态（pid + 调用链原始地址）。
+// Sample 是一条 On-CPU 采样的用户态形态（pid/tid + 调用链原始地址）。
+// PID 是进程 tgid（perf PERF_SAMPLE_TID 的 pid 字段），全机采样按它分组
+// 做用户态符号化（#84）；TID 是线程 id，随样本解析保留用于口径对齐。
 type Sample struct {
 	PID uint32
+	TID uint32
 	IPs []uint64
 }
 
@@ -97,6 +105,9 @@ type Probe struct {
 	// usersyms 是目标进程（-profile-pid）的用户态 ELF 符号表；nil = 未启用/
 	// 加载失败（逐帧回退十六进制）。Start 时构建一次，此后只读。
 	usersyms *userSymTable
+	// pidSyms 是全机/cgroup 采样（涉及任意进程）的按 PID 用户态符号化
+	// LRU 缓存（#84，上限 256 进程）；单进程模式下为 nil。
+	pidSyms *pidSymCache
 	// debuginfo 是 Build ID → 外部符号源配置（epic#15 验收②）：New 时从
 	// 包级配置快照（SetDebuginfoOptions），测试可直接覆盖。
 	debuginfo debuginfoOptions
@@ -150,6 +161,12 @@ func normalizeFreq(f int) int {
 // Name 实现 probes.Probe。
 func (p *Probe) Name() string { return Name }
 
+// multiProcess 报告本次采样是否覆盖多个进程（全机 -profile-pid=-1 或
+// cgroup 子树），需要按样本 PID 做用户态符号化（#84）。
+func (p *Probe) multiProcess() bool {
+	return p.pid < 0 || p.cgroup != ""
+}
+
 // Check 实现 probes.Probe：On-CPU 采样不依赖 BPF/tracepoint（perf_event
 // 单独授权体系），可用性在 Start 时以实际打开结果判定。
 func (p *Probe) Check(rep features.Report) probes.Decision {
@@ -184,11 +201,15 @@ func (p *Probe) Start(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, runDur)
 
-	// 用户态符号表（#16 栈符号化）：只在 -profile-pid 单进程模式下构建，
-	// 启动时一次性完成。读 maps / 解析 ELF 任一失败都不致命——表保持 nil，
-	// foldChain 逐帧回退十六进制并在 symbolization 字段如实标注。
+	// 用户态符号表（#16 栈符号化 / #84 全机按 PID）：
+	//   - 单进程模式（-profile-pid>0）：启动时一次性解析目标进程 maps + ELF，
+	//     失败不致命（表保持 nil，逐帧回退十六进制并如实标注 symbolization）；
+	//   - 全机/cgroup 多进程模式：按样本 PID 懒加载，LRU 有界（256 进程）缓存，
+	//     被删/无权限/strip 同样逐帧回退 raw-address 并如实标注。
 	// strip 二进制按 Build ID 查 debuginfo（epic#15 验收②，见 debuginfo.go）。
-	if p.pid > 0 {
+	if p.multiProcess() {
+		p.pidSyms = newPIDSymCache(maxPIDSymTables, p.debuginfo)
+	} else if p.pid > 0 {
 		p.usersyms, _ = loadUserSymTable(p.pid, p.debuginfo)
 	}
 
@@ -230,7 +251,7 @@ func (p *Probe) collect(ctx context.Context, sink StackSink, d time.Duration) ma
 			if !ok {
 				return folded
 			}
-			folded[p.foldChain(s.IPs)]++
+			folded[p.foldChainForPID(s.PID, s.IPs)]++
 		}
 	}
 }
@@ -267,6 +288,25 @@ func symbolOffsetSane(sym string) bool {
 // 都查不到则输出十六进制原始地址（不伪造符号）；非规范地址帧（坏回溯产物）
 // 丢弃。
 func (p *Probe) foldChain(ips []uint64) string {
+	return p.foldChainWith(p.usersyms, ips, nil)
+}
+
+// foldChainForPID 按样本 PID 选择用户态符号表：单进程/测试模式直查
+// p.usersyms；全机/cgroup 模式从按 PID 的 LRU 缓存取表（缺失/加载失败 → nil
+// 表逐帧回退十六进制，绝不伪造符号）。
+func (p *Probe) foldChainForPID(pid uint32, ips []uint64) string {
+	if p.pidSyms == nil {
+		return p.foldChain(ips)
+	}
+	if pid == 0 {
+		// 内核线程/空闲任务没有用户态映射：不查缓存，仅按内核帧折叠。
+		return p.foldChainWith(nil, ips, p.pidSyms)
+	}
+	tbl := p.pidSyms.get(pid)
+	return p.foldChainWith(tbl, ips, p.pidSyms)
+}
+
+func (p *Probe) foldChainWith(tbl *userSymTable, ips []uint64, cache *pidSymCache) string {
 	if len(ips) == 0 {
 		return "(no stack)"
 	}
@@ -276,7 +316,10 @@ func (p *Probe) foldChain(ips []uint64) string {
 		if ip < 4096 || !canonicalAddr(ip) {
 			continue
 		}
-		if sym, ok := p.usersyms.Resolve(ip); ok {
+		if sym, ok := tbl.Resolve(ip); ok {
+			if cache != nil {
+				cache.noteUserFrame(true)
+			}
 			frames = append(frames, sym)
 			continue
 		}
@@ -288,6 +331,9 @@ func (p *Probe) foldChain(ips []uint64) string {
 			// 坏回溯产物而非真实代码地址，丢弃而非渲染成假热点。
 			continue
 		} else {
+			if cache != nil && ip < 1<<48 {
+				cache.noteUserFrame(false)
+			}
 			frames = append(frames, fmt.Sprintf("0x%x", ip))
 		}
 	}
@@ -295,6 +341,70 @@ func (p *Probe) foldChain(ips []uint64) string {
 		return "(no stack)"
 	}
 	return strings.Join(frames, ";")
+}
+
+// userSym helpers：单进程模式委托给 usersyms（保持既有 symbolization 文本
+// 逐字不变）；全机/cgroup 模式委托给按 PID 缓存（如实标注 per-pid 与回退）。
+func (p *Probe) symbolizationLabel() string {
+	if p.pidSyms != nil {
+		return p.pidSyms.symbolizationLabel()
+	}
+	return p.usersyms.symbolizationLabel()
+}
+
+func (p *Probe) buildIDList() []map[string]any {
+	if p.pidSyms != nil {
+		return p.pidSyms.BuildIDList()
+	}
+	return p.usersyms.BuildIDList()
+}
+
+func (p *Probe) buildIDQuality() (string, string) {
+	if p.pidSyms != nil {
+		return p.pidSyms.BuildIDQuality()
+	}
+	return p.usersyms.BuildIDQuality()
+}
+
+func (p *Probe) debuginfoSources() []map[string]any {
+	if p.pidSyms != nil {
+		return p.pidSyms.DebuginfoSources()
+	}
+	return p.usersyms.DebuginfoSources()
+}
+
+func (p *Probe) debuginfoQuality() (string, string) {
+	if p.pidSyms != nil {
+		return p.pidSyms.DebuginfoQuality()
+	}
+	return p.usersyms.DebuginfoQuality()
+}
+
+// userSymExtraFields 在全机/cgroup 模式附加按 PID 符号化的统计与质量标注
+// （单进程模式返回 nil，不改变既有记录字段集）。
+func (p *Probe) userSymExtraFields() map[string]any {
+	if p.pidSyms == nil {
+		return nil
+	}
+	quality := features.QualityValid
+	reason := ""
+	label := p.pidSyms.symbolizationLabel()
+	if strings.Contains(label, "raw-address") {
+		quality = features.QualityUnsupported
+		if strings.Contains(label, "per-pid-elf-symtab") || strings.Contains(label, "per-pid-debuginfo") {
+			reason = "some sampled processes fell back to raw-address (see user_symbolization stats)"
+		} else {
+			reason = "no sampled process was symbolized; frames fall back to raw-address (see user_symbolization stats)"
+		}
+	}
+	out := map[string]any{
+		"user_symbolization":         p.pidSyms.stats(),
+		"user_symbolization_quality": quality,
+	}
+	if reason != "" {
+		out["user_symbolization_reason"] = reason
+	}
+	return out
 }
 
 // emit 发射 profile.artifact（folded-text 制品）与 profile.pprof（pprof
@@ -321,13 +431,24 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 		}
 	}
 	// #62：GNU Build ID 的索引与质量标注（缺失显式 unsupported，不静默）。
-	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
+	buildIDQuality, buildIDReason := p.buildIDQuality()
 	// epic#15 验收②：Build ID → debuginfo 符号源的质量标注与来源清单。
-	debuginfoQuality, debuginfoReason := p.usersyms.DebuginfoQuality()
-	_ = p.em.EmitSensorRecord("profile.artifact", map[string]any{
+	debuginfoQuality, debuginfoReason := p.debuginfoQuality()
+	artifactRef := fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano())
+	// #84：profile kind 进 bpf-event/v1 契约（unit=count，value=采样样本数，
+	// artifact_ref 指向 folded 火焰图制品）；labels 只用固定探针名/频率/符号化标注。
+	_ = p.em.EmitEvent(Kind, float64(totalSamples), bpfevent.EventOptions{
+		ArtifactRef: artifactRef,
+		Labels: map[string]any{
+			"probe":         Name,
+			"freq_hz":       p.freq,
+			"symbolization": p.symbolizationLabel(),
+		},
+	})
+	artifactFields := map[string]any{
 		"probe":             Name,
 		"agent_id":          p.agentID,
-		"artifact_ref":      fmt.Sprintf("profile-oncpu-%d", time.Now().UnixNano()),
+		"artifact_ref":      artifactRef,
 		"kind":              "on-cpu",
 		"freq_hz":           p.freq,
 		"duration_s":        p.duration.Seconds(), // 实际采样时长（受 ctx/信号影响可能短于配置时长，如实上报）。
@@ -339,18 +460,22 @@ func (p *Probe) emit(sink StackSink, folded map[string]uint64, begin time.Time, 
 		"lost":              sink.LostTotal(),
 		"folded_lines":      len(lines),
 		"truncated_lines":   truncatedLines,
-		"symbolization":     p.usersyms.symbolizationLabel(),
+		"symbolization":     p.symbolizationLabel(),
 		// #62：GNU Build ID 索引与质量标注（strip 二进制据此关联符号源）。
-		"build_ids":        p.usersyms.BuildIDList(),
+		"build_ids":        p.buildIDList(),
 		"build_id_quality": buildIDQuality,
 		"build_id_reason":  buildIDReason,
 		// epic#15 验收②：按 Build ID 命中的 debuginfo 来源与降级标注。
-		"debuginfo_sources": p.usersyms.DebuginfoSources(),
+		"debuginfo_sources": p.debuginfoSources(),
 		"debuginfo_quality": debuginfoQuality,
 		"debuginfo_reason":  debuginfoReason,
 		"bytes":             buf.Len(),
 		"folded":            buf.String(),
-	})
+	}
+	for k, v := range p.userSymExtraFields() {
+		artifactFields[k] = v
+	}
+	_ = p.em.EmitSensorRecord("profile.artifact", artifactFields)
 	p.emitPprof(sink, folded, lines, totalSamples, begin, actual)
 }
 
@@ -367,12 +492,12 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		capped[line] = folded[line]
 	}
 	// #62：Build ID 一并进 comment（pprof 消费方据此关联符号源）与记录字段。
-	buildIDs := p.usersyms.BuildIDList()
-	buildIDQuality, buildIDReason := p.usersyms.BuildIDQuality()
+	buildIDs := p.buildIDList()
+	buildIDQuality, buildIDReason := p.buildIDQuality()
 	// epic#15 验收②：debuginfo 来源与质量标注同口径上报。
-	debuginfoSources := p.usersyms.DebuginfoSources()
-	debuginfoQuality, debuginfoReason := p.usersyms.DebuginfoQuality()
-	comment := "ebpf-sensor profile_oncpu; symbolization: " + p.usersyms.symbolizationLabel()
+	debuginfoSources := p.debuginfoSources()
+	debuginfoQuality, debuginfoReason := p.debuginfoQuality()
+	comment := "ebpf-sensor profile_oncpu; symbolization: " + p.symbolizationLabel()
 	if len(buildIDs) > 0 {
 		ids := make([]string, 0, len(buildIDs))
 		for _, e := range buildIDs {
@@ -414,7 +539,7 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		})
 		return
 	}
-	_ = p.em.EmitSensorRecord("profile.pprof", map[string]any{
+	pprofFields := map[string]any{
 		"probe":        Name,
 		"agent_id":     p.agentID,
 		"artifact_ref": fmt.Sprintf("profile-pprof-%d", time.Now().UnixNano()),
@@ -431,7 +556,7 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		"bytes":             gz.Len(),
 		"stacks":            len(capped),
 		"truncated_stacks":  len(lines) - len(capped),
-		"symbolization":     p.usersyms.symbolizationLabel(),
+		"symbolization":     p.symbolizationLabel(),
 		"build_ids":         buildIDs,
 		"build_id_quality":  buildIDQuality,
 		"build_id_reason":   buildIDReason,
@@ -440,7 +565,11 @@ func (p *Probe) emitPprof(sink StackSink, folded map[string]uint64, lines []stri
 		"debuginfo_quality": debuginfoQuality,
 		"debuginfo_reason":  debuginfoReason,
 		"pprof":             base64.StdEncoding.EncodeToString(gz.Bytes()),
-	})
+	}
+	for k, v := range p.userSymExtraFields() {
+		pprofFields[k] = v
+	}
+	_ = p.em.EmitSensorRecord("profile.pprof", pprofFields)
 }
 
 // Close 实现 probes.Probe（幂等）：关闭采样器（fd 卸载）。

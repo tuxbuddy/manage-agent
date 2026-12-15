@@ -15,6 +15,8 @@ import (
 // perf_event_header：{ __u32 type; __u16 misc; __u16 size; }（8 字节 LE）。
 // 本探针的 SampleType = IP|TID|CALLCHAIN|CPU，因此 sample 载荷布局：
 //   ip(8) pid(4) tid(4) nr(8) ips[nr](8*n) cpu(4) res(4)
+// pid 是进程 tgid（/proc/<pid>/maps 键，全机采样按它分组符号化），
+// tid 是线程 id（管理-agent#84 按 PERF_SAMPLE_PID/TID 分组）。
 // PERF_RECORD_LOST 载荷：id(8) lost(8)。
 
 // perfRecordHeader 解析记录头。
@@ -54,7 +56,7 @@ func parseSample(payload []byte) (Sample, error) {
 	off += 8
 	pid := bo.Uint32(payload[off : off+4])
 	off += 4
-	_ = bo.Uint32(payload[off : off+4]) // tid
+	tid := bo.Uint32(payload[off : off+4])
 	off += 4
 	nr := bo.Uint64(payload[off : off+8])
 	off += 8
@@ -70,7 +72,7 @@ func parseSample(payload []byte) (Sample, error) {
 		ips = append(ips, bo.Uint64(payload[off:off+8]))
 		off += 8
 	}
-	return Sample{PID: pid, IPs: ips}, nil
+	return Sample{PID: pid, TID: tid, IPs: ips}, nil
 }
 
 // parseLost 解析 PERF_RECORD_LOST 载荷，返回丢失数。
