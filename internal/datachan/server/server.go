@@ -277,9 +277,10 @@ func (s *Server) handleHandshake(conn net.Conn, body []byte) bool {
 		return false
 	}
 	resp.OK = true
-	if !s.writeHandshakeAck(conn, resp) {
-		return false
-	}
+	// 登记先于 ack：ack 是「协商已接受」的契约点，客户端读到 ack 即可能
+	// 依赖登记结果（清单上报/能力协商）。先登记后应答，观测顺序才成立
+	// （否则 CI 慢调度下，客户端读到 ack 时登记可能尚未落账——
+	// TestServer_SDKRegistrationsSorted 曾因此偶发 registrations=1）。
 	s.recordRegistration(sdk.Registration{
 		Plugin:            req.Plugin,
 		SDKVersion:        req.SDKVersion,
@@ -288,6 +289,11 @@ func (s *Server) handleHandshake(conn net.Conn, body []byte) bool {
 		Capabilities:      req.Capabilities,
 		At:                time.Now(),
 	})
+	if !s.writeHandshakeAck(conn, resp) {
+		return false
+	}
+	// ack 写失败仅说明插件没等到应答（可能放弃重连）；登记按插件名覆盖，
+	// 重连握手会刷新同名字段，幽灵登记不成立。
 	s.log.Info("plugin sdk handshake accepted",
 		"plugin", req.Plugin,
 		"sdk_version", req.SDKVersion,
