@@ -225,6 +225,7 @@ SYSINFO_COLLECTOR_DUMP=1 /opt/manage-agent/plugins/sysinfo_collector/sysinfo_col
 - [docs/deployment.md](./docs/deployment.md) — 离线安装、升级与运维手册
 - [docs/agent-v3.md](./docs/agent-v3.md#帧协议) — 帧协议与接入语义
 - [plugins/sample/README.md](./plugins/sample/README.md) - 插件开发指引
+- [plugins/kernel-monitor/README.md](./plugins/kernel-monitor/README.md) - kernel-monitor 采集开关表（#82 容器归属 / #85 网络设备深度补面）
 
 ## HTTP 控制面模式新增能力（2026-12-06）
 

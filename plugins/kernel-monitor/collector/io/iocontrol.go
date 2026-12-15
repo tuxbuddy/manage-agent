@@ -197,7 +197,7 @@ func ParseIOStat(content string) map[string]map[string]float64 {
 // ParseIOMax 解析 io.max：`MAJ:MIN rbps=max wbps=... ...` 行。
 // "max" 表示不限速：内核原样给出，我们如实记为 0（无限速）？——不：
 // 原文语义是「无限制」，记 0 会与「限速为 0」混淆，故跳过该键
-//（限速面只报**实际限速值**，max = 未限速 = 该指标缺席）。
+// （限速面只报**实际限速值**，max = 未限速 = 该指标缺席）。
 func ParseIOMax(content string) map[string]map[string]float64 {
 	allowed := map[string]bool{}
 	for _, k := range MaxFields {

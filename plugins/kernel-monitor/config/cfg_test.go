@@ -25,7 +25,7 @@ func TestBuildFilter_DefaultWhitelistAnchored(t *testing.T) {
 }
 
 // TestBuildFilter_ConfigOverridesDefaults 配置 included 覆盖默认白名单
-//（全集显式开），excluded 叠加且优先。
+// （全集显式开），excluded 叠加且优先。
 func TestBuildFilter_ConfigOverridesDefaults(t *testing.T) {
 	cfg := &AppConfig{}
 	cfg.Filters = map[string]matcher.FilterSpec{
@@ -69,5 +69,44 @@ func TestNewAppConfig_Defaults(t *testing.T) {
 	}
 	if cfg.IO.TopK != DefaultIOTopK || cfg.IO.MaxGroups != DefaultIOMaxGroups {
 		t.Errorf("io defaults wrong: %+v", cfg.IO)
+	}
+}
+
+// TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
+// false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
+// interval=10，默认关保持未注册。
+func TestNewAppConfig_ContainerAttributionAndNetExtDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\ncontainer_attribution:\n  enabled: false\nnet:\n  conntrack:\n    enabled: false\n    interval: 10\n  qdisc:\n    enabled: true\n  hw_drop:\n    enabled: true\n    interval: 5\n  rdma_link:\n    enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.ContainerAttribution.Enabled {
+		t.Error("container_attribution.enabled must default false")
+	}
+	if cfg.ContainerAttribution.TopK != DefaultContainerTopK ||
+		cfg.ContainerAttribution.MaxGroups != DefaultContainerMaxGroups ||
+		cfg.ContainerAttribution.MaxDepth != DefaultContainerMaxDepth {
+		t.Errorf("container attribution defaults wrong: %+v", cfg.ContainerAttribution)
+	}
+	if cfg.Net.Conntrack.Enabled {
+		t.Error("net.conntrack.enabled must stay false")
+	}
+	// 默认关的 conntrack 保留显式 interval，不被改写。
+	if cfg.Net.Conntrack.Interval != 10 {
+		t.Errorf("disabled conntrack interval = %d, want 10", cfg.Net.Conntrack.Interval)
+	}
+	if !cfg.Net.Qdisc.Enabled || cfg.Net.Qdisc.Interval != DefaultNetExtInterval {
+		t.Errorf("qdisc enabled default interval wrong: %+v", cfg.Net.Qdisc)
+	}
+	if cfg.Net.HwDrop.Interval != 5 {
+		t.Errorf("hw_drop explicit interval = %d, want 5", cfg.Net.HwDrop.Interval)
+	}
+	if !cfg.Net.RdmaLink.Enabled || cfg.Net.RdmaLink.Interval != DefaultNetExtInterval {
+		t.Errorf("rdma_link enabled default interval wrong: %+v", cfg.Net.RdmaLink)
 	}
 }

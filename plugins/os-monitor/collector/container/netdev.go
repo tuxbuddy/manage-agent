@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk/containerattr"
 )
 
 // netCounters 是 /proc/<pid>/net/dev 单接口的四个观测列（rx/tx 的
@@ -64,48 +66,9 @@ const maxProcDepth = 3
 
 // firstPID 在 cgroup 目录（含子目录，有界）里找一个存活进程的 pid，
 // 供读取其 netns 的 /proc/<pid>/net/dev；找不到返回 ok=false（该容器
-// 本轮不出网络行，绝不猜 netns）。
+// 本轮不出网络行，绝不猜 netns）。实现复用 sdk/containerattr。
 func firstPID(dir string) (int, bool) {
-	type node struct {
-		abs   string
-		depth int
-	}
-	queue := []node{{abs: dir, depth: 0}}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		for _, name := range []string{"cgroup.procs", "tasks"} {
-			raw, err := os.ReadFile(filepath.Join(n.abs, name))
-			if err != nil {
-				continue
-			}
-			for _, line := range strings.Split(string(raw), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				if pid, err := strconv.Atoi(line); err == nil && pid > 0 {
-					return pid, true
-				}
-			}
-		}
-		if n.depth >= maxProcDepth {
-			continue
-		}
-		entries, err := os.ReadDir(n.abs)
-		if err != nil {
-			continue
-		}
-		for _, de := range entries {
-			if de.IsDir() {
-				queue = append(queue, node{
-					abs:   filepath.Join(n.abs, de.Name()),
-					depth: n.depth + 1,
-				})
-			}
-		}
-	}
-	return 0, false
+	return containerattr.FirstPID(dir, maxProcDepth)
 }
 
 // readNetDev 读取指定 pid 所属 netns 的接口计数（ProcRoot 可注入，

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/attrib"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/utils"
@@ -39,12 +40,17 @@ var DefaultNetstatFields = func() []string {
 }()
 
 // NetstatTask 是 /proc/net/netstat 采集任务（Tcp_/TcpExt_ 异常信号，#70）。
+// #82 起 container_attribution.enabled=true 时按容器 netns
+// （/proc/<pid>/net/netstat）增容器行，宿主行不变。
 type NetstatTask struct {
 	task.BaseTask
 	cfg    *config.AppConfig
 	filter *matcher.Filter
-	// procPath 测试可覆写为夹具文件。
-	procPath string
+	// ProcPath 测试可覆写为夹具文件。
+	ProcPath string
+	// ContainerBase / ProcRoot 测试可覆写为夹具树；默认 /sys/fs/cgroup、/proc。
+	ContainerBase string
+	ProcRoot      string
 }
 
 // NewNetstatTask 创建 /proc/net/netstat 采集任务。
@@ -54,15 +60,17 @@ func NewNetstatTask(cfg *config.AppConfig) *NetstatTask {
 			Name:     "netstat",
 			Interval: cfg.Net.Netstat.Interval,
 		},
-		cfg:      cfg,
-		filter:   cfg.BuildFilter("netstat", DefaultNetstatFields),
-		procPath: "/proc/net/netstat",
+		cfg:           cfg,
+		filter:        cfg.BuildFilter("netstat", DefaultNetstatFields),
+		ProcPath:      "/proc/net/netstat",
+		ContainerBase: "/sys/fs/cgroup",
+		ProcRoot:      "/proc",
 	}
 }
 
 // DoCollect 读取 /proc/net/netstat 并按过滤器产出指标。
 func (t *NetstatTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
-	content, err := utils.ReadFile(t.procPath)
+	content, err := utils.ReadFile(t.ProcPath)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +78,44 @@ func (t *NetstatTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.ToMetrics(sections, uint64(ts.UnixNano())), nil
+	tsNs := uint64(ts.UnixNano())
+	out := t.ToMetrics(sections, tsNs)
+	// 容器行（#82）：逐容器 netns 的 /proc/<pid>/net/netstat；开关默认关零读文件。
+	for _, e := range attrib.Scan(t.cfg, t.ContainerBase) {
+		raw, ok := attrib.NetnsFile(t.ProcRoot, e, "netstat")
+		if !ok {
+			continue
+		}
+		cs, err := ParseNetstat(raw)
+		if err != nil {
+			continue
+		}
+		out = append(out, t.toContainerMetrics(cs, attrib.Tags(e.Attr), tsNs)...)
+	}
+	return out, nil
+}
+
+// toContainerMetrics 把容器 netns 的 netstat 段转成
+// kernel_monitor.container.netstat.<section>.<snake>（过滤键同宿主行为
+// 原始字段名）。
+func (t *NetstatTask) toContainerMetrics(sections map[string]map[string]float64, tags map[string]string, tsNs uint64) []*agent.Metric {
+	var out []*agent.Metric
+	for section, fields := range sections {
+		sec := sectionSuffix(section)
+		for name, v := range fields {
+			if !t.filter.Allow(name) {
+				continue
+			}
+			val := v
+			out = append(out, &agent.Metric{
+				Name:     "kernel_monitor.container.netstat." + sec + "." + SnakeCase(name),
+				NumValue: &val,
+				TsNs:     tsNs,
+				Tags:     tags,
+			})
+		}
+	}
+	return out
 }
 
 // ParseNetstat 解析 /proc/net/netstat 文本为 section → (原始字段名 → 值)。

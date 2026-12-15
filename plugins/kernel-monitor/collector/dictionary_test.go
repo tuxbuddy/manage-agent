@@ -188,6 +188,186 @@ func emittedNames(t *testing.T) map[string]bool {
 	}
 	add(ioMetrics)
 
+	// 容器归属行（#82）：夹具 cgroup v2 树 + fixture proc 树显式开启
+	// container_attribution.enabled（默认关采集器与字典行仍须同批维护）。
+	containerCfg := &config.AppConfig{}
+	containerCfg.ContainerAttribution.Enabled = true
+	containerCfg.ContainerAttribution.TopK = 16
+	containerCfg.ContainerAttribution.MaxGroups = 512
+	containerCfg.ContainerAttribution.MaxDepth = 8
+	containerCfg.Pressure.Enabled = true
+	containerCfg.Pressure.Interval = 10
+	baseDir := t.TempDir()
+	procRoot := t.TempDir()
+	writeC := func(path, content string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writeC(filepath.Join(baseDir, "cgroup.controllers"), "cpu memory io pids\n")
+	const podUID = "632ae3d4_d7f5_4fb0_8a4f_ded92e4b3a71"
+	const containerID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cdir := filepath.Join(baseDir, "kubepods.slice",
+		"kubepods-burstable-pod"+podUID+".slice",
+		"cri-containerd-"+containerID+".scope")
+	cEvLines := make([]string, 0, len(kernel.DefaultMemoryEvents))
+	for i, ev := range kernel.DefaultMemoryEvents {
+		cEvLines = append(cEvLines, fmt.Sprintf("%s %d", ev, i+1))
+	}
+	writeC(filepath.Join(cdir, "memory.events"), strings.Join(cEvLines, "\n")+"\n")
+	var statLines []string
+	for i, m := range kernel.ContainerVmstatMappings {
+		statLines = append(statLines, fmt.Sprintf("%s %d", m.StatKeys[0], (i+1)*1024))
+	}
+	writeC(filepath.Join(cdir, "memory.stat"), strings.Join(statLines, "\n")+"\n")
+	writeC(filepath.Join(cdir, "cpu.pressure"), "some avg10=0.10 avg300=1.50 avg_total=1230000.00\n")
+	writeC(filepath.Join(cdir, "memory.pressure"), "some avg10=0.00 avg300=2.25 avg_total=987654.00\nfull avg10=0.00 avg300=0.75 avg_total=111111.00\n")
+	writeC(filepath.Join(cdir, "io.pressure"), "some avg10=3.40 avg300=0.20 avg_total=555555.00\nfull avg10=1.10 avg300=0.05 avg_total=22222.00\n")
+	const pid = 4321
+	writeC(filepath.Join(cdir, "cgroup.procs"), fmt.Sprintf("%d\n", pid))
+	// 容器 netns fixture：覆盖全部默认白名单字段（netstat/sockstat/tcp_memory）。
+	var cNsLines []string
+	for section, fields := range net.DefaultNetstatSections {
+		cNsLines = append(cNsLines, section+": "+strings.Join(fields, " "))
+		vals := make([]string, len(fields))
+		for i := range vals {
+			vals[i] = fmt.Sprintf("%d", i+1)
+		}
+		cNsLines = append(cNsLines, section+": "+strings.Join(vals, " "))
+	}
+	writeC(filepath.Join(procRoot, fmt.Sprintf("%d", pid), "net", "netstat"),
+		strings.Join(cNsLines, "\n")+"\n")
+	cByProto := map[string][]string{}
+	for _, key := range net.DefaultSockstatFields {
+		parts := strings.SplitN(key, ".", 2)
+		cByProto[parts[0]] = append(cByProto[parts[0]], parts[1])
+	}
+	var cSsLines []string
+	for proto, fields := range cByProto {
+		toks := make([]string, 0, len(fields)*2)
+		for i, f := range fields {
+			toks = append(toks, f, fmt.Sprintf("%d", i+1))
+		}
+		cSsLines = append(cSsLines, strings.ToUpper(proto)+": "+strings.Join(toks, " "))
+	}
+	ssText := strings.Join(cSsLines, "\n") + "\n"
+	writeC(filepath.Join(procRoot, fmt.Sprintf("%d", pid), "net", "sockstat"), ssText)
+
+	hostDir := t.TempDir()
+	writeC(filepath.Join(hostDir, "vmstat"), strings.Join(vmLines, "\n")+"\n")
+	writeC(filepath.Join(hostDir, "memory.events"), strings.Join(cEvLines, "\n")+"\n")
+	writeC(filepath.Join(hostDir, "netstat"), strings.Join(cNsLines, "\n")+"\n")
+	writeC(filepath.Join(hostDir, "sockstat"), ssText)
+	writeC(filepath.Join(hostDir, "tcp_mem"), "100 200 300\n")
+
+	metTask := kernel.NewMemoryEventsTask(containerCfg)
+	metTask.EventsPath = filepath.Join(hostDir, "memory.events")
+	metTask.ContainerBase = baseDir
+	mv := func(ms []*agent.Metric, err error) {
+		if err != nil {
+			t.Fatalf("container fixture collect: %v", err)
+		}
+		add(ms)
+	}
+	mv(metTask.DoCollect(time.Unix(1700000000, 0)))
+
+	vmTask := kernel.NewVmstatTask(containerCfg)
+	vmTask.ProcPath = filepath.Join(hostDir, "vmstat")
+	vmTask.ContainerBase = baseDir
+	mv(vmTask.DoCollect(time.Unix(1700000000, 0)))
+
+	nsTask := net.NewNetstatTask(containerCfg)
+	nsTask.ProcPath = filepath.Join(hostDir, "netstat")
+	nsTask.ContainerBase = baseDir
+	nsTask.ProcRoot = procRoot
+	mv(nsTask.DoCollect(time.Unix(1700000000, 0)))
+
+	ssTask := net.NewSockstatTask(containerCfg)
+	ssTask.ProcPath = filepath.Join(hostDir, "sockstat")
+	ssTask.ContainerBase = baseDir
+	ssTask.ProcRoot = procRoot
+	mv(ssTask.DoCollect(time.Unix(1700000000, 0)))
+
+	tcpTask := net.NewTcpMemoryTask(containerCfg)
+	tcpTask.SockstatPath = filepath.Join(hostDir, "sockstat")
+	tcpTask.TcpMemPath = filepath.Join(hostDir, "tcp_mem")
+	tcpTask.ContainerBase = baseDir
+	tcpTask.ProcRoot = procRoot
+	mv(tcpTask.DoCollect(time.Unix(1700000000, 0)))
+
+	psiContainerTask := kernel.NewPressureTask(containerCfg)
+	psiContainerTask.PressureDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(psiContainerTask.PressureDir, "cpu"),
+		[]byte("some avg10=0.10 avg300=1.50 avg_total=1230000.00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(psiContainerTask.PressureDir, "memory"),
+		[]byte("some avg10=0.00 avg300=2.25 avg_total=987654.00\nfull avg10=0.00 avg300=0.75 avg_total=111111.00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(psiContainerTask.PressureDir, "io"),
+		[]byte("some avg10=3.40 avg300=0.20 avg_total=555555.00\nfull avg10=1.10 avg300=0.05 avg_total=22222.00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	psiContainerTask.ContainerBase = baseDir
+	mv(psiContainerTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// 网络设备深度补面（#85）：conntrack/qdisc/netdev_hw/rdma_link 四个
+	// 默认关 collector 的夹具全集（开关默认关，字典行仍须同批维护）。
+	netExtCfg := &config.AppConfig{}
+	netExtCfg.Net.Conntrack.Enabled = true
+	netExtCfg.Net.Conntrack.Interval = 10
+	netExtCfg.Net.Qdisc.Enabled = true
+	netExtCfg.Net.Qdisc.Interval = 10
+	netExtCfg.Net.HwDrop.Enabled = true
+	netExtCfg.Net.HwDrop.Interval = 10
+	netExtCfg.Net.RdmaLink.Enabled = true
+	netExtCfg.Net.RdmaLink.Interval = 10
+
+	conntrackDir := t.TempDir()
+	writeC(filepath.Join(conntrackDir, "nf_conntrack_count"), "42\n")
+	writeC(filepath.Join(conntrackDir, "nf_conntrack_max"), "65536\n")
+	ctTask := net.NewConntrackTask(netExtCfg)
+	ctTask.SysctlDir = conntrackDir
+	mv(ctTask.DoCollect(time.Unix(1700000000, 0)))
+
+	qTask := net.NewQdiscTask(netExtCfg)
+	qTask.Read = func() ([]net.QdiscStats, error) {
+		return []net.QdiscStats{{
+			Netdev: "eth0", Kind: "fq_codel", Parent: ^uint32(0),
+			Bytes: 1000, Packets: 20, Drops: 3, Requeues: 4,
+			Overlimits: 5, QueueLength: 6, BacklogBytes: 7,
+		}}, nil
+	}
+	mv(qTask.DoCollect(time.Unix(1700000000, 0)))
+
+	hwDir := t.TempDir()
+	hwEth := filepath.Join(hwDir, "eth0")
+	writeC(filepath.Join(hwEth, "statistics", "rx_missed_errors"), "7\n")
+	writeC(filepath.Join(hwEth, "statistics", "rx_dropped"), "11\n")
+	writeC(filepath.Join(hwEth, "device", ".keep"), "")
+	if err := os.Symlink("/sys/bus/pci/drivers/mlx5_core", filepath.Join(hwEth, "device", "driver")); err != nil {
+		t.Fatalf("symlink driver: %v", err)
+	}
+	hwTask := net.NewHwDropTask(netExtCfg)
+	hwTask.SysClassNet = hwDir
+	mv(hwTask.DoCollect(time.Unix(1700000000, 0)))
+
+	rdmaDir := t.TempDir()
+	rdmaDev := filepath.Join(rdmaDir, "mlx5_0")
+	writeC(filepath.Join(rdmaDev, "node_guid"), "0x248a070300abcd\n")
+	writeC(filepath.Join(rdmaDev, "index"), "0\n")
+	for i, counter := range net.RdmaLinkStandardCounters {
+		writeC(filepath.Join(rdmaDev, "ports", "1", "counters", counter),
+			fmt.Sprintf("%d\n", i+1))
+	}
+	rdmaTask := net.NewRdmaLinkTask(netExtCfg)
+	rdmaTask.SysClassInfiniband = rdmaDir
+	mv(rdmaTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// pressure（#79）：夹具目录覆盖 some/full 全行。开关语义不改变字典
 	// 覆盖判据——白名单全集在 enabled=true 时产出，夹具显式开启收集产出
 	//（默认关的采集器，字典行与白名单仍须同批维护，与本采集器其余成员同纪律）。
@@ -219,7 +399,7 @@ func emittedNames(t *testing.T) map[string]bool {
 }
 
 // TestDictionaryCoversEmittedMetrics 是 kernel-monitor 指标字典的漂移门
-//（manage-agent#76/#70/#72）：
+// （manage-agent#76/#70/#72）：
 //
 //   - 正向：夹具跑出的每个指标名必须在 docs/metrics-help.csv 有字典行；
 //   - 反向：kernel_monitor 分组的每行字典必须能被默认配置产出

@@ -1,0 +1,60 @@
+# kernel-monitor 插件（内核压力与网络深度采集面）
+
+纯 procfs / cgroupfs / sysfs / rtnetlink 只读采集（零 eBPF），推送到 manage-agent
+指标管道。配置见 `app.conf.yml`，指标字典见仓库 `docs/metrics-help.csv`
+（`group_name=kernel_monitor`，测试双向对账）。
+
+## 采集开关表
+
+| 配置节 | 开关 / 间隔 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `kernel.vmstat` | `interval` | `10` | `/proc/vmstat` 默认白名单 25 字段 |
+| `kernel.buddyinfo` | `interval` | `30` | `/proc/buddyinfo` 空闲块 |
+| `kernel.memory_events` | `interval` | `30` | 根 cgroup `memory.events`（宿主行） |
+| `net.sockstat` | `interval` | `10` | `/proc/net/sockstat` |
+| `net.netstat` | `interval` | `30` | `/proc/net/netstat` Tcp/TcpExt |
+| `net.tcp_memory` | `interval` | `10` | sockstat TCP mem × `tcp_mem` 高水位 |
+| `io` | `interval` / `top_k` / `max_groups` | `30` / `16` / `512` | cgroup io.max / io.stat / io.cost（#72） |
+| `pressure` | `enabled` + `interval` | `false` / `10` | PSI `some/full`（#79，+15 序列/节点；默认关） |
+| `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
+| `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
+| `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
+| `net.hw_drop` | `enabled` + `interval` | `false` / `10` | 网卡硬件丢包（#85，默认关） |
+| `net.rdma_link` | `enabled` + `interval` | `false` / `10` | RDMA 逐端口计数（#85，默认关） |
+
+默认关项的纪律：未开启不注册任务、**零读文件、零序列**；开启后接口缺失
+（sysctl/sysfs/rtnetlink 不可用）返回结构化 `unsupported` 错误进采集器自观测
+（`kernel_monitor.collector.success=0` + `error` 文本），不伪造 0，也不影响其他
+采集器与宿主行。
+
+## #82 容器归属（容器行）
+
+- `container_attribution.enabled=true` 时，`memory_events` / `vmstat` /
+  `netstat` / `sockstat` / `tcp_memory` 在宿主行之外增容器行（指标名插
+  `container` 段，如 `kernel_monitor.container.memory_events.oom_kill`）；
+  `pressure.enabled=true` 时 `pressure` 同批输出容器 PSI 行。
+- 标签逐字对齐 os-monitor #69 共享归属引擎（`plugins/sdk/containerattr`）：
+  `container_id`，可归属时附 `pod_uid` / `container_qos` / `container_runtime`；
+  `container_name/hostname/namespace` 需 CRI 元数据，cgroup 路径不伪造。
+- 数据源：`memory.events` / `*.pressure` 取容器 cgroup v2 目录（v1 缺席不伪造）；
+  `vmstat` 取容器 `memory.stat` 白名单映射（缺字段缺席）；网络三面取逐容器
+  netns `/proc/<pid>/net/{netstat,sockstat}`；容器退出/发现失败只停容器行，
+  宿主行照常。每 collector 最多 `top_k` 个容器（按 cgroup 相对路径稳定排序）。
+- 容器 `tcp_memory` 的 `limit_pages`/`usage_percent` 沿用宿主 `tcp_mem` 高水位
+  作参考（进程外无法读取 per-netns sysctl），help 已写明。
+
+## #85 网络设备深度补面
+
+- `net.conntrack`：`kernel_monitor.conntrack.entry_count|entry_max`（只导出原值，
+  饱和度交给 PromQL；`nf_conntrack_count|max` 缺失 → unsupported）。
+- `net.qdisc`：根 qdisc（`parent == TC_H_ROOT`，跳过 `noqueue`）的
+  `bytes_total/packets_total/drops_total/requeues_total/overlimits_total/
+  current_queue_length/backlog`，标签 `device/kind`。Linux 无 qdisc 统计
+  sysfs，数据源为 rtnetlink `RTM_GETQDISC` dump（与 `tc` 同源，无 iproute2
+  依赖）；非 Linux 显式 unsupported。
+- `net.hw_drop`：`kernel_monitor.netdev_hw.rx_dropped_total`，标签 `device/
+  driver`（仅带 `device/driver` 的真实网卡，跳过 lo 与 veth 等虚拟接口）。
+  `rx_missed_errors` > 0 优先，否则回退 `rx_dropped` 作为近似口径（无 eBPF
+  无法剥离软件丢包分量，可能高估；help 已写明）。
+- `net.rdma_link`：`kernel_monitor.rdma_link.<counter>`（`counters/` 原名透传），
+  标签 `device/nodeguid/index/num_ports/port`；无 RDMA 设备/可读计数 → unsupported。

@@ -9,6 +9,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/os-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-agent/plugins/sdk/containerattr"
 )
 
 // 容器指标名字典（manage-agent#69：命名对齐华佗「容器指标插 container_
@@ -149,18 +150,9 @@ func fptr(v float64) *float64 { return &v }
 
 // tagsOf 把归属转成指标标签（缺席字段省略，不猜；容器标签命名对齐
 // 华佗 6 标签中 cgroup 可诚实提供的子集 + eBPF 事件面的 pod_uid）。
+// 实现在 plugins/sdk/containerattr（#82 起与 kernel-monitor 共用）。
 func tagsOf(a Attribution) map[string]string {
-	tags := map[string]string{"container_id": a.ContainerID}
-	if a.PodUID != "" {
-		tags["pod_uid"] = a.PodUID
-	}
-	if a.QoS != "" {
-		tags["container_qos"] = a.QoS
-	}
-	if a.Runtime != "" {
-		tags["container_runtime"] = a.Runtime
-	}
-	return tags
+	return containerattr.TagsOf(a)
 }
 
 // DoCollect 采集一轮容器维度指标。

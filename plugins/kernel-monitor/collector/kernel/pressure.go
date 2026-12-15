@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/attrib"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/utils"
@@ -42,8 +43,12 @@ type PressureTask struct {
 	task.BaseTask
 	cfg    *config.AppConfig
 	filter *matcher.Filter
-	// pressureDir 测试可覆写为夹具目录。
+	// PressureDir 测试可覆写为夹具目录。
 	PressureDir string
+	// ContainerBase 是 cgroup 挂载根（测试可覆写；默认 /sys/fs/cgroup）。
+	// #82 容器 PSI 行：仅 container_attribution.enabled=true（且 pressure
+	// 已开启注册本任务）时读逐容器 cgroup v2 *.pressure。
+	ContainerBase string
 }
 
 // NewPressureTask 创建 PSI 采集任务（调用方保证 enabled）。
@@ -53,9 +58,10 @@ func NewPressureTask(cfg *config.AppConfig) *PressureTask {
 			Name:     "pressure",
 			Interval: cfg.Pressure.Interval,
 		},
-		cfg:         cfg,
-		filter:      cfg.BuildFilter("pressure", DefaultPressure),
-		PressureDir: "/proc/pressure",
+		cfg:           cfg,
+		filter:        cfg.BuildFilter("pressure", DefaultPressure),
+		PressureDir:   "/proc/pressure",
+		ContainerBase: "/sys/fs/cgroup",
 	}
 }
 
@@ -78,12 +84,35 @@ func (t *PressureTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 		return nil, fmt.Errorf("psi unsupported: all of %v unreadable: %v",
 			pressureResources, missing)
 	}
+	// 容器行（#82 D3）：仅 cgroup v2（*.pressure 在容器 cgroup 目录）；
+	// 开关默认关 → attrib.Scan 返回 nil，零读文件。
+	for _, e := range attrib.Scan(t.cfg, t.ContainerBase) {
+		dir := attrib.V2Dir(e)
+		if dir == "" {
+			continue
+		}
+		tags := attrib.Tags(e.Attr)
+		for _, res := range pressureResources {
+			raw, err := utils.ReadFile(filepath.Join(dir, res+".pressure"))
+			if err != nil {
+				continue // 单资源缺失：该容器该资源行缺席，不伪造
+			}
+			out = append(out, t.parseResourceWithPrefix("kernel_monitor.container.pressure.", res, raw, tsNs, tags)...)
+		}
+	}
 	return out, nil
 }
 
 // parseResource 解析单个 PSI 文件（行形态 `some avg10=0.00 avg300=0.00 avg_total=0.00`，
 // cpu 只有 some 行）。指标名 kernel_monitor.pressure.<resource>.<type>.<window>。
 func (t *PressureTask) parseResource(res, content string, tsNs uint64) []*agent.Metric {
+	return t.parseResourceWithPrefix("kernel_monitor.pressure.", res, content, tsNs, nil)
+}
+
+// parseResourceWithPrefix 解析单个 PSI 文件并按 prefix 产出指标（宿主行
+// prefix=kernel_monitor.pressure.、无标签；容器行 prefix 带 container.、
+// 带容器归属标签）。过滤键恒为 <resource>.<type>.<window>。
+func (t *PressureTask) parseResourceWithPrefix(prefix, res, content string, tsNs uint64, tags map[string]string) []*agent.Metric {
 	var out []*agent.Metric
 	for _, line := range strings.Split(content, "\n") {
 		fields := strings.Fields(line)
@@ -96,15 +125,15 @@ func (t *PressureTask) parseResource(res, content string, tsNs uint64) []*agent.
 			if !ok {
 				continue
 			}
-			name := "kernel_monitor.pressure." + res + "." + typ + "." + key
-			if !t.filter.Allow(name[len("kernel_monitor.pressure."):]) {
+			if !t.filter.Allow(res + "." + typ + "." + key) {
 				continue
 			}
 			v := val
 			out = append(out, &agent.Metric{
-				Name:     name,
+				Name:     prefix + res + "." + typ + "." + key,
 				NumValue: &v,
 				TsNs:     tsNs,
+				Tags:     tags,
 			})
 		}
 	}

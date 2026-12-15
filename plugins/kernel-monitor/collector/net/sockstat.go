@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/attrib"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/task"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/config"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/utils"
@@ -25,12 +26,17 @@ var DefaultSockstatFields = []string{
 }
 
 // SockstatTask 是 /proc/net/sockstat 采集任务（#70）。
+// #82 起 container_attribution.enabled=true 时按容器 netns
+// （/proc/<pid>/net/sockstat）增容器行，宿主行不变。
 type SockstatTask struct {
 	task.BaseTask
 	cfg    *config.AppConfig
 	filter *matcher.Filter
-	// procPath 测试可覆写为夹具文件。
-	procPath string
+	// ProcPath 测试可覆写为夹具文件。
+	ProcPath string
+	// ContainerBase / ProcRoot 测试可覆写为夹具树；默认 /sys/fs/cgroup、/proc。
+	ContainerBase string
+	ProcRoot      string
 }
 
 // NewSockstatTask 创建 /proc/net/sockstat 采集任务。
@@ -40,15 +46,17 @@ func NewSockstatTask(cfg *config.AppConfig) *SockstatTask {
 			Name:     "sockstat",
 			Interval: cfg.Net.Sockstat.Interval,
 		},
-		cfg:      cfg,
-		filter:   cfg.BuildFilter("sockstat", DefaultSockstatFields),
-		procPath: "/proc/net/sockstat",
+		cfg:           cfg,
+		filter:        cfg.BuildFilter("sockstat", DefaultSockstatFields),
+		ProcPath:      "/proc/net/sockstat",
+		ContainerBase: "/sys/fs/cgroup",
+		ProcRoot:      "/proc",
 	}
 }
 
 // DoCollect 读取 /proc/net/sockstat 并按过滤器产出指标。
 func (t *SockstatTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
-	content, err := utils.ReadFile(t.procPath)
+	content, err := utils.ReadFile(t.ProcPath)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +64,40 @@ func (t *SockstatTask) DoCollect(ts time.Time) ([]*agent.Metric, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.ToMetrics(pairs, uint64(ts.UnixNano())), nil
+	tsNs := uint64(ts.UnixNano())
+	out := t.ToMetrics(pairs, tsNs)
+	// 容器行（#82）：逐容器 netns 的 /proc/<pid>/net/sockstat；开关默认关零读文件。
+	for _, e := range attrib.Scan(t.cfg, t.ContainerBase) {
+		raw, ok := attrib.NetnsFile(t.ProcRoot, e, "sockstat")
+		if !ok {
+			continue
+		}
+		cp, err := ParseSockstat(raw)
+		if err != nil {
+			continue
+		}
+		out = append(out, t.toContainerMetrics(cp, attrib.Tags(e.Attr), tsNs)...)
+	}
+	return out, nil
+}
+
+// toContainerMetrics 把容器 netns 的 sockstat 键转成
+// kernel_monitor.container.sockstat.<proto>.<field>（过滤键同宿主行）。
+func (t *SockstatTask) toContainerMetrics(pairs map[string]float64, tags map[string]string, tsNs uint64) []*agent.Metric {
+	var out []*agent.Metric
+	for key, v := range pairs {
+		if !t.filter.Allow(key) {
+			continue
+		}
+		val := v
+		out = append(out, &agent.Metric{
+			Name:     "kernel_monitor.container.sockstat." + key,
+			NumValue: &val,
+			TsNs:     tsNs,
+			Tags:     tags,
+		})
+	}
+	return out
 }
 
 // ParseSockstat 解析 /proc/net/sockstat 文本为 "<proto>.<field>" → 值。

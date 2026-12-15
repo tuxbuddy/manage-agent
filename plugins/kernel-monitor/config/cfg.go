@@ -13,8 +13,8 @@ import (
 //
 // 各采集器 interval <= 0 表示关闭；缺省值在 NewAppConfig 里补齐。
 // filters 是逐采集器的字段 include/exclude 正则过滤（#76）：key 为采集器名
-//（vmstat/memory_events/sockstat/netstat），匹配的是**源文件里的字段名**
-//（如 vmstat 的 nr_free_pages、netstat 的 ActiveOpens、sockstat 的 tcp.mem）。
+// （vmstat/memory_events/sockstat/netstat），匹配的是**源文件里的字段名**
+// （如 vmstat 的 nr_free_pages、netstat 的 ActiveOpens、sockstat 的 tcp.mem）。
 type AppConfig struct {
 	App struct {
 		TickInterval int    `yaml:"tick_interval"` // 采集间隔（秒）
@@ -46,6 +46,25 @@ type AppConfig struct {
 		TcpMemory struct {
 			Interval int `yaml:"interval"` // TCP 内存水位采集间隔（秒）
 		} `yaml:"tcp_memory"`
+
+		// 以下四个网络设备深度补面（#85）各自独立 enabled 开关，默认 false：
+		// 未开启不注册任务、零读文件、零序列；开启后按节点角色显式打开。
+		Conntrack struct {
+			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+			Interval int  `yaml:"interval"` // 采集间隔（秒）
+		} `yaml:"conntrack"`
+		Qdisc struct {
+			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+			Interval int  `yaml:"interval"` // 采集间隔（秒）
+		} `yaml:"qdisc"`
+		HwDrop struct {
+			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+			Interval int  `yaml:"interval"` // 采集间隔（秒）
+		} `yaml:"hw_drop"`
+		RdmaLink struct {
+			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+			Interval int  `yaml:"interval"` // 采集间隔（秒）
+		} `yaml:"rdma_link"`
 	} `yaml:"net"`
 
 	// IO cgroup io 控制面（#72：io.max 限速参数 / io.stat 计数 / io.cost 成本信号）。
@@ -68,6 +87,17 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"pressure"`
 
+	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
+	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
+	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
+	// collector 增容器行（序列增量 = 容器数 × 字段数，运维按节点角色决策）。
+	ContainerAttribution struct {
+		Enabled   bool `yaml:"enabled"`    // 默认 false；显式开启
+		TopK      int  `yaml:"top_k"`      // 逐 collector 容器行上限（0 → 默认 16）
+		MaxGroups int  `yaml:"max_groups"` // 单轮扫描 cgroup 目录上限（0 → 默认 512）
+		MaxDepth  int  `yaml:"max_depth"`  // 扫描深度上限（0 → 默认 8）
+	} `yaml:"container_attribution"`
+
 	// Filters 逐采集器字段过滤（#76），缺省不过滤（各采集器自带默认白名单
 	// 的见各自 New 构造函数：配置 included 覆盖默认白名单，excluded 叠加）。
 	Filters map[string]matcher.FilterSpec `yaml:"filters"`
@@ -83,6 +113,16 @@ const (
 	// DefaultPressureInterval 是 PSI 开启时的缺省采集间隔（#79）：
 	// 仅在 pressure.enabled=true 且未配置 interval 时生效。
 	DefaultPressureInterval = 10
+
+	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
+	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
+	// interval 时生效。
+	DefaultNetExtInterval = 10
+
+	// 容器归属（#82）基数硬上限缺省值，对齐 #69 归属引擎。
+	DefaultContainerTopK      = 16
+	DefaultContainerMaxGroups = 512
+	DefaultContainerMaxDepth  = 8
 )
 
 // NewAppConfig 从配置文件创建配置对象并补齐缺省值。
@@ -111,6 +151,27 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Pressure.Enabled && cfg.Pressure.Interval <= 0 {
 		cfg.Pressure.Interval = DefaultPressureInterval
+	}
+	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
+		cfg.Net.Conntrack.Interval = DefaultNetExtInterval
+	}
+	if cfg.Net.Qdisc.Enabled && cfg.Net.Qdisc.Interval <= 0 {
+		cfg.Net.Qdisc.Interval = DefaultNetExtInterval
+	}
+	if cfg.Net.HwDrop.Enabled && cfg.Net.HwDrop.Interval <= 0 {
+		cfg.Net.HwDrop.Interval = DefaultNetExtInterval
+	}
+	if cfg.Net.RdmaLink.Enabled && cfg.Net.RdmaLink.Interval <= 0 {
+		cfg.Net.RdmaLink.Interval = DefaultNetExtInterval
+	}
+	if cfg.ContainerAttribution.TopK <= 0 {
+		cfg.ContainerAttribution.TopK = DefaultContainerTopK
+	}
+	if cfg.ContainerAttribution.MaxGroups <= 0 {
+		cfg.ContainerAttribution.MaxGroups = DefaultContainerMaxGroups
+	}
+	if cfg.ContainerAttribution.MaxDepth <= 0 {
+		cfg.ContainerAttribution.MaxDepth = DefaultContainerMaxDepth
 	}
 	return &cfg, nil
 }

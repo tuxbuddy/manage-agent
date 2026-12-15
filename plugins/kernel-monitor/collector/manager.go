@@ -57,6 +57,21 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, net.NewTcpMemoryTask(cfg))
 	}
 
+	// 网络设备深度补面（#85）：四个 collector 各自独立 enabled 开关默认关，
+	// enabled 且 interval>0 才注册（未开启零读文件零序列）。
+	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval > 0 {
+		tasks = append(tasks, net.NewConntrackTask(cfg))
+	}
+	if cfg.Net.Qdisc.Enabled && cfg.Net.Qdisc.Interval > 0 {
+		tasks = append(tasks, net.NewQdiscTask(cfg))
+	}
+	if cfg.Net.HwDrop.Enabled && cfg.Net.HwDrop.Interval > 0 {
+		tasks = append(tasks, net.NewHwDropTask(cfg))
+	}
+	if cfg.Net.RdmaLink.Enabled && cfg.Net.RdmaLink.Interval > 0 {
+		tasks = append(tasks, net.NewRdmaLinkTask(cfg))
+	}
+
 	// cgroup io 控制面（#72）
 	if cfg.IO.Interval > 0 {
 		tasks = append(tasks, io.NewIOTask(cfg))
@@ -73,7 +88,7 @@ func NewManager(cfg *config.AppConfig) *Manager {
 
 // Collect 触发一次采集：对到时任务计时采集并合并返回。
 // 某个任务失败不影响其他任务；逐任务输出 duration/success/error 自观测
-//（#75：采集器坏了要先在指标面暴露，而不是只看到「没数据」）。
+// （#75：采集器坏了要先在指标面暴露，而不是只看到「没数据」）。
 // 数据源缺失（如 cgroup v1 无 memory.events/io 控制器）按 unsupported
 // 计入 success=0 + error 文本——显式降级，不伪造 0。
 func (m *Manager) Collect() []*agent.Metric {

@@ -67,6 +67,55 @@ func TestNewManager_SelectiveEnable(t *testing.T) {
 	}
 }
 
+// TestNewManager_NetExtDefaultOff 网络设备深度补面（#85）四个 collector
+// 默认关：即使配置了 interval 也不注册任务（enabled=false → 零读文件零序列）。
+func TestNewManager_NetExtDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Net.Conntrack.Interval = 10
+	cfg.Net.Qdisc.Interval = 10
+	cfg.Net.HwDrop.Interval = 10
+	cfg.Net.RdmaLink.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register net ext tasks, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
+func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Net.Conntrack.Enabled = true
+	cfg.Net.Conntrack.Interval = 10
+	cfg.Net.Qdisc.Enabled = true
+	cfg.Net.Qdisc.Interval = 10
+	cfg.Net.HwDrop.Enabled = true
+	cfg.Net.HwDrop.Interval = 10
+	cfg.Net.RdmaLink.Enabled = true
+	cfg.Net.RdmaLink.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 4 {
+		t.Fatalf("expected 4 net ext tasks, got %d", len(mgr.Tasks))
+	}
+	names := map[string]bool{}
+	for _, tk := range mgr.Tasks {
+		names[tk.GetName()] = true
+	}
+	for _, want := range []string{"conntrack", "qdisc", "netdev_hw", "rdma_link"} {
+		if !names[want] {
+			t.Errorf("missing task %q", want)
+		}
+	}
+	// 关掉一个：其余不受影响。
+	cfg.Net.Qdisc.Enabled = false
+	mgr = NewManager(cfg)
+	if len(mgr.Tasks) != 3 {
+		t.Fatalf("expected 3 tasks after disabling qdisc, got %d", len(mgr.Tasks))
+	}
+}
+
 // TestManager_Collect_SuccessSelfObs 成功路径：duration + success=1，无 error。
 func TestManager_Collect_SuccessSelfObs(t *testing.T) {
 	ft := &fakeTask{

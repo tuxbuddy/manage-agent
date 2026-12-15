@@ -76,7 +76,7 @@ func TestNetstatTask_DefaultWhitelistAndNames(t *testing.T) {
 }
 
 // hasSuffixField 判断集合中是否存在以 prefix 开头且含 raw 字段名的指标
-//（netstat 名字是 snake 后缀，这里用 SnakeCase(raw) 精确匹配）。
+// （netstat 名字是 snake 后缀，这里用 SnakeCase(raw) 精确匹配）。
 func hasSuffixField(got map[string]bool, prefix, raw string) bool {
 	return got[prefix+sectionOf(raw)+"."+SnakeCase(raw)]
 }
@@ -93,23 +93,23 @@ func sectionOf(raw string) string {
 
 func TestSnakeCase(t *testing.T) {
 	cases := map[string]string{
-		"ActiveOpens":         "active_opens",
-		"PassiveOpens":        "passive_opens",
-		"AttemptFails":        "attempt_fails",
-		"EstabResets":         "estab_resets",
-		"CurrEstab":           "curr_estab",
-		"InSegs":              "in_segs",
-		"OutSegs":             "out_segs",
-		"RetransSegs":         "retrans_segs",
-		"InErrs":              "in_errs",
-		"OutRsts":             "out_rsts",
-		"ListenOverflows":     "listen_overflows",
-		"ListenDrops":         "listen_drops",
-		"TCPTimeouts":         "tcp_timeouts",
-		"TCPLostRetransmit":   "tcp_lost_retransmit",
-		"PruneCalled":         "prune_called",
-		"OfoPruned":           "ofo_pruned",
-		"RtoAlgorithm":        "rto_algorithm",
+		"ActiveOpens":       "active_opens",
+		"PassiveOpens":      "passive_opens",
+		"AttemptFails":      "attempt_fails",
+		"EstabResets":       "estab_resets",
+		"CurrEstab":         "curr_estab",
+		"InSegs":            "in_segs",
+		"OutSegs":           "out_segs",
+		"RetransSegs":       "retrans_segs",
+		"InErrs":            "in_errs",
+		"OutRsts":           "out_rsts",
+		"ListenOverflows":   "listen_overflows",
+		"ListenDrops":       "listen_drops",
+		"TCPTimeouts":       "tcp_timeouts",
+		"TCPLostRetransmit": "tcp_lost_retransmit",
+		"PruneCalled":       "prune_called",
+		"OfoPruned":         "ofo_pruned",
+		"RtoAlgorithm":      "rto_algorithm",
 	}
 	for in, want := range cases {
 		if got := SnakeCase(in); got != want {

@@ -19,7 +19,7 @@ kernel:
     interval: 30
   memory_events:
     # 根 cgroup memory.events 采集间隔（秒）；<=0 关闭
-    #（逐容器维度待 #69 归属引擎接入）
+    #（容器行由 container_attribution.enabled 控制，见文末）
     interval: 30
 
 # 内核网络压力面（#70：sockstat/netstat/tcp_memory）
@@ -32,6 +32,24 @@ net:
     interval: 30
   tcp_memory:
     # TCP 内存水位采集间隔（秒）；<=0 关闭
+    interval: 10
+  # 以下四个网络设备深度补面（#85）各自独立开关，**默认 false**：
+  # enabled=false 不注册任务、零读文件、零序列；开启后 interval 缺省 10s。
+  conntrack:
+    # /proc/sys/net/netfilter/nf_conntrack_count|max（sysctl 缺失 → unsupported）
+    enabled: false
+    interval: 10
+  qdisc:
+    # 根 qdisc 统计（rtnetlink RTM_GETQDISC；device×kind 有界标签，跳过 noqueue）
+    enabled: false
+    interval: 10
+  hw_drop:
+    # 网卡硬件丢包（sysfs rx_missed_errors 优先，回退 rx_dropped 近似口径）
+    enabled: false
+    interval: 10
+  rdma_link:
+    # /sys/class/infiniband/*/ports/*/counters/*（RDMA counter 原名透传）
+    enabled: false
     interval: 10
 
 # cgroup io 控制面（#72：io.max 限速参数 / io.stat 计数 / io.cost 成本信号）
@@ -55,6 +73,20 @@ io:
 #     excluded: ["^pgscan_"]                                      # 或在默认集上再裁
 #   netstat:
 #     excluded: ["^PruneCalled$", "^OfoPruned$"]
+
+# 容器归属（#82，复用 #69 归属引擎）：**enabled 默认 false**。
+# 未开启：各 collector 行为与现状逐字段一致，不扫容器 cgroup、不读
+# /proc/<pid>/net，零增量开销零新序列；开启后 memory_events/vmstat/
+# netstat/sockstat/tcp_memory（以及 pressure 开启时的容器 PSI）按
+# container_attribution 开关增容器行（标签对齐 #69：container_id +
+# 可归属时 pod_uid/container_qos/container_runtime）。
+# 基数：单轮扫描 max_groups 目录、深度 max_depth、每 collector 最多 top_k
+# 个容器（默认对齐 #69：16/512/8）；序列增量 = 容器数 × 字段数。
+container_attribution:
+  enabled: false
+  top_k: 16
+  max_groups: 512
+  max_depth: 8
 
 # PSI 压力失速面（#79：/proc/pressure/{cpu,memory,io} 的 some/full ×
 # avg10/avg300/avg_total，全集 15 序列——cpu 无 full 行）。
