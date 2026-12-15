@@ -368,6 +368,34 @@ func emittedNames(t *testing.T) map[string]bool {
 	rdmaTask.SysClassInfiniband = rdmaDir
 	mv(rdmaTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// netdev_link（#92）：sysfs/class/net 夹具——eth0 物理网卡全量、bond0
+	// 拓扑（slaves/active_slave/mode/mii_status）、veth0 虚拟网卡（speed=-1
+	// 哨兵 + 缺文件 → speed/duplex/carrier 缺席）。开关默认关，字典行同批
+	// 维护（与本文件其余默认关采集器同纪律）。
+	netdevRoot := t.TempDir()
+	writeC(filepath.Join(netdevRoot, "eth0", "speed"), "10000\n")
+	writeC(filepath.Join(netdevRoot, "eth0", "duplex"), "full\n")
+	writeC(filepath.Join(netdevRoot, "eth0", "operstate"), "up\n")
+	writeC(filepath.Join(netdevRoot, "eth0", "carrier"), "1\n")
+	writeC(filepath.Join(netdevRoot, "eth0", "carrier_changes"), "2\n")
+	writeC(filepath.Join(netdevRoot, "eth0", "mtu"), "1500\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "operstate"), "up\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "carrier"), "1\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "mtu"), "1500\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "bonding", "slaves"), "eth0 eth1\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "bonding", "active_slave"), "eth0\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "bonding", "mode"), "active-backup 1\n")
+	writeC(filepath.Join(netdevRoot, "bond0", "bonding", "mii_status"), "up\n")
+	writeC(filepath.Join(netdevRoot, "veth0", "speed"), "-1\n")
+	writeC(filepath.Join(netdevRoot, "veth0", "operstate"), "up\n")
+	writeC(filepath.Join(netdevRoot, "veth0", "mtu"), "65535\n")
+	netdevCfg := &config.AppConfig{}
+	netdevCfg.Net.NetDevLink.Enabled = true
+	netdevCfg.Net.NetDevLink.Interval = 10
+	netdevTask := net.NewNetDevLinkTask(netdevCfg)
+	netdevTask.SysNetDir = netdevRoot
+	mv(netdevTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// pressure（#79）：夹具目录覆盖 some/full 全行。开关语义不改变字典
 	// 覆盖判据——白名单全集在 enabled=true 时产出，夹具显式开启收集产出
 	//（默认关的采集器，字典行与白名单仍须同批维护，与本采集器其余成员同纪律）。

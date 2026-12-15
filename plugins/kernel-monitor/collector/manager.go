@@ -72,6 +72,12 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, net.NewRdmaLinkTask(cfg))
 	}
 
+	// 网卡链路层健康（#92）：sysfs 链路协商与 bond 拓扑，默认关——
+	// enabled 且 interval>0 才注册（未开启零读 sysfs 零序列）。
+	if cfg.Net.NetDevLink.Enabled && cfg.Net.NetDevLink.Interval > 0 {
+		tasks = append(tasks, net.NewNetDevLinkTask(cfg))
+	}
+
 	// cgroup io 控制面（#72）
 	if cfg.IO.Interval > 0 {
 		tasks = append(tasks, io.NewIOTask(cfg))

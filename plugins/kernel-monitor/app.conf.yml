@@ -152,3 +152,14 @@ delayacct:
   enabled: false
   interval: 15
   max_tasks: 2048
+
+# 网卡链路层健康（#92：/sys/class/net/* 的 speed/duplex/operstate/carrier/
+# carrier_changes/mtu + bond 拓扑 slaves/active_slave/mode/mii_status，
+# 序列 = 接口数 × ~6 + bond 数 × 4）。
+# **enabled 默认 false**：新增接口维度序列，按节点角色（物理网卡多/Bond
+# 节点）显式开；开启后 interval 缺省 10s。虚拟网卡 speed=-1/缺文件 → 对应
+# 指标缺席不伪造；/sys/class/net 缺失 → unsupported。与 #85（队列/丢包/
+# RDMA）互补，ethtool -S/-i 归按需诊断（不 exec 外部命令）。
+netdev_link:
+  enabled: false
+  interval: 10

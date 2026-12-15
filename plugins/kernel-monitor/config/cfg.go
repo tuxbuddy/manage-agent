@@ -65,6 +65,16 @@ type AppConfig struct {
 			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
 			Interval int  `yaml:"interval"` // 采集间隔（秒）
 		} `yaml:"rdma_link"`
+
+		// NetDevLink 网卡链路层健康（#92，sysfs 纯读，与 #85 的队列/丢包面
+		// 互补）：speed/duplex/operstate/carrier/carrier_changes/mtu +
+		// bond 拓扑。**默认 false**：接口数 × ~6 条 + bond 数 × 4 条新增
+		// 序列，按节点角色（物理网卡多/Bond 节点）显式开；未开启零读 sysfs
+		// 零序列。
+		NetDevLink struct {
+			Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+			Interval int  `yaml:"interval"` // 采集间隔（秒）
+		} `yaml:"netdev_link"`
 	} `yaml:"net"`
 
 	// IO cgroup io 控制面（#72：io.max 限速参数 / io.stat 计数 / io.cost 成本信号）。
@@ -199,6 +209,10 @@ const (
 	// /proc 任务数的有界遍历预算，防任务数爆炸拖垮采集。
 	DefaultDelayacctMaxTasks = 2048
 
+	// DefaultNetDevLinkInterval 是网卡链路层健康（#92 netdev_link）开启时的
+	// 缺省采集间隔：仅在 enabled=true 且未配置 interval 时生效。
+	DefaultNetDevLinkInterval = 10
+
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
 	// interval 时生效。
@@ -248,6 +262,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Numa.Enabled && cfg.Numa.Interval <= 0 {
 		cfg.Numa.Interval = DefaultNumaInterval
+	}
+	if cfg.Net.NetDevLink.Enabled && cfg.Net.NetDevLink.Interval <= 0 {
+		cfg.Net.NetDevLink.Interval = DefaultNetDevLinkInterval
 	}
 	if cfg.Softnet.Enabled && cfg.Softnet.Interval <= 0 {
 		cfg.Softnet.Interval = DefaultSoftnetInterval

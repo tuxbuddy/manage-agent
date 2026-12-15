@@ -27,6 +27,7 @@
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
 | `net.hw_drop` | `enabled` + `interval` | `false` / `10` | 网卡硬件丢包（#85，默认关） |
 | `net.rdma_link` | `enabled` + `interval` | `false` / `10` | RDMA 逐端口计数（#85，默认关） |
+| `net.netdev_link` | `enabled` + `interval` | `false` / `10` | 链路协商 speed/duplex/carrier/mtu + bond 拓扑（#92，接口数 × ~6 + bond × 4；默认关） |
 
 默认关项的纪律：未开启不注册任务、**零读文件、零序列**；开启后接口缺失
 （sysctl/sysfs/rtnetlink 不可用）返回结构化 `unsupported` 错误进采集器自观测
@@ -134,6 +135,21 @@
   「积压/丢弃/计数」——dropped 与 time_squeeze 增长是 NET_RX 处理不过来的
   直接证据。
 - 任一文件缺失 → 结构化 unsupported（两文件自 2.6 起同批存在）。
+
+## #92 网卡链路层健康（netdev_link）
+
+- `net.netdev_link.enabled=true` 时读 `/sys/class/net/*/`（sysfs 纯读，无
+  exec、无特权依赖，ethtool -S/-i 归按需诊断——issue D2 建议）：输出
+  `kernel_monitor.netdev.{speed_mbps, duplex, operstate, carrier,
+  carrier_changes_total, mtu}`；带 `bonding/` 控制目录的设备另出
+  `kernel_monitor.bond.{slaves_total, active_slave, mode, mii_status}`。
+- 口径：虚拟网卡（veth/lo/bridge）speed 内核报 -1、duplex/carrier 缺文件 →
+  这几条指标**缺席**（不伪造 -1/unknown 值），operstate/mtu 照常；
+  carrier_changes_total 是 counter（内核累计，不能 rate 归零）。
+- 与 #85 边界：#85（hw_drop/qdisc/rdma_link）是队列/丢包/RDMA 面，本采集器
+  是链路协商与 bond 拓扑；「吞吐莫名下降但带宽没跑满」的链路降级/半双工/
+  carrier 抖动/bond 成员掉线先看这里。
+- 开关默认关：接口数 × ~6 + bond 数 × 4 新增序列，按节点角色显式开。
 
 ## #86 任务延时核算（delayacct）
 
