@@ -494,6 +494,41 @@ func emittedNames(t *testing.T) map[string]bool {
 	softnetTask.SoftirqsPath = filepath.Join(softnetDir, "softirqs")
 	mv(softnetTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// delayacct（#86）：注入 Fetch 快照（基线轮 + 差分轮），宿主行 8 资源 +
+	// 容器行 8 资源（复用上方容器归属夹具 baseDir 的 cgroup.procs pid=4321）。
+	delayCfg := &config.AppConfig{}
+	delayCfg.Delayacct.Enabled = true
+	delayCfg.Delayacct.Interval = 15
+	delayCfg.ContainerAttribution.Enabled = true
+	delayCfg.ContainerAttribution.TopK = 16
+	delayCfg.ContainerAttribution.MaxGroups = 512
+	delayCfg.ContainerAttribution.MaxDepth = 8
+	delayProbe := filepath.Join(t.TempDir(), "task_delayacct")
+	if err := os.WriteFile(delayProbe, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	delayTask := kernel.NewDelayacctTask(delayCfg)
+	delayTask.ProcDelayacctPath = delayProbe
+	delayTask.ContainerBase = baseDir
+	delayRound := 0
+	delayTask.Fetch = func(maxTasks int) ([]kernel.TaskDelaySample, error) {
+		delayRound++
+		base := uint64(0)
+		if delayRound > 1 {
+			base = 1000 // 第二轮起产生差分增量
+		}
+		acc := kernel.TaskDelayAccum{
+			CPU: base + 1, Blkio: base + 2, Swapin: base + 3, Freepages: base + 4,
+			Thrashing: base + 5, Compact: base + 6, Wpcopy: base + 7, IRQ: base + 8,
+		}
+		return []kernel.TaskDelaySample{
+			{Pid: pid, Accum: acc},  // pid=4321：容器夹具内的任务
+			{Pid: 7777, Accum: acc}, // 宿主独有任务
+		}, nil
+	}
+	mv(delayTask.DoCollect(time.Unix(1700000000, 0))) // 基线轮（无产出）
+	mv(delayTask.DoCollect(time.Unix(1700000015, 0))) // 差分轮（宿主+容器行）
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

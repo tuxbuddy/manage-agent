@@ -138,3 +138,17 @@ numa:
 softnet:
   enabled: false
   interval: 10
+
+# 任务延时核算（#86：taskstats generic netlink 逐 tgid 累计 → 窗口差分，
+# 8 资源 cpu/blkio/swapin/freepages/thrashing/compact/wpcopy/irq，宿主+容器行
+# = (1+容器数) × 8 序列，不做 per-pid series）。
+# **enabled 默认 false**：task_delayacct 是内核级开关（运行时开启只对之后
+# 启动的任务生效）、每轮逐任务 netlink 查询有成本——按节点角色（业务关键
+# 节点）显式开；开启后 interval 缺省 15s、max_tasks 缺省 2048（单轮查询
+# 任务数上限）。未开启不建 netlink socket、不遍历任务，零开销零序列。
+# 前提：sysctl kernel.task_delayacct=1（或内核参数 delayacct），未满足 →
+# 结构化 unsupported + 开启指引。
+delayacct:
+  enabled: false
+  interval: 15
+  max_tasks: 2048

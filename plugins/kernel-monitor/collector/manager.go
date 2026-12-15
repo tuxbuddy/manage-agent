@@ -108,6 +108,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, net.NewSoftnetTask(cfg))
 	}
 
+	// 任务延时核算（#86）：taskstats netlink 窗口差分，宿主+容器行，默认关。
+	if cfg.Delayacct.Enabled && cfg.Delayacct.Interval > 0 {
+		tasks = append(tasks, kernel.NewDelayacctTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

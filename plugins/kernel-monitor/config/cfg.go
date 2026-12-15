@@ -133,6 +133,17 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"softnet"`
 
+	// Delayacct 任务延时核算（#86）：taskstats generic netlink 逐任务累计
+	// → 窗口差分 → 宿主 + 容器行（8 资源 × (1+容器数)，有界）。**默认
+	// false**：task_delayacct 是内核级开关（运行时开启只对新任务生效）、
+	// 每轮逐任务 netlink 查询有成本——按节点角色（业务关键节点）显式开；
+	// 未开启不建 netlink socket、不遍历任务，零开销零序列。
+	Delayacct struct {
+		Enabled  bool `yaml:"enabled"`   // 默认 false；显式开启
+		Interval int  `yaml:"interval"`  // 采集间隔（秒）
+		MaxTasks int  `yaml:"max_tasks"` // 单轮查询任务数上限（0 → 默认 2048）
+	} `yaml:"delayacct"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -179,6 +190,14 @@ const (
 	// DefaultSoftnetInterval 是 softnet 开启时的缺省采集间隔（#90）：
 	// 仅在 softnet.enabled=true 且未配置 interval 时生效。
 	DefaultSoftnetInterval = 10
+
+	// DefaultDelayacctInterval 是 delayacct 开启时的缺省采集间隔（#86，
+	// issue 建议 15s）：仅在 delayacct.enabled=true 且未配置 interval 时生效。
+	DefaultDelayacctInterval = 15
+
+	// DefaultDelayacctMaxTasks 是 delayacct 单轮查询任务数上限缺省值（#86）：
+	// /proc 任务数的有界遍历预算，防任务数爆炸拖垮采集。
+	DefaultDelayacctMaxTasks = 2048
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -232,6 +251,12 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Softnet.Enabled && cfg.Softnet.Interval <= 0 {
 		cfg.Softnet.Interval = DefaultSoftnetInterval
+	}
+	if cfg.Delayacct.Enabled && cfg.Delayacct.Interval <= 0 {
+		cfg.Delayacct.Interval = DefaultDelayacctInterval
+	}
+	if cfg.Delayacct.MaxTasks <= 0 {
+		cfg.Delayacct.MaxTasks = DefaultDelayacctMaxTasks
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

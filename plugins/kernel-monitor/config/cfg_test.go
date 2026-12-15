@@ -220,6 +220,38 @@ func TestNewAppConfig_SoftnetDefaults(t *testing.T) {
 	}
 }
 
+// TestNewAppConfig_DelayacctDefaults #86 delayacct 双门：默认关不补缺省值；
+// enabled=true 未配置时补 interval 15s / max_tasks 2048。
+func TestNewAppConfig_DelayacctDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Delayacct.Enabled {
+		t.Error("delayacct.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\ndelayacct:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Delayacct.Enabled || cfg.Delayacct.Interval != DefaultDelayacctInterval {
+		t.Errorf("enabled delayacct defaults wrong: %+v", cfg.Delayacct)
+	}
+	if cfg.Delayacct.MaxTasks != DefaultDelayacctMaxTasks {
+		t.Errorf("delayacct max_tasks default = %d, want %d", cfg.Delayacct.MaxTasks, DefaultDelayacctMaxTasks)
+	}
+}
+
 // TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
 // false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
 // interval=10，默认关保持未注册。

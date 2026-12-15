@@ -222,6 +222,31 @@ func TestNewManager_SoftnetEnabled(t *testing.T) {
 	}
 }
 
+// TestNewManager_DelayacctDefaultOff #86 delayacct 默认关：配置了 interval
+// 也不注册任务（enabled=false → 不建 netlink、不遍历任务、零序列）。
+func TestNewManager_DelayacctDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Delayacct.Interval = 15
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register delayacct task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_DelayacctEnabled enabled+interval 才注册。
+func TestNewManager_DelayacctEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Delayacct.Enabled = true
+	cfg.Delayacct.Interval = 15
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "delayacct" {
+		t.Fatalf("expected exactly [delayacct], got %v", mgr.Tasks)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()
