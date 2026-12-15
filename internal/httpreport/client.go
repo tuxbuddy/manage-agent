@@ -32,7 +32,7 @@ type Client struct {
 	// transfer 用于大文件上传/下载：不带整体超时，仅受请求 ctx 约束，
 	// 避免 30s 请求超时掐断慢速链路上的物料传输。
 	transfer  *http.Client
-	transport *http.Transport
+	transport *switchingTransport
 
 	// tokenMu 保护 agentToken：重注册会更新令牌，而心跳/指标/命令等
 	// goroutine 并发读它，直接读写 string 头是数据竞争。
@@ -75,7 +75,7 @@ func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
 		}
 		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
-	transport := newTransport(tlsConfig)
+	transport := newSwitchingTransport(tlsConfig)
 	return &Client{
 		baseURL:    baseURL,
 		http:       &http.Client{Timeout: requestTimeout, Transport: transport},
@@ -83,6 +83,62 @@ func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
 		transport:  transport,
 		agentToken: strings.TrimSpace(cfg.AgentToken),
 	}, nil
+}
+
+// switchingTransport 是稳定外壳 + 可原子替换的底层 *http.Transport。
+//
+// 重注册会更新客户端证书/CA（SetClientCertificate / SetRootCA），此时
+// http.Client.Transport 字段不能在并发请求进行中被直接改写——net/http
+// 的 Client.send 会读取该字段，与写入构成数据竞争（go test -race 会抓到）。
+// 这里让 http.Client 持有的 RoundTripper 指针从创建起保持稳定，只在其
+// 内部用锁替换底层 Transport；在途请求继续跑在旧 Transport 上直至完成，
+// 新请求立即走新证书。
+type switchingTransport struct {
+	mu        sync.RWMutex
+	current   *http.Transport
+	tlsConfig *tls.Config
+}
+
+func newSwitchingTransport(tlsConfig *tls.Config) *switchingTransport {
+	return &switchingTransport{
+		current:   newTransport(tlsConfig),
+		tlsConfig: tlsConfig,
+	}
+}
+
+func (t *switchingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.RLock()
+	rt := t.current
+	t.mu.RUnlock()
+	return rt.RoundTrip(req)
+}
+
+// CloseIdleConnections 关闭当前底层 Transport 的空闲连接。
+func (t *switchingTransport) CloseIdleConnections() {
+	t.mu.RLock()
+	rt := t.current
+	t.mu.RUnlock()
+	if rt != nil {
+		rt.CloseIdleConnections()
+	}
+}
+
+func (t *switchingTransport) cloneTLSConfig() *tls.Config {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.tlsConfig.Clone()
+}
+
+func (t *switchingTransport) replace(tlsConfig *tls.Config) {
+	t.mu.Lock()
+	old := t.current
+	t.tlsConfig = tlsConfig
+	t.current = newTransport(tlsConfig)
+	t.mu.Unlock()
+	// 旧 Transport 的空闲连接（含旧证书的 TLS 会话）不会立即被服务端关闭，主动回收。
+	if old != nil {
+		old.CloseIdleConnections()
+	}
 }
 
 // newTransport 构造共享 Transport：控制面并发环（心跳/命令/ops/指标/清单/插件数据）
@@ -144,9 +200,9 @@ func (c *Client) SetClientCertificate(certPEM, keyPEM []byte) error {
 	if err != nil {
 		return fmt.Errorf("parse issued client certificate: %w", err)
 	}
-	cfg := c.transport.TLSClientConfig.Clone()
+	cfg := c.transport.cloneTLSConfig()
 	cfg.Certificates = []tls.Certificate{certificate}
-	c.resetTransport(cfg)
+	c.transport.replace(cfg)
 	return nil
 }
 
@@ -156,21 +212,10 @@ func (c *Client) SetRootCA(caPEM []byte) error {
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return errors.New("issued CA contains no certificate")
 	}
-	cfg := c.transport.TLSClientConfig.Clone()
+	cfg := c.transport.cloneTLSConfig()
 	cfg.RootCAs = pool
-	c.resetTransport(cfg)
+	c.transport.replace(cfg)
 	return nil
-}
-
-func (c *Client) resetTransport(tlsConfig *tls.Config) {
-	old := c.transport
-	c.transport = newTransport(tlsConfig)
-	c.http.Transport = c.transport
-	c.transfer.Transport = c.transport
-	// 旧 Transport 的空闲连接（含旧证书的 TLS 会话）不会立即被服务端关闭，主动回收。
-	if old != nil {
-		old.CloseIdleConnections()
-	}
 }
 
 // Identity 是注册时上报的节点身份。
