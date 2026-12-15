@@ -556,7 +556,9 @@ func countMarkerLines(t *testing.T, marker string) int {
 
 func waitMarkerLines(t *testing.T, marker string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	// 10s 截止（原 3s）：marker 由 /bin/sh 子进程写出，高负载机器（CI 并行、
+	// 同机 cargo/go 多套测试同时跑）下进程启动可能超过 3s 造成偶发红。
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if got := countMarkerLines(t, marker); got >= want {
 			return
@@ -570,17 +572,23 @@ func waitMarkerLines(t *testing.T, marker string, want int) {
 
 // TestNewPluginManager_EnableRunOnBootMatrix 覆盖 enable × run_on_boot 四种组合：
 // enable=false 时既不执行 run_on_boot，也不响应高频 cron；enable=true 时行为保持不变。
+//
+// ⚠️ 时序口径：cron 的 @every 亚秒 interval 会被钳到 1s 且 Next 按整秒界对齐
+// （oekit/pkg/timex/cron.Every）。因此「enabled + 无 run_on_boot」必须配长
+// 周期 cron（@every 1h）才与「启动即跑」正交；「disabled + 高频 cron」的
+// 观察窗必须跨过至少一个整秒界，否则「未触发」可能只是还没到点。
 func TestNewPluginManager_EnableRunOnBootMatrix(t *testing.T) {
 	cases := []struct {
 		name      string
 		enable    bool
 		runOnBoot bool
 		wantRun   bool
+		cron      string
 	}{
-		{"enabled with run_on_boot", true, true, true},
-		{"enabled without run_on_boot", true, false, false},
-		{"disabled with run_on_boot", false, true, false},
-		{"disabled without run_on_boot", false, false, false},
+		{"enabled with run_on_boot", true, true, true, "@every 1h"},
+		{"enabled without run_on_boot", true, false, false, "@every 1h"},
+		{"disabled with run_on_boot", false, true, false, "@every 100ms"},
+		{"disabled without run_on_boot", false, false, false, "@every 100ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -590,7 +598,7 @@ func TestNewPluginManager_EnableRunOnBootMatrix(t *testing.T) {
 			execPath := writeMarkerPlugin(t, execDir, "demo", marker)
 
 			yamlContent := "name: demo\n" +
-				"cron: \"@every 100ms\"\n" +
+				"cron: \"" + tc.cron + "\"\n" +
 				"exec_path: " + execPath + "\n" +
 				"timeout: 30\n" +
 				"enable: " + strconv.FormatBool(tc.enable) + "\n" +
@@ -604,8 +612,13 @@ func TestNewPluginManager_EnableRunOnBootMatrix(t *testing.T) {
 			mgr.Start()
 			if tc.wantRun {
 				waitMarkerLines(t, marker, 1)
+			} else if !tc.enable {
+				// 跨过下一个整秒界 + 缓冲：@every 100ms 被钳到 1s 且整秒对齐，
+				// 窗口内必跨过一个理论触发点，误注册的 cron 会在此暴露。
+				now := time.Now()
+				time.Sleep(time.Until(now.Truncate(time.Second).Add(time.Second)) + 150*time.Millisecond)
 			} else {
-				// 给高频 cron（100ms）留出多次触发窗口，确认禁用插件始终未被拉起。
+				// 长周期 cron（1h）下 300ms 内必无 cron 触发，只验证未被启动即拉起。
 				time.Sleep(300 * time.Millisecond)
 			}
 			mgr.Stop()
