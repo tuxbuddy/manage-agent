@@ -1,0 +1,47 @@
+# node_exporter 桥接实例（manage-agent#96，桥接底座首实例 #97）。
+#
+# 默认 enabled: false：不拉子进程、不占端口、零序列（agent 侧总开关见
+# exporter_bridge.yml，同为默认关，双层开关显式开）。
+# 启用前提：随包分发上游 node_exporter 二进制（固定版本官方 release +
+# sha256 校验，D5，放置路径见 exec.path）；缺失 → 结构化 unsupported
+#（exec_start_failed），不空转不崩溃。
+#
+# 指标命名（D1/#97 D3）：保留上游 node_* 原名，生态查询/告警直接复用；
+# 基数由 collector 白名单（D2：只开与 os-monitor/kernel-monitor 不重复的
+# 缺失面）+ max_series 硬上限控制。
+exporter:
+  name: node_exporter
+  enabled: false
+  exec:
+    path: /opt/manage-agent/plugins/exporter_bridge/bin/node_exporter
+    args:
+      # 仅回环绑定：底座强制校验 args（黑名单式 + 缺省 fail-closed，
+      # 非回环/未声明监听地址直接拒绝该实例并记 unsupported）
+      - --web.listen-address=127.0.0.1:9101
+      # D2 默认 collector 白名单（与现有采集不重复的缺失面，逐个显式开）：
+      # timex(#87) / cpufreq(#91) / softnet+softirqs(#90) / bonding+ethtool(#92)
+      # filefd+entropy+tainted+processes+stat(#93) / zoneinfo+meminfo_numa(#94)
+      - --collector.disable-defaults
+      - --collector.timex
+      - --collector.cpufreq
+      - --collector.softnet
+      - --collector.softirqs
+      - --collector.bonding
+      - --collector.ethtool
+      - --collector.filefd
+      - --collector.entropy
+      - --collector.tainted
+      - --collector.processes
+      - --collector.stat
+      - --collector.zoneinfo
+      - --collector.meminfo_numa
+      # 资源纪律：单核上限；去掉 go_/process_ 自指标
+      - --runtime.gomaxprocs=1
+      - --web.disable-exporter-metrics
+  # 抓取端口（须与 --web.listen-address 端口一致，不一致启动期拒绝）
+  port: 9101
+  scrape_path: /metrics
+  # 抓取间隔（秒）
+  interval: 30
+  # 序列硬上限（超限截断并累计 exporter_bridge.scrape_dropped_total）
+  max_series: 2000
