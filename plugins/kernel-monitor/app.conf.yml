@@ -96,3 +96,11 @@ container_attribution:
 pressure:
   enabled: false
   interval: 10
+
+# 时间同步状态（#87：adjtimex(2) 时钟偏移/频率/误差/同步状态，7 序列）。
+# **enabled 默认 false**：不是所有节点都跑 NTP/chrony（离线/边缘节点可能刻意
+# 不同步），按运维策略显式开；开启后 interval 缺省 10s。offset=0 不代表已同步，
+# 同步状态看 kernel_monitor.timex.sync_status（STA_UNSYNC 位）。
+timex:
+  enabled: false
+  interval: 10

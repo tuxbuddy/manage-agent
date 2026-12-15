@@ -84,6 +84,31 @@ func TestNewManager_NetExtDefaultOff(t *testing.T) {
 	}
 }
 
+// TestNewManager_TimexDefaultOff #87 timex 默认关：配置了 interval 也不注册
+// 任务（enabled=false → 零 adjtimex 调用零序列）。
+func TestNewManager_TimexDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register timex task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_TimexEnabled enabled+interval 才注册。
+func TestNewManager_TimexEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Enabled = true
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "timex" {
+		t.Fatalf("expected exactly [timex], got %v", mgr.Tasks)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()

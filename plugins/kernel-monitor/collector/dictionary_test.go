@@ -390,6 +390,25 @@ func emittedNames(t *testing.T) map[string]bool {
 	}
 	add(psiMetrics)
 
+	// timex（#87）：注入 adjtimex 状态覆盖全部导出字段。开关默认关，字典行
+	// 仍须同批维护（与本文件其余默认关采集器同纪律）。
+	timexCfg := &config.AppConfig{}
+	timexCfg.Timex.Enabled = true
+	timexCfg.Timex.Interval = 10
+	timexTask := kernel.NewTimexTask(timexCfg)
+	timexTask.Read = func() (kernel.TimexState, error) {
+		return kernel.TimexState{
+			Offset:   -12345,
+			Freq:     65536 * 10, // 定点 ppm：65536×ppm → frequency_ppm=10
+			Maxerror: 250000,
+			Esterror: 5000,
+			Status:   0x0001, // STA_PLL：无 STA_UNSYNC
+			Tick:     10000,
+			Jitter:   25,
+		}, nil
+	}
+	mv(timexTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

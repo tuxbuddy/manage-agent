@@ -87,6 +87,15 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"pressure"`
 
+	// Timex 时间同步状态（#87）：adjtimex(2) 的 offset/freq/maxerror/
+	// esterror/status(sync)/tick/jitter，7 条宿主级序列。**默认 false**：
+	// 不是所有节点都跑 NTP/chrony（离线/边缘节点可能刻意不同步），按运维
+	// 策略显式开；未开启零 syscall 零序列。
+	Timex struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"timex"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -113,6 +122,10 @@ const (
 	// DefaultPressureInterval 是 PSI 开启时的缺省采集间隔（#79）：
 	// 仅在 pressure.enabled=true 且未配置 interval 时生效。
 	DefaultPressureInterval = 10
+
+	// DefaultTimexInterval 是 timex 开启时的缺省采集间隔（#87）：
+	// 仅在 timex.enabled=true 且未配置 interval 时生效。
+	DefaultTimexInterval = 10
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -151,6 +164,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Pressure.Enabled && cfg.Pressure.Interval <= 0 {
 		cfg.Pressure.Interval = DefaultPressureInterval
+	}
+	if cfg.Timex.Enabled && cfg.Timex.Interval <= 0 {
+		cfg.Timex.Interval = DefaultTimexInterval
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

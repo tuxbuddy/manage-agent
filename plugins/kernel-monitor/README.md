@@ -16,6 +16,7 @@
 | `net.tcp_memory` | `interval` | `10` | sockstat TCP mem × `tcp_mem` 高水位 |
 | `io` | `interval` / `top_k` / `max_groups` | `30` / `16` / `512` | cgroup io.max / io.stat / io.cost（#72） |
 | `pressure` | `enabled` + `interval` | `false` / `10` | PSI `some/full`（#79，+15 序列/节点；默认关） |
+| `timex` | `enabled` + `interval` | `false` / `10` | adjtimex(2) 时钟状态 7 序列（#87，默认关） |
 | `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
 | `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
@@ -58,3 +59,15 @@
   无法剥离软件丢包分量，可能高估；help 已写明）。
 - `net.rdma_link`：`kernel_monitor.rdma_link.<counter>`（`counters/` 原名透传），
   标签 `device/nodeguid/index/num_ports/port`；无 RDMA 设备/可读计数 → unsupported。
+
+## #87 时间同步状态（timex）
+
+- `timex.enabled=true` 时调 `adjtimex(2)`（modes=0 纯读，无外部命令），输出
+  `kernel_monitor.timex.{offset_seconds, frequency_ppm, maxerror_seconds,
+  esterror_seconds, sync_status, tick_seconds, jitter_seconds}`，宿主级无标签。
+- 口径：`offset=0` 不代表已同步——同步状态只看 `sync_status`（STA_UNSYNC 位）；
+  节点时钟漂移会连带影响 agent 所有 `observed_at` 时间戳，时间类问题先看本指标。
+  `freq` 定点（ppm×65536）与 `offset/jitter` 的 STA_NANO µs/ns 双口径换算在
+  字典 help 写明；jitter 未启用 PPS 内核消费者时为 0（内核原值，非伪造）。
+- adjtimex 失败（容器缺 SYS_TIME/内核不支持）→ 结构化 unsupported 进自观测。
+- 非 Linux 平台显式 unsupported（x/sys 仅 Linux 提供 Adjtimex 封装）。

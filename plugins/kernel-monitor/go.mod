@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
 	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

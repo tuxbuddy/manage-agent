@@ -72,6 +72,38 @@ func TestNewAppConfig_Defaults(t *testing.T) {
 	}
 }
 
+// TestNewAppConfig_TimexDefaults #87 timex 双门：enabled=false（默认）不补
+// interval、不注册；enabled=true 且未配 interval 补缺省 10s。
+func TestNewAppConfig_TimexDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\ntimex:\n  enabled: false\n  interval: 10\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Timex.Enabled {
+		t.Error("timex.enabled must default false")
+	}
+	if cfg.Timex.Interval != 10 {
+		t.Errorf("disabled timex explicit interval = %d, want 10", cfg.Timex.Interval)
+	}
+
+	content = "app:\n  log_level: debug\ntimex:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Timex.Enabled || cfg.Timex.Interval != DefaultTimexInterval {
+		t.Errorf("enabled timex defaults wrong: %+v", cfg.Timex)
+	}
+}
+
 // TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
 // false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
 // interval=10，默认关保持未注册。

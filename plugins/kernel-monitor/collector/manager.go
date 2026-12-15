@@ -83,6 +83,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewPressureTask(cfg))
 	}
 
+	// 时间同步状态（#87）：adjtimex(2)，7 条宿主级序列，默认关。
+	if cfg.Timex.Enabled && cfg.Timex.Interval > 0 {
+		tasks = append(tasks, kernel.NewTimexTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 
