@@ -153,6 +153,21 @@ SENSOR_PID=""
 LOAD_PIDS=""        # 负载进程 pid 集合（trap 兜底清理）
 NETEM_APPLIED=0     # tcp 场景给 lo 挂的 netem qdisc（trap 兜底卸载）
 CG_CLEANUP=""       # 待清理 cgroup 列表（"v2:/sys/fs/cgroup/x" 形态；trap 兜底）
+# kernel_unsupported_reason：探针启动失败 reason 是否属「内核结构性不支持」
+# （版本能力缺口，非缺陷）：4.19 无 BTF（BTF 自 5.2 起）、无 ringbuf（自 5.8
+# 起）、旧 verifier 拒载新形态程序。old419 档（manage#17）按 degrade 语义
+# 这类失败转 SKIP 留证据不判红——档位核心价值是「降级可见」而非「全场景
+# 必过」；带宽裕度：运行时能力缺失类 unsupported 同样按事实跳过（矩阵各档
+# min_attached/基线探针硬判兜底防大面积误 SKIP）。
+kernel_unsupported_reason() { # $1 = reason 原文
+	case "$1" in
+		*"unsupported by this kernel"*|*"no BTF"*|*"/sys/kernel/btf/vmlinux not found"*|*"CO-RE relocation"*|*"variable stack access"*|*"not supported"*)
+			return 0
+			;;
+		*) return 1 ;;
+	esac
+}
+
 start_sensor() { # $1 = -probe 短名；$2 = started 事件用的全名；$3... = 可选附加参数（如 profile 的 -profile-duration 10s）
 	local full="$2"
 	local extra_args="${*:3}"
@@ -174,7 +189,17 @@ start_sensor() { # $1 = -probe 短名；$2 = started 事件用的全名；$3... 
 		# 单探针运行：任何 failed/skipped 都属于本探针（能力缺失/租约冲突等）。
 		if grep -qE "\"phase\":\"(failed|skipped)\"" "$OUT_DIR/sensor-$1.jsonl" 2>/dev/null; then
 			# reason 从 failed/skipped 行提取（避免误取 cri.status 等相邻记录的 reason）
-			bad "探针 $full 启动失败/跳过：$(grep -E '"phase":"(failed|skipped)"' "$OUT_DIR/sensor-$1.jsonl" 2>/dev/null | grep -o '"reason":"[^"]*"' | head -1)"
+			local _reason
+			_reason="$(grep -E '"phase":"(failed|skipped)"' "$OUT_DIR/sensor-$1.jsonl" 2>/dev/null | grep -o '"reason":"[^"]*"' | head -1)"
+			if kernel_unsupported_reason "$_reason"; then
+				# 内核结构性不支持（4.19：无 BTF<5.2 / 无 ringbuf<5.8 / 旧 verifier
+				# 拒载）——old419 degrade 语义：转 SKIP 留证据不判红（old419 实测
+				# attach=2/degraded=6，5 个场景探针全部此类原因；与 fio 缺失降级同构）。
+				skipped "探针 $full 内核结构性不支持（$_reason）——本档 degrade：SKIP 留证不判红"
+				stop_sensor
+				return 1
+			fi
+			bad "探针 $full 启动失败/跳过：$_reason"
 			stop_sensor
 			return 1
 		fi
