@@ -49,9 +49,11 @@
 #       可中断等待类，wait_class 覆盖预期）；counted ≤ /proc/stat ctxt 全局
 #       上下文切换增量（每个计入样本恰对应一次切出，硬）；per-pid 旁证在负载
 #       pid 进 offcpu.top 时启用：pid 发射计数 ≤ /proc/<pid>/status 上下文
-#       切换增量（进程出生即基线）、pid wait_ns ≤ /proc/<pid>/schedstat
-#       run_delay 增量（offcpu 时长 ⊆ 排队等待总时长；schedstats 关闭的内核
-#       降级为信息）；pid 未进 top-K（长睡守护进程按累计时长占满 top-10）时
+#       切换增量（进程出生即基线，硬）；/proc/<pid>/schedstat run_delay 只作
+#       观测面——run_delay 是「可运行但未上 CPU」的排队时长，自愿睡眠不计入，
+#       对 sleep 负载与 offcpu wait_ns 不构成对账界（x86 矩阵 49646703882
+#       实证曾因误判方向两档 FAIL；schedstats 关闭的内核降级为信息）；pid 未
+#       进 top-K（长睡守护进程按累计时长占满 top-10）时
 #       per-pid 对账降级为 WARN，全局判据仍生效。
 #   tcp（manage#17）：容器内回环自建 TCP 收发制造重传（netem loss 首选；
 #       tc/sch_netem 不可用回退 listen backlog 溢出 → 客户端 SYN 重传）——
@@ -724,19 +726,23 @@ if wait_count.get("interruptible", 0) == 0:
 if ctxt_d is not None and counted > ctxt_d + 64:
     fails.append(f"counted {counted} > /proc/stat ctxt 增量 {ctxt_d}+64（重复计数）")
 if pid_count > 0:
-    # per-pid 旁证：每个计入样本对应一次切出（≤ 该 pid 总切换增量）；
-    # pid wait_ns ⊆ schedstat run_delay 增量（容差 2ms：两时钟源取时边界差）。
+    # per-pid 硬旁证：每个计入样本对应一次切出（≤ 该 pid 总切换增量）。
     if csw_d is not None and pid_count > csw_d + 4:
         fails.append(f"负载 pid 发射计数 {pid_count} > /proc/<pid>/status 上下文切换增量 {csw_d}（重复计数）")
-    if sch_d is not None and sch_d > 0 and pid_ns > sch_d + 2000000:
-        fails.append(f"负载 pid wait_ns {pid_ns} > /proc/<pid>/schedstat run_delay 增量 {sch_d}（重复计数）")
     if pid_ns == 0:
         fails.append("负载 pid top 计数>0 但 wait_ns=0（内部不一致）")
 else:
     print("WARN  负载 pid 未进 offcpu.top（top-K 按累计时长取前 10，长睡守护进程会占满；"
           "per-pid 对账降级为信息，全局 ctxt 判据仍生效）")
 if sch_d is not None and sch_d == 0 and pid_count > 0 and pid_ns > 0:
-    print("INFO  /proc/<pid>/schedstat run_delay 增量为 0（内核 schedstats 关闭）——该旁证跳过")
+    print("INFO  /proc/<pid>/schedstat run_delay 增量为 0（内核 schedstats 关闭）——观测面无数据")
+elif sch_d is not None:
+    # 口径说明（x86 矩阵 49646703882 FAIL 复盘）：run_delay = 可运行但未上
+    # CPU 的排队时长，**自愿睡眠不计入**；offcpu wait_ns 是 schedule-out 到
+    # sched-in 的全窗口。两者口径不同且不构成 ⊆ 关系，只留观测不判红——
+    # 对账硬判由全局 ctxt 增量与 per-pid 切换增量承担。
+    print(f"INFO  schedstat run_delay 增量 {sch_d} ns 仅含运行队列排队（自愿睡眠不计入），"
+          f"与 offcpu wait_ns {pid_ns} 口径不同——观测面不判红")
 for x in fails:
     print("FAIL  " + x)
 print("RESULT=" + ("PASS" if not fails else "FAIL"))
