@@ -17,6 +17,7 @@
 | `io` | `interval` / `top_k` / `max_groups` | `30` / `16` / `512` | cgroup io.max / io.stat / io.cost（#72） |
 | `pressure` | `enabled` + `interval` | `false` / `10` | PSI `some/full`（#79，+15 序列/节点；默认关） |
 | `timex` | `enabled` + `interval` | `false` / `10` | adjtimex(2) 时钟状态 7 序列（#87，默认关） |
+| `cpufreq` | `enabled` + `interval` | `false` / `10` | CPU 调频 cur/max/governor（#91，CPU 数 × 2~3 序列；默认关） |
 | `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
 | `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
@@ -71,3 +72,14 @@
   字典 help 写明；jitter 未启用 PPS 内核消费者时为 0（内核原值，非伪造）。
 - adjtimex 失败（容器缺 SYS_TIME/内核不支持）→ 结构化 unsupported 进自观测。
 - 非 Linux 平台显式 unsupported（x/sys 仅 Linux 提供 Adjtimex 封装）。
+
+## #91 CPU 调频状态（cpufreq）
+
+- `cpufreq.enabled=true` 时读 `/sys/devices/system/cpu/cpu*/cpufreq/`，输出
+  `kernel_monitor.cpufreq.{scaling_frequency_hz, scaling_frequency_max_hz,
+  scaling_governor}`，标签 `cpu`（有界 = CPU 数）。
+- 口径：sysfs 频率值为 kHz，指标换算为 Hz（×1000，node_exporter cpufreq 同
+  口径）；`scaling_governor` 为文本值指标。与 hwmon 温度（disk-health 面的
+  #58）拼「温度 → 降频」证据链。
+- 离线 CPU 缺 cpufreq 目录 → 跳过不伪造 0；VM/容器/无调频驱动（整体无
+  cpu*/cpufreq）→ 结构化 unsupported。

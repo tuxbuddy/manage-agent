@@ -409,6 +409,22 @@ func emittedNames(t *testing.T) map[string]bool {
 	}
 	mv(timexTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// cpufreq（#91）：sysfs 夹具目录（cpu0 全量 + cpu1 无 cpufreq 目录模拟
+	// 离线跳过），覆盖 cur/max/governor 三类序列。
+	cpufreqRoot := t.TempDir()
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_cur_freq"), "2400000\n")
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_max_freq"), "3600000\n")
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_governor"), "performance\n")
+	if err := os.MkdirAll(filepath.Join(cpufreqRoot, "cpu1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cpufreqCfg := &config.AppConfig{}
+	cpufreqCfg.Cpufreq.Enabled = true
+	cpufreqCfg.Cpufreq.Interval = 10
+	cpufreqTask := kernel.NewCpufreqTask(cpufreqCfg)
+	cpufreqTask.SysCpuDir = cpufreqRoot
+	mv(cpufreqTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

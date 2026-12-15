@@ -96,6 +96,15 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"timex"`
 
+	// Cpufreq CPU 调频状态（#91）：cpu*/cpufreq 的 scaling_cur_freq /
+	// scaling_max_freq / scaling_governor，CPU 数 × 2~3 条序列（cpu 标签
+	// 有界）。**默认 false**：VM/容器/无调频驱动环境天生不支持；核数多的
+	// 节点序列增量明显，按节点角色显式开；未开启零读 sysfs 零序列。
+	Cpufreq struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"cpufreq"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -126,6 +135,10 @@ const (
 	// DefaultTimexInterval 是 timex 开启时的缺省采集间隔（#87）：
 	// 仅在 timex.enabled=true 且未配置 interval 时生效。
 	DefaultTimexInterval = 10
+
+	// DefaultCpufreqInterval 是 cpufreq 开启时的缺省采集间隔（#91）：
+	// 仅在 cpufreq.enabled=true 且未配置 interval 时生效。
+	DefaultCpufreqInterval = 10
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -167,6 +180,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Timex.Enabled && cfg.Timex.Interval <= 0 {
 		cfg.Timex.Interval = DefaultTimexInterval
+	}
+	if cfg.Cpufreq.Enabled && cfg.Cpufreq.Interval <= 0 {
+		cfg.Cpufreq.Interval = DefaultCpufreqInterval
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

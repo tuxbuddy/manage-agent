@@ -104,6 +104,35 @@ func TestNewAppConfig_TimexDefaults(t *testing.T) {
 	}
 }
 
+// TestNewAppConfig_CpufreqDefaults #91 cpufreq 双门：默认关不补 interval；
+// enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_CpufreqDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Cpufreq.Enabled {
+		t.Error("cpufreq.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\ncpufreq:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Cpufreq.Enabled || cfg.Cpufreq.Interval != DefaultCpufreqInterval {
+		t.Errorf("enabled cpufreq defaults wrong: %+v", cfg.Cpufreq)
+	}
+}
+
 // TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
 // false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
 // interval=10，默认关保持未注册。

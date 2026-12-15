@@ -88,6 +88,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewTimexTask(cfg))
 	}
 
+	// CPU 调频状态（#91）：sysfs cpufreq，CPU 数 × 2~3 条序列，默认关。
+	if cfg.Cpufreq.Enabled && cfg.Cpufreq.Interval > 0 {
+		tasks = append(tasks, kernel.NewCpufreqTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

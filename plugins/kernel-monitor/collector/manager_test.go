@@ -109,6 +109,44 @@ func TestNewManager_TimexEnabled(t *testing.T) {
 	}
 }
 
+// TestNewManager_CpufreqDefaultOff #91 cpufreq 默认关：配置了 interval 也
+// 不注册任务（enabled=false → 零读 sysfs 零序列）。
+func TestNewManager_CpufreqDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Cpufreq.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register cpufreq task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_TimexCpufreqSelectiveEnable #87/#91 各自独立开关。
+func TestNewManager_TimexCpufreqSelectiveEnable(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Enabled = true
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 {
+		t.Fatalf("only timex should register, got %d", len(mgr.Tasks))
+	}
+	cfg.Cpufreq.Enabled = true
+	cfg.Cpufreq.Interval = 10
+	mgr = NewManager(cfg)
+	if len(mgr.Tasks) != 2 {
+		t.Fatalf("expected [timex cpufreq], got %d", len(mgr.Tasks))
+	}
+	names := map[string]bool{}
+	for _, tk := range mgr.Tasks {
+		names[tk.GetName()] = true
+	}
+	if !names["timex"] || !names["cpufreq"] {
+		t.Fatalf("missing task: %v", names)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()

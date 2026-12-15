@@ -104,3 +104,11 @@ pressure:
 timex:
   enabled: false
   interval: 10
+
+# CPU 调频状态（#91：cpu*/cpufreq 的 scaling_cur_freq/scaling_max_freq/
+# scaling_governor，CPU 数 × 2~3 序列）。**enabled 默认 false**：VM/容器/
+# 无调频驱动环境天生不支持；核数多的节点序列增量明显——按节点角色显式开；
+# 开启后 interval 缺省 10s。sysfs 频率 kHz 已换算 Hz；离线 CPU 跳过不伪造 0。
+cpufreq:
+  enabled: false
+  interval: 10
