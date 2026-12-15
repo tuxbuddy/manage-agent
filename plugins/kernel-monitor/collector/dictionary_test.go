@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/io"
 	"github.com/tuxbuddy/manage-agent/plugins/kernel-monitor/collector/kernel"
@@ -186,6 +187,28 @@ func emittedNames(t *testing.T) map[string]bool {
 		t.Fatalf("io Collect: %v", err)
 	}
 	add(ioMetrics)
+
+	// pressure（#79）：夹具目录覆盖 some/full 全行。开关语义不改变字典
+	// 覆盖判据——白名单全集在 enabled=true 时产出，夹具显式开启收集产出
+	//（默认关的采集器，字典行与白名单仍须同批维护，与本采集器其余成员同纪律）。
+	psiCfg := &config.AppConfig{}
+	psiCfg.Pressure.Enabled = true
+	psiCfg.Pressure.Interval = 10
+	psiTask := kernel.NewPressureTask(psiCfg)
+	psiTask.PressureDir = t.TempDir()
+	psiWrite := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(psiTask.PressureDir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write psi fixture %s: %v", name, err)
+		}
+	}
+	psiWrite("cpu", "some avg10=0.10 avg300=1.50 avg_total=1230000.00\n")
+	psiWrite("memory", "some avg10=0.00 avg300=2.25 avg_total=987654.00\nfull avg10=0.00 avg300=0.75 avg_total=111111.00\n")
+	psiWrite("io", "some avg10=3.40 avg300=0.20 avg_total=555555.00\nfull avg10=1.10 avg300=0.05 avg_total=22222.00\n")
+	psiMetrics, err := psiTask.DoCollect(time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatalf("pressure DoCollect: %v", err)
+	}
+	add(psiMetrics)
 
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true

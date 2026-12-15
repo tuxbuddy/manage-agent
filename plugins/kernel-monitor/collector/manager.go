@@ -62,6 +62,12 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, io.NewIOTask(cfg))
 	}
 
+	// PSI 压力失速面（#79）：独立开关默认关——enabled 且 interval>0 才注册，
+	// 序列基数增量（+15/节点）由运维按节点角色决策（config.Pressure 注释）。
+	if cfg.Pressure.Enabled && cfg.Pressure.Interval > 0 {
+		tasks = append(tasks, kernel.NewPressureTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

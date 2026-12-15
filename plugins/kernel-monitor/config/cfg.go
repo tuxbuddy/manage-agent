@@ -58,6 +58,16 @@ type AppConfig struct {
 		MaxGroups int `yaml:"max_groups"`
 	} `yaml:"io"`
 
+	// Pressure PSI 压力失速面（#79）：/proc/pressure/{cpu,memory,io} 的
+	// some/full × avg10/avg300/avg_total。**独立 enabled 开关，默认 false**：
+	// 采集本身开销极低，但全节点开启会让控制面指标序列 +15/节点（cpu 无
+	// full 行，全集 15 项）——基数增量是运维决策而非采集器决策，故不随
+	// 插件默认出数；enabled=true 且 interval>0 才注册任务。
+	Pressure struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"pressure"`
+
 	// Filters 逐采集器字段过滤（#76），缺省不过滤（各采集器自带默认白名单
 	// 的见各自 New 构造函数：配置 included 覆盖默认白名单，excluded 叠加）。
 	Filters map[string]matcher.FilterSpec `yaml:"filters"`
@@ -69,6 +79,10 @@ const (
 	DefaultPushInterval = 60 // 推送缺省 60s
 	DefaultIOTopK       = 16 // io 面单轮 cgroup 发射上限
 	DefaultIOMaxGroups  = 512
+
+	// DefaultPressureInterval 是 PSI 开启时的缺省采集间隔（#79）：
+	// 仅在 pressure.enabled=true 且未配置 interval 时生效。
+	DefaultPressureInterval = 10
 )
 
 // NewAppConfig 从配置文件创建配置对象并补齐缺省值。
@@ -94,6 +108,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.IO.MaxGroups <= 0 {
 		cfg.IO.MaxGroups = DefaultIOMaxGroups
+	}
+	if cfg.Pressure.Enabled && cfg.Pressure.Interval <= 0 {
+		cfg.Pressure.Interval = DefaultPressureInterval
 	}
 	return &cfg, nil
 }

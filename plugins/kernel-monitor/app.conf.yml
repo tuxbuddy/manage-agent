@@ -55,3 +55,12 @@ io:
 #     excluded: ["^pgscan_"]                                      # 或在默认集上再裁
 #   netstat:
 #     excluded: ["^PruneCalled$", "^OfoPruned$"]
+
+# PSI 压力失速面（#79：/proc/pressure/{cpu,memory,io} 的 some/full ×
+# avg10/avg300/avg_total，全集 15 序列——cpu 无 full 行）。
+# **enabled 默认 false（独立开关）**：采集开销极低，但全节点开启会让控制面
+# 指标序列 +15/节点——基数增量由运维按节点角色决策（如数据库/网关节点开、
+# 边缘节点关）；开启后 interval 缺省 10s。
+pressure:
+  enabled: false
+  interval: 10
