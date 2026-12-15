@@ -96,3 +96,59 @@ container_attribution:
 pressure:
   enabled: false
   interval: 10
+
+# 时间同步状态（#87：adjtimex(2) 时钟偏移/频率/误差/同步状态，7 序列）。
+# **enabled 默认 false**：不是所有节点都跑 NTP/chrony（离线/边缘节点可能刻意
+# 不同步），按运维策略显式开；开启后 interval 缺省 10s。offset=0 不代表已同步，
+# 同步状态看 kernel_monitor.timex.sync_status（STA_UNSYNC 位）。
+timex:
+  enabled: false
+  interval: 10
+
+# CPU 调频状态（#91：cpu*/cpufreq 的 scaling_cur_freq/scaling_max_freq/
+# scaling_governor，CPU 数 × 2~3 序列）。**enabled 默认 false**：VM/容器/
+# 无调频驱动环境天生不支持；核数多的节点序列增量明显——按节点角色显式开；
+# 开启后 interval 缺省 10s。sysfs 频率 kHz 已换算 Hz；离线 CPU 跳过不伪造 0。
+cpufreq:
+  enabled: false
+  interval: 10
+
+# 宿主基础计数（#93：file-nr/file-max、熵池、tainted、procs_running/blocked、
+# forks、pid_max，常量 9 序列）。**enabled 默认 false**：开销可忽略但按
+# 「新能力默认关」纪律走开关，按节点角色/运维模板显式开；开启后 interval
+# 缺省 10s。缺文件逐项缺席不伪造 0，全部缺席 → unsupported。
+host_basics:
+  enabled: false
+  interval: 10
+
+# NUMA 内存面（#94：node*/meminfo 逐节点内存分类 + /proc/zoneinfo 逐 node/zone
+# 水位与 pgscan，序列 = node×16 + node×zone×11——4 节点机约百条级）。
+# **enabled 默认 false**：多 NUMA 大内存机型才需要，按节点角色显式开；开启后
+# interval 缺省 10s。无 /sys/devices/system/node（UMA 机/容器）→ unsupported；
+# 单节点机 node0 照常采。
+numa:
+  enabled: false
+  interval: 10
+
+# 网络软中断面（#90：/proc/net/softnet_stat 每 CPU 六列 + /proc/softirqs 每向量
+# 每 CPU 计数，序列 = CPU 数 ×（6+10）——96 核 ≈ 1500 条）。
+# **enabled 默认 false**：基数大，且只对高网络负载节点（网关/负载均衡/高包量）
+# 有诊断价值——按节点角色显式开；开启后 interval 缺省 10s。任一文件缺失 →
+# unsupported。
+softnet:
+  enabled: false
+  interval: 10
+
+# 任务延时核算（#86：taskstats generic netlink 逐 tgid 累计 → 窗口差分，
+# 8 资源 cpu/blkio/swapin/freepages/thrashing/compact/wpcopy/irq，宿主+容器行
+# = (1+容器数) × 8 序列，不做 per-pid series）。
+# **enabled 默认 false**：task_delayacct 是内核级开关（运行时开启只对之后
+# 启动的任务生效）、每轮逐任务 netlink 查询有成本——按节点角色（业务关键
+# 节点）显式开；开启后 interval 缺省 15s、max_tasks 缺省 2048（单轮查询
+# 任务数上限）。未开启不建 netlink socket、不遍历任务，零开销零序列。
+# 前提：sysctl kernel.task_delayacct=1（或内核参数 delayacct），未满足 →
+# 结构化 unsupported + 开启指引。
+delayacct:
+  enabled: false
+  interval: 15
+  max_tasks: 2048

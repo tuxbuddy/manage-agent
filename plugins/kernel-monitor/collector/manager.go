@@ -83,6 +83,36 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewPressureTask(cfg))
 	}
 
+	// 时间同步状态（#87）：adjtimex(2)，7 条宿主级序列，默认关。
+	if cfg.Timex.Enabled && cfg.Timex.Interval > 0 {
+		tasks = append(tasks, kernel.NewTimexTask(cfg))
+	}
+
+	// CPU 调频状态（#91）：sysfs cpufreq，CPU 数 × 2~3 条序列，默认关。
+	if cfg.Cpufreq.Enabled && cfg.Cpufreq.Interval > 0 {
+		tasks = append(tasks, kernel.NewCpufreqTask(cfg))
+	}
+
+	// 宿主基础计数（#93）：FD/熵池/taint/进程计数/pid 上限，9 条常量序列，默认关。
+	if cfg.HostBasics.Enabled && cfg.HostBasics.Interval > 0 {
+		tasks = append(tasks, kernel.NewHostBasicsTask(cfg))
+	}
+
+	// NUMA 内存面（#94）：node meminfo + zoneinfo 水位，默认关。
+	if cfg.Numa.Enabled && cfg.Numa.Interval > 0 {
+		tasks = append(tasks, kernel.NewNumaTask(cfg))
+	}
+
+	// 网络软中断面（#90）：softnet_stat 六列 + softirqs 向量计数，默认关。
+	if cfg.Softnet.Enabled && cfg.Softnet.Interval > 0 {
+		tasks = append(tasks, net.NewSoftnetTask(cfg))
+	}
+
+	// 任务延时核算（#86）：taskstats netlink 窗口差分，宿主+容器行，默认关。
+	if cfg.Delayacct.Enabled && cfg.Delayacct.Interval > 0 {
+		tasks = append(tasks, kernel.NewDelayacctTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

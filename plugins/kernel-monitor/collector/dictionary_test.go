@@ -390,6 +390,145 @@ func emittedNames(t *testing.T) map[string]bool {
 	}
 	add(psiMetrics)
 
+	// timex（#87）：注入 adjtimex 状态覆盖全部导出字段。开关默认关，字典行
+	// 仍须同批维护（与本文件其余默认关采集器同纪律）。
+	timexCfg := &config.AppConfig{}
+	timexCfg.Timex.Enabled = true
+	timexCfg.Timex.Interval = 10
+	timexTask := kernel.NewTimexTask(timexCfg)
+	timexTask.Read = func() (kernel.TimexState, error) {
+		return kernel.TimexState{
+			Offset:   -12345,
+			Freq:     65536 * 10, // 定点 ppm：65536×ppm → frequency_ppm=10
+			Maxerror: 250000,
+			Esterror: 5000,
+			Status:   0x0001, // STA_PLL：无 STA_UNSYNC
+			Tick:     10000,
+			Jitter:   25,
+		}, nil
+	}
+	mv(timexTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// cpufreq（#91）：sysfs 夹具目录（cpu0 全量 + cpu1 无 cpufreq 目录模拟
+	// 离线跳过），覆盖 cur/max/governor 三类序列。
+	cpufreqRoot := t.TempDir()
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_cur_freq"), "2400000\n")
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_max_freq"), "3600000\n")
+	writeC(filepath.Join(cpufreqRoot, "cpu0", "cpufreq", "scaling_governor"), "performance\n")
+	if err := os.MkdirAll(filepath.Join(cpufreqRoot, "cpu1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cpufreqCfg := &config.AppConfig{}
+	cpufreqCfg.Cpufreq.Enabled = true
+	cpufreqCfg.Cpufreq.Interval = 10
+	cpufreqTask := kernel.NewCpufreqTask(cpufreqCfg)
+	cpufreqTask.SysCpuDir = cpufreqRoot
+	mv(cpufreqTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// host_basics（#93）：sysctl 目录 + /proc/stat 夹具，覆盖全部 9 条序列。
+	hbFsDir := t.TempDir()
+	hbKernelDir := t.TempDir()
+	hbStat := filepath.Join(t.TempDir(), "stat")
+	writeC(filepath.Join(hbFsDir, "file-nr"), "19840\t0\t1048576\n")
+	writeC(filepath.Join(hbFsDir, "file-max"), "1048576\n")
+	writeC(filepath.Join(hbKernelDir, "random", "entropy_avail"), "3584\n")
+	writeC(filepath.Join(hbKernelDir, "random", "poolsize"), "4096\n")
+	writeC(filepath.Join(hbKernelDir, "tainted"), "4096\n")
+	writeC(filepath.Join(hbKernelDir, "pid_max"), "4194304\n")
+	writeC(hbStat, "cpu  100 0 200 3000 0 0 0 0 0 0\nintr 123456\nctxt 98765\nbtime 1600000000\nprocesses 67890\nprocs_running 3\nprocs_blocked 1\n")
+	hbCfg := &config.AppConfig{}
+	hbCfg.HostBasics.Enabled = true
+	hbCfg.HostBasics.Interval = 10
+	hbTask := kernel.NewHostBasicsTask(hbCfg)
+	hbTask.SysFsDir = hbFsDir
+	hbTask.SysKernelDir = hbKernelDir
+	hbTask.ProcStatPath = hbStat
+	mv(hbTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// numa（#94）：node0/meminfo 全白名单字段 + zoneinfo 全白名单字段
+	//（单 zone Normal + 单 zone DMA32 缺 pages_free 模拟字段缺席）。
+	numaRoot := t.TempDir()
+	var numaMem strings.Builder
+	for i, f := range kernel.DefaultNumaMeminfoFields {
+		numaMem.WriteString(fmt.Sprintf("Node 0 %s:  %d kB\n", f, 1000+i))
+	}
+	writeC(filepath.Join(numaRoot, "node0", "meminfo"), numaMem.String())
+	var numaZone strings.Builder
+	numaZone.WriteString("Node 0, zone      Normal\n")
+	for i, f := range kernel.DefaultZoneinfoFields {
+		name := strings.ReplaceAll(f, "pages_free", "pages free")
+		numaZone.WriteString(fmt.Sprintf("        %s  %d\n", name, 10+i))
+	}
+	numaZone.WriteString("        protection: (0 , 0 )\n")
+	numaZoneinfo := filepath.Join(t.TempDir(), "zoneinfo")
+	if err := os.WriteFile(numaZoneinfo, []byte(numaZone.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	numaCfg := &config.AppConfig{}
+	numaCfg.Numa.Enabled = true
+	numaCfg.Numa.Interval = 10
+	numaTask := kernel.NewNumaTask(numaCfg)
+	numaTask.SysNodeDir = numaRoot
+	numaTask.ProcZoneinfoPath = numaZoneinfo
+	mv(numaTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// softnet（#90）：15 列 softnet_stat 单 CPU 行 + 全向量 softirqs 单 CPU
+	// 夹具（列映射 v6.6+ 口径；cpu 标签有界）。
+	softnetDir := t.TempDir()
+	var snRow strings.Builder
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(&snRow, "%08x ", i+1)
+	}
+	writeC(filepath.Join(softnetDir, "softnet_stat"), snRow.String()+"\n")
+	var sqFile strings.Builder
+	sqFile.WriteString("           CPU0\n")
+	for vi, v := range net.DefaultSoftirqVectors {
+		fmt.Fprintf(&sqFile, "%10s: %d\n", v, vi*10)
+	}
+	writeC(filepath.Join(softnetDir, "softirqs"), sqFile.String())
+	softnetCfg := &config.AppConfig{}
+	softnetCfg.Softnet.Enabled = true
+	softnetCfg.Softnet.Interval = 10
+	softnetTask := net.NewSoftnetTask(softnetCfg)
+	softnetTask.SoftnetStatPath = filepath.Join(softnetDir, "softnet_stat")
+	softnetTask.SoftirqsPath = filepath.Join(softnetDir, "softirqs")
+	mv(softnetTask.DoCollect(time.Unix(1700000000, 0)))
+
+	// delayacct（#86）：注入 Fetch 快照（基线轮 + 差分轮），宿主行 8 资源 +
+	// 容器行 8 资源（复用上方容器归属夹具 baseDir 的 cgroup.procs pid=4321）。
+	delayCfg := &config.AppConfig{}
+	delayCfg.Delayacct.Enabled = true
+	delayCfg.Delayacct.Interval = 15
+	delayCfg.ContainerAttribution.Enabled = true
+	delayCfg.ContainerAttribution.TopK = 16
+	delayCfg.ContainerAttribution.MaxGroups = 512
+	delayCfg.ContainerAttribution.MaxDepth = 8
+	delayProbe := filepath.Join(t.TempDir(), "task_delayacct")
+	if err := os.WriteFile(delayProbe, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	delayTask := kernel.NewDelayacctTask(delayCfg)
+	delayTask.ProcDelayacctPath = delayProbe
+	delayTask.ContainerBase = baseDir
+	delayRound := 0
+	delayTask.Fetch = func(maxTasks int) ([]kernel.TaskDelaySample, error) {
+		delayRound++
+		base := uint64(0)
+		if delayRound > 1 {
+			base = 1000 // 第二轮起产生差分增量
+		}
+		acc := kernel.TaskDelayAccum{
+			CPU: base + 1, Blkio: base + 2, Swapin: base + 3, Freepages: base + 4,
+			Thrashing: base + 5, Compact: base + 6, Wpcopy: base + 7, IRQ: base + 8,
+		}
+		return []kernel.TaskDelaySample{
+			{Pid: pid, Accum: acc},  // pid=4321：容器夹具内的任务
+			{Pid: 7777, Accum: acc}, // 宿主独有任务
+		}, nil
+	}
+	mv(delayTask.DoCollect(time.Unix(1700000000, 0))) // 基线轮（无产出）
+	mv(delayTask.DoCollect(time.Unix(1700000015, 0))) // 差分轮（宿主+容器行）
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true

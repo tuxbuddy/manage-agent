@@ -84,6 +84,169 @@ func TestNewManager_NetExtDefaultOff(t *testing.T) {
 	}
 }
 
+// TestNewManager_TimexDefaultOff #87 timex 默认关：配置了 interval 也不注册
+// 任务（enabled=false → 零 adjtimex 调用零序列）。
+func TestNewManager_TimexDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register timex task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_TimexEnabled enabled+interval 才注册。
+func TestNewManager_TimexEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Enabled = true
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "timex" {
+		t.Fatalf("expected exactly [timex], got %v", mgr.Tasks)
+	}
+}
+
+// TestNewManager_CpufreqDefaultOff #91 cpufreq 默认关：配置了 interval 也
+// 不注册任务（enabled=false → 零读 sysfs 零序列）。
+func TestNewManager_CpufreqDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Cpufreq.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register cpufreq task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_TimexCpufreqSelectiveEnable #87/#91 各自独立开关。
+func TestNewManager_TimexCpufreqSelectiveEnable(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Timex.Enabled = true
+	cfg.Timex.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 {
+		t.Fatalf("only timex should register, got %d", len(mgr.Tasks))
+	}
+	cfg.Cpufreq.Enabled = true
+	cfg.Cpufreq.Interval = 10
+	mgr = NewManager(cfg)
+	if len(mgr.Tasks) != 2 {
+		t.Fatalf("expected [timex cpufreq], got %d", len(mgr.Tasks))
+	}
+	names := map[string]bool{}
+	for _, tk := range mgr.Tasks {
+		names[tk.GetName()] = true
+	}
+	if !names["timex"] || !names["cpufreq"] {
+		t.Fatalf("missing task: %v", names)
+	}
+}
+
+// TestNewManager_HostBasicsDefaultOff #93 host_basics 默认关：配置了 interval
+// 也不注册任务（enabled=false → 零读文件零序列）。
+func TestNewManager_HostBasicsDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.HostBasics.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register host_basics task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_HostBasicsEnabled enabled+interval 才注册。
+func TestNewManager_HostBasicsEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.HostBasics.Enabled = true
+	cfg.HostBasics.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "host_basics" {
+		t.Fatalf("expected exactly [host_basics], got %v", mgr.Tasks)
+	}
+}
+
+// TestNewManager_NumaDefaultOff #94 numa 默认关：配置了 interval 也不注册
+// 任务（enabled=false → 零读 sysfs/procfs 零序列）。
+func TestNewManager_NumaDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Numa.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register numa task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_NumaEnabled enabled+interval 才注册。
+func TestNewManager_NumaEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Numa.Enabled = true
+	cfg.Numa.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "numa" {
+		t.Fatalf("expected exactly [numa], got %v", mgr.Tasks)
+	}
+}
+
+// TestNewManager_SoftnetDefaultOff #90 softnet 默认关：配置了 interval 也不
+// 注册任务（enabled=false → 零读 proc 文件零序列）。
+func TestNewManager_SoftnetDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Softnet.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register softnet task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_SoftnetEnabled enabled+interval 才注册。
+func TestNewManager_SoftnetEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Softnet.Enabled = true
+	cfg.Softnet.Interval = 10
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "softnet" {
+		t.Fatalf("expected exactly [softnet], got %v", mgr.Tasks)
+	}
+}
+
+// TestNewManager_DelayacctDefaultOff #86 delayacct 默认关：配置了 interval
+// 也不注册任务（enabled=false → 不建 netlink、不遍历任务、零序列）。
+func TestNewManager_DelayacctDefaultOff(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Delayacct.Interval = 15
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 0 {
+		t.Fatalf("enabled=false must not register delayacct task, got %d", len(mgr.Tasks))
+	}
+	if got := mgr.Collect(); len(got) != 0 {
+		t.Fatalf("enabled=false must yield zero metrics, got %d", len(got))
+	}
+}
+
+// TestNewManager_DelayacctEnabled enabled+interval 才注册。
+func TestNewManager_DelayacctEnabled(t *testing.T) {
+	cfg := makeCfg()
+	cfg.Delayacct.Enabled = true
+	cfg.Delayacct.Interval = 15
+	mgr := NewManager(cfg)
+	if len(mgr.Tasks) != 1 || mgr.Tasks[0].GetName() != "delayacct" {
+		t.Fatalf("expected exactly [delayacct], got %v", mgr.Tasks)
+	}
+}
+
 // TestNewManager_NetExtSelectiveEnable 每个补面独立开关（只开哪个注册哪个）。
 func TestNewManager_NetExtSelectiveEnable(t *testing.T) {
 	cfg := makeCfg()

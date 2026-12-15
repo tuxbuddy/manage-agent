@@ -87,6 +87,63 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"pressure"`
 
+	// Timex 时间同步状态（#87）：adjtimex(2) 的 offset/freq/maxerror/
+	// esterror/status(sync)/tick/jitter，7 条宿主级序列。**默认 false**：
+	// 不是所有节点都跑 NTP/chrony（离线/边缘节点可能刻意不同步），按运维
+	// 策略显式开；未开启零 syscall 零序列。
+	Timex struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"timex"`
+
+	// Cpufreq CPU 调频状态（#91）：cpu*/cpufreq 的 scaling_cur_freq /
+	// scaling_max_freq / scaling_governor，CPU 数 × 2~3 条序列（cpu 标签
+	// 有界）。**默认 false**：VM/容器/无调频驱动环境天生不支持；核数多的
+	// 节点序列增量明显，按节点角色显式开；未开启零读 sysfs 零序列。
+	Cpufreq struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"cpufreq"`
+
+	// HostBasics 宿主基础计数（#93）：file-nr/file-max、熵池、tainted、
+	// procs_running/blocked、forks、pid_max，常量 9 条宿主级序列。**默认
+	// false**：开销可忽略但按「新能力默认关」纪律走开关，按节点角色/运维
+	// 模板显式开；未开启零读文件零序列。
+	HostBasics struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"host_basics"`
+
+	// Numa NUMA 内存面（#94）：node*/meminfo 白名单 16 字段 + zoneinfo
+	// 水位/pgscan 11 字段，序列 = node×字段 + node×zone×字段（4 节点机约
+	// 百条级，有界但显著）。**默认 false**：多 NUMA 大内存机型才需要，
+	// 按节点角色显式开；未开启零读 sysfs/procfs 零序列。
+	Numa struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"numa"`
+
+	// Softnet 网络软中断面（#90）：/proc/net/softnet_stat 每 CPU 六列 +
+	// /proc/softirqs 每向量每 CPU 计数，序列 = CPU 数 ×（6+10）。**默认
+	// false**：大核数节点基数明显（96 核 ≈ 1500 条），只对高网络负载节点
+	//（网关/负载均衡/高包量）有诊断价值——按节点角色显式开；未开启零读
+	// proc 文件零序列。
+	Softnet struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"softnet"`
+
+	// Delayacct 任务延时核算（#86）：taskstats generic netlink 逐任务累计
+	// → 窗口差分 → 宿主 + 容器行（8 资源 × (1+容器数)，有界）。**默认
+	// false**：task_delayacct 是内核级开关（运行时开启只对新任务生效）、
+	// 每轮逐任务 netlink 查询有成本——按节点角色（业务关键节点）显式开；
+	// 未开启不建 netlink socket、不遍历任务，零开销零序列。
+	Delayacct struct {
+		Enabled  bool `yaml:"enabled"`   // 默认 false；显式开启
+		Interval int  `yaml:"interval"`  // 采集间隔（秒）
+		MaxTasks int  `yaml:"max_tasks"` // 单轮查询任务数上限（0 → 默认 2048）
+	} `yaml:"delayacct"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -113,6 +170,34 @@ const (
 	// DefaultPressureInterval 是 PSI 开启时的缺省采集间隔（#79）：
 	// 仅在 pressure.enabled=true 且未配置 interval 时生效。
 	DefaultPressureInterval = 10
+
+	// DefaultTimexInterval 是 timex 开启时的缺省采集间隔（#87）：
+	// 仅在 timex.enabled=true 且未配置 interval 时生效。
+	DefaultTimexInterval = 10
+
+	// DefaultCpufreqInterval 是 cpufreq 开启时的缺省采集间隔（#91）：
+	// 仅在 cpufreq.enabled=true 且未配置 interval 时生效。
+	DefaultCpufreqInterval = 10
+
+	// DefaultHostBasicsInterval 是 host_basics 开启时的缺省采集间隔（#93）：
+	// 仅在 host_basics.enabled=true 且未配置 interval 时生效。
+	DefaultHostBasicsInterval = 10
+
+	// DefaultNumaInterval 是 numa 开启时的缺省采集间隔（#94）：
+	// 仅在 numa.enabled=true 且未配置 interval 时生效。
+	DefaultNumaInterval = 10
+
+	// DefaultSoftnetInterval 是 softnet 开启时的缺省采集间隔（#90）：
+	// 仅在 softnet.enabled=true 且未配置 interval 时生效。
+	DefaultSoftnetInterval = 10
+
+	// DefaultDelayacctInterval 是 delayacct 开启时的缺省采集间隔（#86，
+	// issue 建议 15s）：仅在 delayacct.enabled=true 且未配置 interval 时生效。
+	DefaultDelayacctInterval = 15
+
+	// DefaultDelayacctMaxTasks 是 delayacct 单轮查询任务数上限缺省值（#86）：
+	// /proc 任务数的有界遍历预算，防任务数爆炸拖垮采集。
+	DefaultDelayacctMaxTasks = 2048
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -151,6 +236,27 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.Pressure.Enabled && cfg.Pressure.Interval <= 0 {
 		cfg.Pressure.Interval = DefaultPressureInterval
+	}
+	if cfg.Timex.Enabled && cfg.Timex.Interval <= 0 {
+		cfg.Timex.Interval = DefaultTimexInterval
+	}
+	if cfg.Cpufreq.Enabled && cfg.Cpufreq.Interval <= 0 {
+		cfg.Cpufreq.Interval = DefaultCpufreqInterval
+	}
+	if cfg.HostBasics.Enabled && cfg.HostBasics.Interval <= 0 {
+		cfg.HostBasics.Interval = DefaultHostBasicsInterval
+	}
+	if cfg.Numa.Enabled && cfg.Numa.Interval <= 0 {
+		cfg.Numa.Interval = DefaultNumaInterval
+	}
+	if cfg.Softnet.Enabled && cfg.Softnet.Interval <= 0 {
+		cfg.Softnet.Interval = DefaultSoftnetInterval
+	}
+	if cfg.Delayacct.Enabled && cfg.Delayacct.Interval <= 0 {
+		cfg.Delayacct.Interval = DefaultDelayacctInterval
+	}
+	if cfg.Delayacct.MaxTasks <= 0 {
+		cfg.Delayacct.MaxTasks = DefaultDelayacctMaxTasks
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

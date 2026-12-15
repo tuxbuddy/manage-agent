@@ -72,6 +72,186 @@ func TestNewAppConfig_Defaults(t *testing.T) {
 	}
 }
 
+// TestNewAppConfig_TimexDefaults #87 timex 双门：enabled=false（默认）不补
+// interval、不注册；enabled=true 且未配 interval 补缺省 10s。
+func TestNewAppConfig_TimexDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\ntimex:\n  enabled: false\n  interval: 10\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Timex.Enabled {
+		t.Error("timex.enabled must default false")
+	}
+	if cfg.Timex.Interval != 10 {
+		t.Errorf("disabled timex explicit interval = %d, want 10", cfg.Timex.Interval)
+	}
+
+	content = "app:\n  log_level: debug\ntimex:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Timex.Enabled || cfg.Timex.Interval != DefaultTimexInterval {
+		t.Errorf("enabled timex defaults wrong: %+v", cfg.Timex)
+	}
+}
+
+// TestNewAppConfig_CpufreqDefaults #91 cpufreq 双门：默认关不补 interval；
+// enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_CpufreqDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Cpufreq.Enabled {
+		t.Error("cpufreq.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\ncpufreq:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Cpufreq.Enabled || cfg.Cpufreq.Interval != DefaultCpufreqInterval {
+		t.Errorf("enabled cpufreq defaults wrong: %+v", cfg.Cpufreq)
+	}
+}
+
+// TestNewAppConfig_HostBasicsDefaults #93 host_basics 双门：默认关不补
+// interval；enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_HostBasicsDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.HostBasics.Enabled {
+		t.Error("host_basics.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\nhost_basics:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.HostBasics.Enabled || cfg.HostBasics.Interval != DefaultHostBasicsInterval {
+		t.Errorf("enabled host_basics defaults wrong: %+v", cfg.HostBasics)
+	}
+}
+
+// TestNewAppConfig_NumaDefaults #94 numa 双门：默认关不补 interval；
+// enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_NumaDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Numa.Enabled {
+		t.Error("numa.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\nnuma:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Numa.Enabled || cfg.Numa.Interval != DefaultNumaInterval {
+		t.Errorf("enabled numa defaults wrong: %+v", cfg.Numa)
+	}
+}
+
+// TestNewAppConfig_SoftnetDefaults #90 softnet 双门：默认关不补 interval；
+// enabled=true 未配 interval 补缺省 10s。
+func TestNewAppConfig_SoftnetDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Softnet.Enabled {
+		t.Error("softnet.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\nsoftnet:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Softnet.Enabled || cfg.Softnet.Interval != DefaultSoftnetInterval {
+		t.Errorf("enabled softnet defaults wrong: %+v", cfg.Softnet)
+	}
+}
+
+// TestNewAppConfig_DelayacctDefaults #86 delayacct 双门：默认关不补缺省值；
+// enabled=true 未配置时补 interval 15s / max_tasks 2048。
+func TestNewAppConfig_DelayacctDefaults(t *testing.T) {
+	path := t.TempDir() + "/app.conf.yml"
+	content := "app:\n  log_level: debug\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if cfg.Delayacct.Enabled {
+		t.Error("delayacct.enabled must default false")
+	}
+
+	content = "app:\n  log_level: debug\ndelayacct:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err = NewAppConfig(path)
+	if err != nil {
+		t.Fatalf("NewAppConfig: %v", err)
+	}
+	if !cfg.Delayacct.Enabled || cfg.Delayacct.Interval != DefaultDelayacctInterval {
+		t.Errorf("enabled delayacct defaults wrong: %+v", cfg.Delayacct)
+	}
+	if cfg.Delayacct.MaxTasks != DefaultDelayacctMaxTasks {
+		t.Errorf("delayacct max_tasks default = %d, want %d", cfg.Delayacct.MaxTasks, DefaultDelayacctMaxTasks)
+	}
+}
+
 // TestNewAppConfig_ContainerAttributionAndNetExtDefaults：容器归属默认
 // false + 基数上限缺省对齐 #69；#85 四个网络补面开关开启时才补缺省
 // interval=10，默认关保持未注册。
