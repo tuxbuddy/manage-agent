@@ -120,3 +120,12 @@ cpufreq:
 host_basics:
   enabled: false
   interval: 10
+
+# NUMA 内存面（#94：node*/meminfo 逐节点内存分类 + /proc/zoneinfo 逐 node/zone
+# 水位与 pgscan，序列 = node×16 + node×zone×11——4 节点机约百条级）。
+# **enabled 默认 false**：多 NUMA 大内存机型才需要，按节点角色显式开；开启后
+# interval 缺省 10s。无 /sys/devices/system/node（UMA 机/容器）→ unsupported；
+# 单节点机 node0 照常采。
+numa:
+  enabled: false
+  interval: 10

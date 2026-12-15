@@ -98,6 +98,11 @@ func NewManager(cfg *config.AppConfig) *Manager {
 		tasks = append(tasks, kernel.NewHostBasicsTask(cfg))
 	}
 
+	// NUMA 内存面（#94）：node meminfo + zoneinfo 水位，默认关。
+	if cfg.Numa.Enabled && cfg.Numa.Interval > 0 {
+		tasks = append(tasks, kernel.NewNumaTask(cfg))
+	}
+
 	return &Manager{cfg: cfg, Tasks: tasks}
 }
 

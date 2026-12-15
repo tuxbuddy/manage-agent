@@ -19,6 +19,7 @@
 | `timex` | `enabled` + `interval` | `false` / `10` | adjtimex(2) 时钟状态 7 序列（#87，默认关） |
 | `cpufreq` | `enabled` + `interval` | `false` / `10` | CPU 调频 cur/max/governor（#91，CPU 数 × 2~3 序列；默认关） |
 | `host_basics` | `enabled` + `interval` | `false` / `10` | FD/熵池/taint/进程计数/pid 上限 9 序列（#93，默认关） |
+| `numa` | `enabled` + `interval` | `false` / `10` | node meminfo 16 字段 + zoneinfo 水位 11 字段（#94，node×zone 放大；默认关） |
 | `container_attribution` | `enabled` + `top_k` / `max_groups` / `max_depth` | `false` / `16` / `512` / `8` | 逐容器行（#82，复用 #69 归属引擎；默认关） |
 | `net.conntrack` | `enabled` + `interval` | `false` / `10` | nf_conntrack 占用/容量（#85，默认关） |
 | `net.qdisc` | `enabled` + `interval` | `false` / `10` | 根 qdisc 统计（#85，rtnetlink，默认关） |
@@ -98,3 +99,18 @@
   落本 collector（向后兼容）。
 - 缺文件（老内核/容器/受限环境）→ 逐项缺席不伪造 0；全部缺席 → 结构化
   unsupported。
+
+## #94 NUMA 内存面（numa）
+
+- `numa.enabled=true` 时读 `/sys/devices/system/node/node*/meminfo`（白名单
+  16 字段）与 `/proc/zoneinfo`（白名单 11 字段：pages_free/min/low/high/
+  managed/spanned/present/pgscan_*/pgsteal_*），输出
+  `kernel_monitor.numa.meminfo.<Field>`（标签 node）与
+  `kernel_monitor.zoneinfo.<field>`（标签 node/zone，zone 为有界枚举）。
+- 口径：与 buddyinfo（#70）对齐 node/zone 标签；meminfo 单位 kB 不换算
+  （vmstat 同纪律）；NUMA 节点间内存不均、zone 水位告急（kswapd 抖动）会被
+  全局 meminfo/vmstat 平均值掩盖，本面按节点/zone 拆开。
+- 兼容：meminfo 行形态兼容现代 `Node 0 MemTotal: … kB` 与旧版
+  `Node 0 Node 0 Total: …` 两种布局；老内核缺 pgscan_* 字段 → 该字段缺席。
+  `/sys/devices/system/node` 缺失（UMA 机/容器）→ 结构化 unsupported；
+  单节点机 node0 照常采（D3-A）。

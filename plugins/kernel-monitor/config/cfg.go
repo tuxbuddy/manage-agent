@@ -114,6 +114,15 @@ type AppConfig struct {
 		Interval int  `yaml:"interval"` // 采集间隔（秒）
 	} `yaml:"host_basics"`
 
+	// Numa NUMA 内存面（#94）：node*/meminfo 白名单 16 字段 + zoneinfo
+	// 水位/pgscan 11 字段，序列 = node×字段 + node×zone×字段（4 节点机约
+	// 百条级，有界但显著）。**默认 false**：多 NUMA 大内存机型才需要，
+	// 按节点角色显式开；未开启零读 sysfs/procfs 零序列。
+	Numa struct {
+		Enabled  bool `yaml:"enabled"`  // 默认 false；显式开启
+		Interval int  `yaml:"interval"` // 采集间隔（秒）
+	} `yaml:"numa"`
+
 	// ContainerAttribution 容器归属（#82，复用 #69 归属引擎）：
 	// **默认 false**——未开启时各 collector 行为与现状逐字段一致，不扫
 	// 容器 cgroup、不读 /proc/<pid>/net，零增量开销零新序列；开启后各
@@ -152,6 +161,10 @@ const (
 	// DefaultHostBasicsInterval 是 host_basics 开启时的缺省采集间隔（#93）：
 	// 仅在 host_basics.enabled=true 且未配置 interval 时生效。
 	DefaultHostBasicsInterval = 10
+
+	// DefaultNumaInterval 是 numa 开启时的缺省采集间隔（#94）：
+	// 仅在 numa.enabled=true 且未配置 interval 时生效。
+	DefaultNumaInterval = 10
 
 	// DefaultNetExtInterval 是网络设备深度补面（#85：conntrack/qdisc/
 	// hw_drop/rdma_link）开启时的缺省采集间隔：仅在 enabled=true 且未配置
@@ -199,6 +212,9 @@ func NewAppConfig(path string) (*AppConfig, error) {
 	}
 	if cfg.HostBasics.Enabled && cfg.HostBasics.Interval <= 0 {
 		cfg.HostBasics.Interval = DefaultHostBasicsInterval
+	}
+	if cfg.Numa.Enabled && cfg.Numa.Interval <= 0 {
+		cfg.Numa.Interval = DefaultNumaInterval
 	}
 	if cfg.Net.Conntrack.Enabled && cfg.Net.Conntrack.Interval <= 0 {
 		cfg.Net.Conntrack.Interval = DefaultNetExtInterval

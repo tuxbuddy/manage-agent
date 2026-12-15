@@ -445,6 +445,33 @@ func emittedNames(t *testing.T) map[string]bool {
 	hbTask.ProcStatPath = hbStat
 	mv(hbTask.DoCollect(time.Unix(1700000000, 0)))
 
+	// numa（#94）：node0/meminfo 全白名单字段 + zoneinfo 全白名单字段
+	//（单 zone Normal + 单 zone DMA32 缺 pages_free 模拟字段缺席）。
+	numaRoot := t.TempDir()
+	var numaMem strings.Builder
+	for i, f := range kernel.DefaultNumaMeminfoFields {
+		numaMem.WriteString(fmt.Sprintf("Node 0 %s:  %d kB\n", f, 1000+i))
+	}
+	writeC(filepath.Join(numaRoot, "node0", "meminfo"), numaMem.String())
+	var numaZone strings.Builder
+	numaZone.WriteString("Node 0, zone      Normal\n")
+	for i, f := range kernel.DefaultZoneinfoFields {
+		name := strings.ReplaceAll(f, "pages_free", "pages free")
+		numaZone.WriteString(fmt.Sprintf("        %s  %d\n", name, 10+i))
+	}
+	numaZone.WriteString("        protection: (0 , 0 )\n")
+	numaZoneinfo := filepath.Join(t.TempDir(), "zoneinfo")
+	if err := os.WriteFile(numaZoneinfo, []byte(numaZone.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	numaCfg := &config.AppConfig{}
+	numaCfg.Numa.Enabled = true
+	numaCfg.Numa.Interval = 10
+	numaTask := kernel.NewNumaTask(numaCfg)
+	numaTask.SysNodeDir = numaRoot
+	numaTask.ProcZoneinfoPath = numaZoneinfo
+	mv(numaTask.DoCollect(time.Unix(1700000000, 0)))
+
 	// 采集器自观测三件套（#75，Manager.Collect 恒产出）
 	got[MetricCollectorDuration] = true
 	got[MetricCollectorSuccess] = true
