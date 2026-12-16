@@ -59,20 +59,37 @@ func main() {
 		return
 	}
 
-	node, err := relay.New(*cfg, logger)
+	// OPEN 审计默认关：关闭时不建 reporter/goroutine，节点不产生审计事件。
+	var audit *auditReporter
+	opts := relay.Options{}
+	if cfg.Audit.Enabled {
+		audit = newAuditReporter(ctx, *cfg, logger)
+		opts.AuditSink = audit.Sink
+	}
+	node, err := relay.NewWithOptions(*cfg, logger, opts)
 	if err != nil {
+		if audit != nil {
+			audit.Close()
+		}
 		logger.Error("init relay node failed", "err", err)
 		os.Exit(1)
 	}
 	logger.Info("relay node starting", "node_id", cfg.NodeID, "listen", cfg.Listen,
 		"links", len(cfg.Links), "expose", len(cfg.Expose), "ingress", len(cfg.Ingress),
-		"tls", cfg.TLS.EnabledForUse(), "telemetry", cfg.Telemetry.Enabled)
+		"tls", cfg.TLS.EnabledForUse(), "telemetry", cfg.Telemetry.Enabled, "audit", cfg.Audit.Enabled)
 	// 运行态自观测默认关：关闭时 startTelemetry 不建 goroutine/ticker、不触发 SDK 握手。
 	if err := startTelemetry(ctx, *cfg, node.Stats, logger); err != nil {
+		if audit != nil {
+			audit.Close()
+		}
 		logger.Error("init relay telemetry failed", "err", err)
 		os.Exit(1)
 	}
-	if err := node.Run(ctx); err != nil {
+	err = node.Run(ctx)
+	if audit != nil {
+		audit.Close()
+	}
+	if err != nil {
 		logger.Error("relay node stopped with error", "err", err)
 		os.Exit(1)
 	}

@@ -87,8 +87,9 @@ type Node struct {
 	caCert    *x509.Certificate
 	crl       *crlChecker
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancel    context.CancelFunc
+	auditSink func(OpenAuditEvent)
 
 	wg        sync.WaitGroup
 	listeners []net.Listener
@@ -148,6 +149,11 @@ type Stats struct {
 
 // New 构造节点并校验配置/TLS 材料（不监听、不拨号，Run 才启动）。
 func New(cfg config.Config, log *slog.Logger) (*Node, error) {
+	return NewWithOptions(cfg, log, Options{})
+}
+
+// NewWithOptions 构造节点并注入可选依赖（OPEN 审计 sink 等）。
+func NewWithOptions(cfg config.Config, log *slog.Logger, opts Options) (*Node, error) {
 	if !cfg.Enabled {
 		return nil, fmt.Errorf("relay is disabled (relay.enabled=false)")
 	}
@@ -159,9 +165,10 @@ func New(cfg config.Config, log *slog.Logger) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg:      cfg,
-		log:      log.With("node_id", cfg.NodeID),
-		children: make(map[string]*peerSession),
+		cfg:       cfg,
+		log:       log.With("node_id", cfg.NodeID),
+		children:  make(map[string]*peerSession),
+		auditSink: opts.AuditSink,
 	}
 	if cfg.TLS.EnabledForUse() {
 		if err := n.initTLS(); err != nil {
@@ -741,6 +748,10 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 		reject(ErrCodeBadRequest, "target and service are required")
 		return
 	}
+	if err := n.authorizeOpen(req.Origin, req.Target, req.Service); err != nil {
+		reject(normalizeOpenResultCode(CodeOf(err)), err.Error())
+		return
+	}
 
 	if req.Target == n.cfg.NodeID {
 		_ = stream.SetReadDeadline(time.Time{})
@@ -858,53 +869,62 @@ func allowOrigin(allowed []string, origin string) bool {
 // Dial 通过中继网络向 target 节点的 service 建立一条字节流连接。
 // 返回的 net.Conn 关闭即结束会话；失败返回 *RelayError（CodeOf 取错误码）。
 func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, error) {
+	start := time.Now()
+	traceID := newTraceID()
+	origin := n.cfg.NodeID
+	target = strings.TrimSpace(target)
+	service = strings.TrimSpace(service)
+	baseReq := OpenRequest{Target: target, Service: service, TraceID: traceID, Origin: origin}
 	recordFailure := func(code, message string, req OpenRequest) (net.Conn, error) {
 		code = normalizeOpenResultCode(code)
 		n.recordOpenResult(code)
 		n.logOpenRejected(code, req, message)
+		n.emitOpenAudit(OpenAuditEvent{
+			TraceID: req.TraceID, NodeID: origin, Origin: req.Origin, Target: req.Target, Service: req.Service,
+			Result: code, DurationMs: time.Since(start).Milliseconds(),
+			ObservedAt: start.UTC().Format(time.RFC3339Nano),
+		})
 		return nil, &RelayError{Code: code, Message: message}
 	}
 	if n.closed.Load() {
-		return recordFailure(ErrCodeUnreachable, "relay node is closed",
-			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
+		return recordFailure(ErrCodeUnreachable, "relay node is closed", baseReq)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	target = strings.TrimSpace(target)
-	service = strings.TrimSpace(service)
 	if target == "" || service == "" {
-		return recordFailure(ErrCodeBadRequest, "target and service are required",
-			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
+		return recordFailure(ErrCodeBadRequest, "target and service are required", baseReq)
+	}
+	if err := n.authorizeOpen(origin, target, service); err != nil {
+		return recordFailure(CodeOf(err), err.Error(), baseReq)
+	}
+	auditEvent := OpenAuditEvent{
+		TraceID: traceID, NodeID: origin, Origin: origin, Target: target, Service: service,
+		ObservedAt: start.UTC().Format(time.RFC3339Nano),
 	}
 	if target == n.cfg.NodeID {
 		conn, err := n.dialLocal(ctx, service)
 		if err != nil {
-			code := normalizeOpenResultCode(CodeOf(err))
-			n.recordOpenResult(code)
-			n.logOpenRejected(code, OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID}, err.Error())
-			return nil, err
+			return recordFailure(CodeOf(err), err.Error(), baseReq)
 		}
 		n.recordOpenResult(OpenResultOK)
-		return conn, nil
+		return n.wrapAuditConn(n.countConn(conn), auditEvent, start), nil
 	}
 	child := n.matchChild(target)
 	if child == nil {
-		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target),
-			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
+		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target), baseReq)
 	}
 	openTimeout := n.openTimeout()
 	stream, err := openStreamTimeout(child.sess, openTimeout)
 	if err != nil {
-		return recordFailure(ErrCodeUnreachable, "next hop tunnel closed",
-			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
+		return recordFailure(ErrCodeUnreachable, "next hop tunnel closed", baseReq)
 	}
 	req := OpenRequest{
 		V:       ProtocolVersion,
 		Target:  target,
 		Service: service,
-		TraceID: newTraceID(),
-		Origin:  n.cfg.NodeID,
+		TraceID: traceID,
+		Origin:  origin,
 		Hops:    n.hopLimit(),
 	}
 	if deadline, ok := ctx.Deadline(); ok {
@@ -944,12 +964,10 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 	if !resp.OK {
 		_ = stream.Close()
 		code := normalizeOpenResultCode(resp.Error)
-		n.recordOpenResult(code)
-		n.logOpenRejected(code, req, resp.Message)
-		return nil, &RelayError{Code: code, Message: resp.Message}
+		return recordFailure(code, resp.Message, req)
 	}
 	n.recordOpenResult(OpenResultOK)
-	return n.countConn(stream), nil
+	return n.wrapAuditConn(n.countConn(stream), auditEvent, start), nil
 }
 
 func (n *Node) dialLocal(ctx context.Context, service string) (net.Conn, error) {

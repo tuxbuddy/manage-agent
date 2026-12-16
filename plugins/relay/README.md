@@ -56,6 +56,16 @@ relay:
   telemetry:                        # 运行态指标上报（默认关：零 SDK 握手/零序列/零额外 goroutine）
     enabled: false
     push_interval: 60s
+  acl:                              # 访问控制（默认关；开启后默认拒绝、deny 优先）
+    enabled: false
+    rules:
+      - source_prefix: /dc1         # OPEN origin 前缀
+        target_prefix: /dc1/zone-b  # target 节点前缀
+        services: [http]            # 留空 = 任意服务
+        action: allow               # allow | deny
+        enabled: true
+  audit:                            # OPEN 审计上报（默认关）
+    enabled: false
 ```
 
 ## 线协议
@@ -101,6 +111,17 @@ relay:
 
 结构化日志：隧道建立/断开、OPEN 拒绝（`trace_id` / `origin` / `target` / `service`
 有界截断到 128 字节，按秒采样最多 20 条/秒防刷屏）。
+
+## 访问控制与 OPEN 审计（默认关）
+
+- `relay.acl.enabled` 默认 `false`：关闭时不做任何裁决，行为与 r32 逐字节一致。
+  开启后入口 `Dial`/中继接收 `OPEN` 均按规则裁决：deny 规则优先，命中 allow 放行，
+  未匹配任何规则默认拒绝（`denied`，入口即拒、下游零 stream）；端点 `expose.allow_from`
+  仍做二次校验（取交集）。
+- `relay.audit.enabled` 默认 `false`：关闭时不建 reporter/goroutine、不产生事件。
+  开启后入口节点记录每次 OPEN 的 trace_id/node_id/origin/target/service/result/
+  duration_ms/bytes，按 1s 批量编码为 `PluginData(data_type=43)` 经插件 SDK 推给
+  agent，走 events 级遥测通道（spool 补发）上报控制面。
 
 ## 构建
 

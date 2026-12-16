@@ -36,6 +36,31 @@ const (
 	DefaultTelemetryPushInterval = "60s"
 )
 
+// ACLRule 是一条访问控制规则：source_prefix 匹配 OPEN origin，
+// target_prefix 匹配 target，Services 为空表示任意服务；action 取 allow/deny，
+// deny 优先；Enabled 缺省 true（显式 false 可临时停用）。
+type ACLRule struct {
+	SourcePrefix string   `yaml:"source_prefix" json:"source_prefix"`
+	TargetPrefix string   `yaml:"target_prefix" json:"target_prefix"`
+	Services     []string `yaml:"services,omitempty" json:"services,omitempty"`
+	Action       string   `yaml:"action" json:"action"`
+	Enabled      *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
+// IsEnabled 返回规则是否启用（缺省启用）。
+func (r ACLRule) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
+
+// ACLConfig 是访问控制配置；Enabled=false 时不做任何裁决（r32 行为）。
+type ACLConfig struct {
+	Enabled bool      `yaml:"enabled" json:"enabled"`
+	Rules   []ACLRule `yaml:"rules,omitempty" json:"rules,omitempty"`
+}
+
+// AuditConfig 是 OPEN 审计采集/上报开关（默认关闭）。
+type AuditConfig struct {
+	Enabled bool `yaml:"enabled" json:"enabled"`
+}
+
 // Config 是一个中继节点的全部配置。
 type Config struct {
 	// Enabled 是节点总开关，默认 false：关闭时零监听、零出站。
@@ -48,6 +73,10 @@ type Config struct {
 	Links []Link `yaml:"links" json:"links"`
 	// TLS 是逐跳 mTLS 配置；三项都配置才启用 TLS（否则明文并告警）。
 	TLS TLSConfig `yaml:"tls" json:"tls"`
+	// ACL 是访问控制配置（manage-service#82，默认关闭）。
+	ACL ACLConfig `yaml:"acl" json:"acl"`
+	// Audit 是 OPEN 审计上报开关（默认关闭）。
+	Audit AuditConfig `yaml:"audit" json:"audit"`
 	// Expose 是本节点作为端点的服务白名单（服务名 → 本地地址 + 来源 ACL）。
 	Expose []Expose `yaml:"expose" json:"expose"`
 	// Ingress 是本节点作为入口的本地端口转发（本地监听 → target/service）。
@@ -297,6 +326,27 @@ func (c *Config) Validate() error {
 		d, err := time.ParseDuration(strings.TrimSpace(c.Telemetry.PushInterval))
 		if err != nil || d <= 0 {
 			return fmt.Errorf("telemetry.push_interval: must be a positive duration (e.g. 60s)")
+		}
+	}
+	for i, rule := range c.ACL.Rules {
+		if err := ValidatePrefix(rule.SourcePrefix); err != nil {
+			return fmt.Errorf("acl.rules[%d].source_prefix: %w", i, err)
+		}
+		if err := ValidatePrefix(rule.TargetPrefix); err != nil {
+			return fmt.Errorf("acl.rules[%d].target_prefix: %w", i, err)
+		}
+		action := strings.ToLower(strings.TrimSpace(rule.Action))
+		if action != "allow" && action != "deny" {
+			return fmt.Errorf("acl.rules[%d].action must be allow or deny", i)
+		}
+		if len(rule.Services) > 32 {
+			return fmt.Errorf("acl.rules[%d]: too many services (max 32)", i)
+		}
+		for j, svc := range rule.Services {
+			svc = strings.TrimSpace(svc)
+			if svc == "" {
+				return fmt.Errorf("acl.rules[%d].services[%d] is empty", i, j)
+			}
 		}
 	}
 	return nil

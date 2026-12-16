@@ -43,6 +43,7 @@ const (
 const (
 	dataTypeBPFHistogram   agent.DataType = 41
 	dataTypeBPFKernelEvent agent.DataType = 42
+	dataTypeRelayOpenEvent agent.DataType = 43
 )
 
 // telemetryMaxDecoded 是分类时 zlib 解压+反序列化的载荷上限，防止恶意
@@ -55,7 +56,7 @@ const telemetryMaxDecoded = 4 << 20
 func classifyTelemetry(data []byte) telemetryTier {
 	switch decodePluginDataType(data) {
 	case agent.DataType_TMLogsType, agent.DataType_OTLPLogsType,
-		dataTypeBPFHistogram, dataTypeBPFKernelEvent:
+		dataTypeBPFHistogram, dataTypeBPFKernelEvent, dataTypeRelayOpenEvent:
 		// bpf 直方图/内核事件是低频高诊断价值证据，必须走 events 级
 		// （队列 + 磁盘 spool 补发，断链不丢、原始 observed_at 保留）。
 		// 它们封装为 PluginData 而非 TMLogs，历史实现会误落入 metrics
