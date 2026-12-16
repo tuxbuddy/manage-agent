@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/yamux"
 
@@ -30,7 +31,46 @@ const (
 	keepAliveInterval = 15 * time.Second
 	dialBackoffMin    = 1 * time.Second
 	dialBackoffMax    = 30 * time.Second
+
+	// OpenResultOK 是 OPEN 成功的固定结果标签。
+	OpenResultOK       = "ok"
+	openResultCount    = 8
+	logSamplePerSecond = 20
+	logFieldLimit      = 128
 )
+
+// openResultCodes 是 OPEN 结果的固定有界标签集合（指标标签只允许取这些值）。
+var openResultCodes = [openResultCount]string{
+	OpenResultOK, ErrCodeNoRoute, ErrCodeDenied, ErrCodeUnreachable,
+	ErrCodeDeadline, ErrCodeLoop, ErrCodeBusy, ErrCodeBadRequest,
+}
+
+// OpenResultCodes 返回 OPEN 结果分类标签的副本（供遥测指标构造/字典测试使用）。
+func OpenResultCodes() []string {
+	out := make([]string, openResultCount)
+	copy(out, openResultCodes[:])
+	return out
+}
+
+func openResultIndex(code string) int {
+	for i, item := range openResultCodes {
+		if item == code {
+			return i
+		}
+	}
+	return -1
+}
+
+// normalizeOpenResultCode 把空/未知错误码收敛到有界分类，避免指标标签高基数。
+func normalizeOpenResultCode(code string) string {
+	if openResultIndex(code) >= 0 {
+		return code
+	}
+	if strings.TrimSpace(code) == "" {
+		return ErrCodeUnreachable
+	}
+	return ErrCodeBadRequest
+}
 
 // Node 是一个中继节点实例（入口/中继/端点三种角色同一实现）。
 type Node struct {
@@ -56,6 +96,14 @@ type Node struct {
 	streamsTotal  atomic.Int64
 	dialFailures  atomic.Int64
 	reconnects    atomic.Int64
+	bytesRx       atomic.Int64
+	bytesTx       atomic.Int64
+	openResults   [openResultCount]atomic.Int64
+
+	// 拒绝日志采样状态：按秒窗口限流，防止刷屏。
+	logMu     sync.Mutex
+	logWindow time.Time
+	logCount  int
 }
 
 type peerSession struct {
@@ -74,7 +122,7 @@ func (p *peerSession) close() {
 	})
 }
 
-// Stats 是节点运行态只读快照（测试与日志用）。
+// Stats 是节点运行态只读快照（测试 / 遥测指标用）。
 type Stats struct {
 	NodeID        string
 	Children      int
@@ -83,6 +131,12 @@ type Stats struct {
 	StreamsTotal  int64
 	DialFailures  int64
 	Reconnects    int64
+	// BytesRx/BytesTx 是隧道 stream 上读入/写出的累计字节数。
+	BytesRx int64
+	BytesTx int64
+	// OpenResults 是按固定结果分类（ok/no_route/denied/unreachable/deadline/loop/busy/bad_request）
+	// 累计的 OPEN 次数；始终包含全部 8 个键（零值也返回）。
+	OpenResults map[string]int64
 }
 
 // New 构造节点并校验配置/TLS 材料（不监听、不拨号，Run 才启动）。
@@ -470,6 +524,7 @@ func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, pee
 		}
 		n.mu.Unlock()
 		ps.close()
+		n.log.Info("relay tunnel closed", "peer", peerID, "direction", directionLabel(peerIsParent))
 	}()
 
 	// ctx 取消时关闭会话，唤醒 AcceptStream（shutdown 也会直接 close，双保险）。
@@ -499,6 +554,7 @@ func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, pee
 
 func (n *Node) rejectStream(stream *yamux.Stream) {
 	defer stream.Close()
+	n.recordOpenResult(ErrCodeDenied)
 	_ = stream.SetWriteDeadline(time.Now().Add(n.openTimeout()))
 	_ = writeFrame(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeDenied,
 		Message: "data streams may only be opened from parent to child"})
@@ -534,103 +590,116 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 	_ = stream.SetReadDeadline(time.Now().Add(n.openTimeout()))
 	var req OpenRequest
 	if err := readFrame(stream, &req); err != nil {
+		n.recordOpenResult(ErrCodeBadRequest)
 		return
 	}
+	reject := func(code, message string) {
+		n.recordOpenResult(code)
+		n.logOpenRejected(code, req, message)
+		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+	}
 	if active > n.maxStreams() {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeBusy,
-			Message: "relay stream limit reached"})
+		reject(ErrCodeBusy, "relay stream limit reached")
 		return
 	}
 	if req.V != ProtocolVersion {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeBadRequest,
-			Message: fmt.Sprintf("unsupported version %d", req.V)})
+		reject(ErrCodeBadRequest, fmt.Sprintf("unsupported version %d", req.V))
 		return
 	}
 	if req.Deadline > 0 && time.Now().UnixMilli() > req.Deadline {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeDeadline,
-			Message: "request deadline exceeded"})
+		reject(ErrCodeDeadline, "request deadline exceeded")
 		return
 	}
 	if req.Hops <= 0 {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeLoop,
-			Message: "hop limit exceeded"})
+		reject(ErrCodeLoop, "hop limit exceeded")
 		return
 	}
 	if strings.TrimSpace(req.Target) == "" || strings.TrimSpace(req.Service) == "" {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeBadRequest,
-			Message: "target and service are required"})
+		reject(ErrCodeBadRequest, "target and service are required")
 		return
 	}
 
 	if req.Target == n.cfg.NodeID {
 		_ = stream.SetReadDeadline(time.Time{})
-		n.handleLocal(stream, req)
+		if code := n.handleLocal(stream, req); code != OpenResultOK {
+			n.recordOpenResult(code)
+		}
 		return
 	}
 	child := n.matchChild(req.Target)
 	if child == nil {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeNoRoute,
-			Message: fmt.Sprintf("no route to %s", req.Target)})
+		reject(ErrCodeNoRoute, fmt.Sprintf("no route to %s", req.Target))
 		return
 	}
-	n.forwardStream(stream, child, req)
+	if code := n.forwardStream(stream, child, req); code != OpenResultOK {
+		n.recordOpenResult(code)
+	}
 }
 
-func (n *Node) forwardStream(stream *yamux.Stream, child *peerSession, req OpenRequest) {
+func (n *Node) forwardStream(stream *yamux.Stream, child *peerSession, req OpenRequest) string {
+	reject := func(code, message string) string {
+		n.logOpenRejected(code, req, message)
+		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+		return code
+	}
 	childStream, err := openStreamTimeout(child.sess, n.openTimeout())
 	if err != nil {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeUnreachable,
-			Message: "next hop tunnel closed"})
-		return
+		return reject(ErrCodeUnreachable, "next hop tunnel closed")
 	}
 	defer childStream.Close()
 	_ = childStream.SetDeadline(time.Now().Add(n.openTimeout()))
 	req.Hops--
 	if err := writeFrame(childStream, req); err != nil {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeUnreachable,
-			Message: "write next hop failed"})
-		return
+		return reject(ErrCodeUnreachable, "write next hop failed")
 	}
 	var resp OpenResponse
 	if err := readFrame(childStream, &resp); err != nil {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeUnreachable,
-			Message: "next hop did not respond"})
-		return
+		return reject(ErrCodeUnreachable, "next hop did not respond")
 	}
 	_ = childStream.SetDeadline(time.Time{})
 	if !resp.OK {
+		code := normalizeOpenResultCode(resp.Error)
+		n.logOpenRejected(code, req, resp.Message)
 		_ = writeResponse(stream, resp)
-		return
+		return code
 	}
 	_ = stream.SetReadDeadline(time.Time{})
-	_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true})
-	pipe(stream, childStream)
+	if err := writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
+		n.logOpenRejected(ErrCodeUnreachable, req, "write open response failed")
+		return ErrCodeUnreachable
+	}
+	// OPEN 成功在应答 OK 时即计数（不能等长连接 stream 关闭才记，否则会延迟/漏算）。
+	n.recordOpenResult(OpenResultOK)
+	pipe(n.countConn(stream), n.countConn(childStream))
+	return OpenResultOK
 }
 
-func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) {
+func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
+	reject := func(code, message string) string {
+		n.logOpenRejected(code, req, message)
+		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+		return code
+	}
 	expose, ok := n.findExpose(req.Service)
 	if !ok {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeDenied,
-			Message: fmt.Sprintf("service %q is not exposed on %s", req.Service, n.cfg.NodeID)})
-		return
+		return reject(ErrCodeDenied, fmt.Sprintf("service %q is not exposed on %s", req.Service, n.cfg.NodeID))
 	}
 	if !allowOrigin(expose.AllowFrom, req.Origin) {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeDenied,
-			Message: fmt.Sprintf("origin %q is not allowed to reach service %q", req.Origin, req.Service)})
-		return
+		return reject(ErrCodeDenied, fmt.Sprintf("origin %q is not allowed to reach service %q", req.Origin, req.Service))
 	}
 	d := net.Dialer{Timeout: n.openTimeout(), KeepAlive: keepAliveInterval}
 	conn, err := d.DialContext(n.ctx, "tcp", expose.Addr)
 	if err != nil {
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeUnreachable,
-			Message: fmt.Sprintf("dial local service %s failed: %v", expose.Addr, err)})
-		return
+		return reject(ErrCodeUnreachable, fmt.Sprintf("dial local service %s failed: %v", expose.Addr, err))
 	}
 	defer conn.Close()
 	if err := writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
-		return
+		n.logOpenRejected(ErrCodeUnreachable, req, "write open response failed")
+		return ErrCodeUnreachable
 	}
-	pipe(stream, conn)
+	n.recordOpenResult(OpenResultOK)
+	pipe(n.countConn(stream), conn)
+	return OpenResultOK
 }
 
 func (n *Node) findExpose(name string) (config.Expose, bool) {
@@ -666,8 +735,15 @@ func allowOrigin(allowed []string, origin string) bool {
 // Dial 通过中继网络向 target 节点的 service 建立一条字节流连接。
 // 返回的 net.Conn 关闭即结束会话；失败返回 *RelayError（CodeOf 取错误码）。
 func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, error) {
+	recordFailure := func(code, message string, req OpenRequest) (net.Conn, error) {
+		code = normalizeOpenResultCode(code)
+		n.recordOpenResult(code)
+		n.logOpenRejected(code, req, message)
+		return nil, &RelayError{Code: code, Message: message}
+	}
 	if n.closed.Load() {
-		return nil, &RelayError{Code: ErrCodeUnreachable, Message: "relay node is closed"}
+		return recordFailure(ErrCodeUnreachable, "relay node is closed",
+			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -675,19 +751,30 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 	target = strings.TrimSpace(target)
 	service = strings.TrimSpace(service)
 	if target == "" || service == "" {
-		return nil, &RelayError{Code: ErrCodeBadRequest, Message: "target and service are required"}
+		return recordFailure(ErrCodeBadRequest, "target and service are required",
+			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
 	}
 	if target == n.cfg.NodeID {
-		return n.dialLocal(ctx, service)
+		conn, err := n.dialLocal(ctx, service)
+		if err != nil {
+			code := normalizeOpenResultCode(CodeOf(err))
+			n.recordOpenResult(code)
+			n.logOpenRejected(code, OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID}, err.Error())
+			return nil, err
+		}
+		n.recordOpenResult(OpenResultOK)
+		return conn, nil
 	}
 	child := n.matchChild(target)
 	if child == nil {
-		return nil, &RelayError{Code: ErrCodeNoRoute, Message: fmt.Sprintf("no route to %s", target)}
+		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target),
+			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
 	}
 	openTimeout := n.openTimeout()
 	stream, err := openStreamTimeout(child.sess, openTimeout)
 	if err != nil {
-		return nil, &RelayError{Code: ErrCodeUnreachable, Message: "next hop tunnel closed"}
+		return recordFailure(ErrCodeUnreachable, "next hop tunnel closed",
+			OpenRequest{Target: target, Service: service, Origin: n.cfg.NodeID})
 	}
 	req := OpenRequest{
 		V:       ProtocolVersion,
@@ -718,28 +805,28 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 	if err := writeFrame(stream, req); err != nil {
 		close(stopCancel)
 		_ = stream.Close()
-		return nil, &RelayError{Code: ErrCodeUnreachable, Message: fmt.Sprintf("write open request: %v", err)}
+		return recordFailure(ErrCodeUnreachable, fmt.Sprintf("write open request: %v", err), req)
 	}
 	var resp OpenResponse
 	if err := readFrame(stream, &resp); err != nil {
 		close(stopCancel)
 		_ = stream.Close()
 		if ctx.Err() != nil {
-			return nil, &RelayError{Code: ErrCodeDeadline, Message: ctx.Err().Error()}
+			return recordFailure(ErrCodeDeadline, ctx.Err().Error(), req)
 		}
-		return nil, &RelayError{Code: ErrCodeUnreachable, Message: fmt.Sprintf("open response: %v", err)}
+		return recordFailure(ErrCodeUnreachable, fmt.Sprintf("open response: %v", err), req)
 	}
 	close(stopCancel)
 	_ = stream.SetDeadline(time.Time{})
 	if !resp.OK {
 		_ = stream.Close()
-		code := resp.Error
-		if code == "" {
-			code = ErrCodeUnreachable
-		}
+		code := normalizeOpenResultCode(resp.Error)
+		n.recordOpenResult(code)
+		n.logOpenRejected(code, req, resp.Message)
 		return nil, &RelayError{Code: code, Message: resp.Message}
 	}
-	return stream, nil
+	n.recordOpenResult(OpenResultOK)
+	return n.countConn(stream), nil
 }
 
 func (n *Node) dialLocal(ctx context.Context, service string) (net.Conn, error) {
@@ -870,12 +957,97 @@ func newTraceID() string {
 	return hex.EncodeToString(buf[:])
 }
 
+func (n *Node) recordOpenResult(code string) {
+	code = normalizeOpenResultCode(code)
+	if idx := openResultIndex(code); idx >= 0 {
+		n.openResults[idx].Add(1)
+	}
+}
+
+// logOpenRejected 记录 OPEN 拒绝/失败的结构化日志（字段有界截断 + 每秒采样限流）。
+func (n *Node) logOpenRejected(code string, req OpenRequest, message string) {
+	if !n.allowOpenLog() {
+		return
+	}
+	n.log.Warn("relay open rejected",
+		"result", code,
+		"trace_id", truncateLogField(req.TraceID),
+		"origin", truncateLogField(req.Origin),
+		"target", truncateLogField(req.Target),
+		"service", truncateLogField(req.Service),
+		"message", truncateLogField(message),
+	)
+}
+
+func (n *Node) allowOpenLog() bool {
+	n.logMu.Lock()
+	defer n.logMu.Unlock()
+	now := time.Now()
+	if n.logWindow.IsZero() || now.Sub(n.logWindow) >= time.Second {
+		n.logWindow = now
+		n.logCount = 0
+	}
+	if n.logCount >= logSamplePerSecond {
+		return false
+	}
+	n.logCount++
+	return true
+}
+
+func truncateLogField(s string) string {
+	if len(s) <= logFieldLimit {
+		return s
+	}
+	cut := logFieldLimit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// countingConn 在隧道 stream 的读/写路径上累计字节数：读入计入 bytes_rx，写出计入 bytes_tx。
+type countingConn struct {
+	net.Conn
+	node *Node
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.node.bytesRx.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.node.bytesTx.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+func (n *Node) countConn(conn net.Conn) net.Conn {
+	return &countingConn{Conn: conn, node: n}
+}
+
 // Stats 返回节点运行态快照。
 func (n *Node) Stats() Stats {
 	n.mu.Lock()
 	children := len(n.children)
 	hasParent := n.parent != nil
 	n.mu.Unlock()
+	results := make(map[string]int64, openResultCount)
+	for i, code := range openResultCodes {
+		results[code] = n.openResults[i].Load()
+	}
 	return Stats{
 		NodeID:        n.cfg.NodeID,
 		Children:      children,
@@ -884,6 +1056,9 @@ func (n *Node) Stats() Stats {
 		StreamsTotal:  n.streamsTotal.Load(),
 		DialFailures:  n.dialFailures.Load(),
 		Reconnects:    n.reconnects.Load(),
+		BytesRx:       n.bytesRx.Load(),
+		BytesTx:       n.bytesTx.Load(),
+		OpenResults:   results,
 	}
 }
 

@@ -53,6 +53,9 @@ relay:
     max_streams: 1024
     hop_limit: 16
     open_timeout_ms: 5000
+  telemetry:                        # 运行态指标上报（默认关：零 SDK 握手/零序列/零额外 goroutine）
+    enabled: false
+    push_interval: 60s
 ```
 
 ## 线协议
@@ -72,6 +75,32 @@ relay:
   清单（保留 `name`/`exec_path` 等字段）、原子写回并重启 agent 让插件管理器重新加载
   （agent 需开启 `control_plane.allow_plugin_management`）；
 - 独立运行：`relay -config /path/to/relay.conf.yml`（或 `RELAY_CONFIG`）。
+
+## 运行态自观测（默认关）
+
+`relay.telemetry.enabled` 默认 `false`：关闭时不建上报 goroutine/ticker、不触发 SDK 握手、
+不产生任何指标序列（零额外开销，转发路径与 r32 一致）。
+
+开启后使用插件 SDK 指标通道（`sdk.PushMetricsData`，data_type=1 既有路径）按
+`relay.telemetry.push_interval`（默认 `60s`）周期上报，插件名 `relay`：
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `relay.parent_connected` | gauge | - | 上游父隧道是否在线（1/0） |
+| `relay.children` | gauge | - | 当前活跃子节点会话数 |
+| `relay.streams_active` | gauge | - | 当前活跃代理 stream 数 |
+| `relay.streams_total` | counter | - | 接收的代理 stream 总数 |
+| `relay.open_total` | counter | `result` | 按结果分类的 OPEN 次数：`ok` / `no_route` / `denied` / `unreachable` / `deadline` / `loop` / `busy` / `bad_request` |
+| `relay.dial_failures_total` | counter | - | 上游链路拨号失败次数 |
+| `relay.reconnects_total` | counter | - | 上游链路重连尝试次数 |
+| `relay.bytes_rx_total` | counter | - | 隧道 stream 读入字节数 |
+| `relay.bytes_tx_total` | counter | - | 隧道 stream 写出字节数 |
+
+标签严格有界：仅 `relay.open_total` 带固定 `result` 标签，禁止 peer_id / target / service
+等高基数维度；指标字典见 `docs/metrics-help.csv`（`group_name=relay`，配套漂移测试）。
+
+结构化日志：隧道建立/断开、OPEN 拒绝（`trace_id` / `origin` / `target` / `service`
+有界截断到 128 字节，按秒采样最多 20 条/秒防刷屏）。
 
 ## 构建
 

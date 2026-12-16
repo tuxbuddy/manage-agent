@@ -79,6 +79,48 @@ func TestDisabledKeepsZeroValuesAndSkipsValidation(t *testing.T) {
 	}
 }
 
+func TestTelemetryDefaultsAndValidation(t *testing.T) {
+	base := "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n"
+	// 开启遥测但未写 push_interval：补默认 60s。
+	cfg, err := Parse([]byte(base + "telemetry:\n  enabled: true\n"))
+	if err != nil {
+		t.Fatalf("Parse telemetry default: %v", err)
+	}
+	if !cfg.Telemetry.Enabled || cfg.Telemetry.PushInterval != DefaultTelemetryPushInterval {
+		t.Fatalf("telemetry defaults = %+v, want enabled + %s", cfg.Telemetry, DefaultTelemetryPushInterval)
+	}
+	// 关闭遥测：保持零开销，不补默认值、不校验周期（坏值也不阻塞启动）。
+	cfgOff, err := Parse([]byte(base + "telemetry:\n  enabled: false\n  push_interval: not-a-duration\n"))
+	if err != nil {
+		t.Fatalf("disabled telemetry should skip validation: %v", err)
+	}
+	if cfgOff.Telemetry.Enabled {
+		t.Fatalf("telemetry should default false: %+v", cfgOff.Telemetry)
+	}
+	// 开启遥测但周期非法：明确报错。
+	for _, bad := range []string{"not-a-duration", "-1s", "0s"} {
+		if _, err := Parse([]byte(base + "telemetry:\n  enabled: true\n  push_interval: " + bad + "\n")); err == nil || !strings.Contains(err.Error(), "telemetry.push_interval") {
+			t.Fatalf("push_interval %q error = %v, want telemetry.push_interval", bad, err)
+		}
+	}
+}
+
+// 随包分发的种子配置必须可解析且默认关闭遥测（不因新增字段阻塞启动）。
+func TestSeedConfigsParseWithTelemetryDisabled(t *testing.T) {
+	for _, path := range []string{"../relay.yaml", "../app.conf.yml"} {
+		cfg, err := LoadFile(path)
+		if err != nil {
+			t.Fatalf("LoadFile(%s): %v", path, err)
+		}
+		if cfg.Telemetry.Enabled {
+			t.Fatalf("%s telemetry should default disabled: %+v", path, cfg.Telemetry)
+		}
+		if cfg.Telemetry.PushInterval != DefaultTelemetryPushInterval {
+			t.Fatalf("%s telemetry.push_interval = %q, want %q", path, cfg.Telemetry.PushInterval, DefaultTelemetryPushInterval)
+		}
+	}
+}
+
 func TestValidateRejects(t *testing.T) {
 	tmp := t.TempDir()
 	ca := filepath.Join(tmp, "ca.pem")

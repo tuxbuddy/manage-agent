@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -31,6 +32,8 @@ const (
 	DefaultMaxStreams    = 1024
 	DefaultHopLimit      = 16
 	DefaultOpenTimeoutMs = 5000
+	// DefaultTelemetryPushInterval 是运行态指标上报默认周期（仅 telemetry.enabled=true 生效）。
+	DefaultTelemetryPushInterval = "60s"
 )
 
 // Config 是一个中继节点的全部配置。
@@ -51,6 +54,16 @@ type Config struct {
 	Ingress []Ingress `yaml:"ingress" json:"ingress"`
 	// Limits 是限额与超时。
 	Limits Limits `yaml:"limits" json:"limits"`
+	// Telemetry 是运行态指标上报开关与周期（默认关：关闭时零 SDK 握手/零序列/零额外 goroutine）。
+	Telemetry Telemetry `yaml:"telemetry" json:"telemetry"`
+}
+
+// Telemetry 是中继运行态指标上报配置（relay.* 指标经插件 SDK 指标通道推送）。
+type Telemetry struct {
+	// Enabled 默认 false；关闭时不初始化 SDK 推送、不建 ticker、不产序列。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// PushInterval 是上报周期（Go duration 字符串，默认 60s，仅 enabled=true 时校验/生效）。
+	PushInterval string `yaml:"push_interval" json:"push_interval"`
 }
 
 // Link 描述一条到对端节点的隧道链路。
@@ -158,6 +171,9 @@ func (c *Config) ApplyDefaults() {
 			c.Links[i].Dial = DialSelf
 		}
 	}
+	if c.Telemetry.Enabled && strings.TrimSpace(c.Telemetry.PushInterval) == "" {
+		c.Telemetry.PushInterval = DefaultTelemetryPushInterval
+	}
 }
 
 // Validate 校验配置。enabled=false 时只做形态校验（允许空 node_id），
@@ -257,6 +273,12 @@ func (c *Config) Validate() error {
 			if _, err := os.Stat(path); err != nil {
 				return fmt.Errorf("tls.%s: %w", name, err)
 			}
+		}
+	}
+	if c.Telemetry.Enabled {
+		d, err := time.ParseDuration(strings.TrimSpace(c.Telemetry.PushInterval))
+		if err != nil || d <= 0 {
+			return fmt.Errorf("telemetry.push_interval: must be a positive duration (e.g. 60s)")
 		}
 	}
 	return nil

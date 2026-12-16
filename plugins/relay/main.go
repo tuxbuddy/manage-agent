@@ -66,7 +66,12 @@ func main() {
 	}
 	logger.Info("relay node starting", "node_id", cfg.NodeID, "listen", cfg.Listen,
 		"links", len(cfg.Links), "expose", len(cfg.Expose), "ingress", len(cfg.Ingress),
-		"tls", cfg.TLS.EnabledForUse())
+		"tls", cfg.TLS.EnabledForUse(), "telemetry", cfg.Telemetry.Enabled)
+	// 运行态自观测默认关：关闭时 startTelemetry 不建 goroutine/ticker、不触发 SDK 握手。
+	if err := startTelemetry(ctx, *cfg, node.Stats, logger); err != nil {
+		logger.Error("init relay telemetry failed", "err", err)
+		os.Exit(1)
+	}
 	if err := node.Run(ctx); err != nil {
 		logger.Error("relay node stopped with error", "err", err)
 		os.Exit(1)
