@@ -184,6 +184,8 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 		return executePluginInstall(ctx, cfg, dataDir, name, payload, client, agentID, log)
 	case "uninstall":
 		return executePluginUninstall(cfg, dataDir, name)
+	case "configure":
+		return executePluginConfigure(cfg, name, payload)
 	case "run":
 		if err := plugins.RunNow(name); err != nil {
 			return failed(err.Error())
@@ -210,6 +212,96 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 	}
 	return OpsReport{Status: "success", Message: "plugin action " + action + " completed",
 		Result: result}, false
+}
+
+// executePluginConfigure 把控制面下发的 YAML 合并进既有插件清单（保留
+// name/exec_path 等清单字段，仅覆盖/追加下发键，例如 enable 与插件的
+// 自定义配置段），原子写回后由调用方重启 agent 让插件管理器重新加载。
+// 返回 restartAfter=true（与 install/uninstall 同一契约）。
+func executePluginConfigure(cfg config.ControlPlaneConfig, name string, payload pluginActionPayload) (OpsReport, bool) {
+	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
+		return failed("plugins_conf_dir is not configured")
+	}
+	if strings.TrimSpace(payload.Config) == "" {
+		return failed("plugin configure requires config (YAML)")
+	}
+	configPath := filepath.Join(cfg.PluginsConfDir, name+".yaml")
+	existing, err := os.ReadFile(configPath)
+	if err != nil {
+		return failed("plugin config not found (install the plugin first): " + err.Error())
+	}
+	merged, err := mergePluginConfigYAML(existing, []byte(payload.Config), name)
+	if err != nil {
+		return failed("invalid plugin config: " + err.Error())
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(configPath), ".plugin-config-*")
+	if err != nil {
+		return failed("create temp plugin config: " + err.Error())
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(merged); err != nil {
+		_ = tmp.Close()
+		return failed("write temp plugin config: " + err.Error())
+	}
+	if err := tmp.Close(); err != nil {
+		return failed("close temp plugin config: " + err.Error())
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return failed("chmod temp plugin config: " + err.Error())
+	}
+	if err := os.Rename(tmpPath, configPath); err != nil {
+		return failed("replace plugin config: " + err.Error())
+	}
+	result, _ := json.Marshal(map[string]any{
+		"configured": name, "config": configPath, "restart": true,
+	})
+	return OpsReport{Status: "success", Message: "plugin config updated; restarting agent",
+		Result: result}, true
+}
+
+// mergePluginConfigYAML 把 incoming（YAML mapping）的顶层键合并进 existing
+// （YAML mapping）：同名键覆盖、缺省键追加，existing 中其它键原样保留。
+// name 键（若 incoming 里出现）必须与插件名一致，避免误写他插件清单。
+func mergePluginConfigYAML(existing, incoming []byte, pluginName string) ([]byte, error) {
+	var baseDoc, nextDoc yaml.Node
+	if err := yaml.Unmarshal(existing, &baseDoc); err != nil {
+		return nil, fmt.Errorf("parse existing config: %w", err)
+	}
+	if len(baseDoc.Content) == 0 || baseDoc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("existing config must be a YAML mapping")
+	}
+	if err := yaml.Unmarshal(incoming, &nextDoc); err != nil {
+		return nil, fmt.Errorf("parse incoming config: %w", err)
+	}
+	if len(nextDoc.Content) == 0 || nextDoc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("incoming config must be a YAML mapping")
+	}
+	base := baseDoc.Content[0]
+	next := nextDoc.Content[0]
+	for i := 0; i+1 < len(next.Content); i += 2 {
+		key := next.Content[i].Value
+		value := next.Content[i+1]
+		if key == "name" && value.Value != pluginName {
+			return nil, fmt.Errorf("config name %q does not match plugin %q", value.Value, pluginName)
+		}
+		replaced := false
+		for j := 0; j+1 < len(base.Content); j += 2 {
+			if base.Content[j].Value == key {
+				base.Content[j+1] = value
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			base.Content = append(base.Content, next.Content[i], value)
+		}
+	}
+	out, err := yaml.Marshal(&baseDoc)
+	if err != nil {
+		return nil, fmt.Errorf("encode merged config: %w", err)
+	}
+	return out, nil
 }
 
 // executePluginInstall 从控制面 artifact 下载插件可执行文件，写入插件配置目录，

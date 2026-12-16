@@ -710,6 +710,11 @@ func (m *Manager) Stop() {
 func (m *Manager) RunPlugin(plugin *Plugin) (*RunningPlugin, error) {
 	cmd := exec.Command(plugin.ExecPath, plugin.ResolvedArgs()...)
 	cmd.SysProcAttr = buildSysProcAttr(plugin)
+	// 插件清单路径经环境变量传给子进程（r31）：插件可据此读取清单内的
+	// 自定义配置段（如 relay 插件的 relay: 段），无需在 args 烘焙绝对路径。
+	if plugin.SourcePath != "" {
+		cmd.Env = append(os.Environ(), "MANAGE_PLUGIN_CONFIG="+plugin.SourcePath)
+	}
 
 	// 常驻插件事件流接管（#81）：开关关闭时完全不碰 cmd.Stdout（不创建
 	// 管道/读 goroutine，零增量开销，行为与历史逐字节一致）；开启时仅对

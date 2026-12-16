@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -139,6 +141,72 @@ func (f *fakePluginController) SetEnabled(name string, enabled bool) error {
 		f.lastAction = "disable:" + name
 	}
 	return nil
+}
+
+func TestPluginConfigureMergesManifestAndRestarts(t *testing.T) {
+	confDir := t.TempDir()
+	manifest := filepath.Join(confDir, "relay.yaml")
+	existing := `# 注释保留
+name: relay
+mode: daemon
+exec_path: /opt/manage-agent/plugins/relay/relay
+enable: false
+run_on_boot: true
+relay:
+  enabled: false
+`
+	if err := os.WriteFile(manifest, []byte(existing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.ControlPlaneConfig{AllowPluginManagement: true, PluginsConfDir: confDir}
+	incoming := `name: relay
+enable: true
+relay:
+  enabled: true
+  node_id: /a/b
+`
+	report, restart := executeOpsTask(context.Background(), cfg, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "configure", Plugin: "relay", Config: incoming}),
+		nil, 0, logx.Nop(), &fakePluginController{}, nil)
+	if report.Status != "success" || !restart {
+		t.Fatalf("configure report = %+v restart=%v", report, restart)
+	}
+	raw, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("merged yaml invalid: %v\n%s", err, raw)
+	}
+	if parsed["enable"] != true || parsed["exec_path"] != "/opt/manage-agent/plugins/relay/relay" {
+		t.Fatalf("manifest fields wrong after merge: %s", raw)
+	}
+	if !strings.Contains(string(raw), "# 注释保留") {
+		t.Fatalf("comment lost after merge: %s", raw)
+	}
+	nested, ok := parsed["relay"].(map[string]any)
+	if !ok || nested["enabled"] != true || nested["node_id"] != "/a/b" {
+		t.Fatalf("relay block = %#v raw=%s", parsed["relay"], raw)
+	}
+
+	// name 与目标插件不一致必须拒绝（防误写他插件清单）。
+	bad := `name: other
+enable: true
+`
+	report, _ = executeOpsTask(context.Background(), cfg, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "configure", Plugin: "relay", Config: bad}),
+		nil, 0, logx.Nop(), &fakePluginController{}, nil)
+	if report.Status != "failed" || !strings.Contains(report.Message, "does not match") {
+		t.Fatalf("mismatched name accepted: %+v", report)
+	}
+	// 不存在的插件清单必须失败（先 install）。
+	report, _ = executeOpsTask(context.Background(), cfg, t.TempDir(),
+		taskFor("plugin_action", pluginActionPayload{Action: "configure", Plugin: "ghost", Config: "enable: true"}),
+		nil, 0, logx.Nop(), &fakePluginController{}, nil)
+	if report.Status != "failed" || !strings.Contains(report.Message, "not found") {
+		t.Fatalf("missing manifest accepted: %+v", report)
+	}
 }
 
 func TestPluginActionContract(t *testing.T) {
