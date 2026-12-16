@@ -268,6 +268,9 @@ func CPOp(method, path string) string {
 		return "diagnosis_poll"
 	case "k8s-resources":
 		return "k8s_resources"
+	case "relay-certificates":
+		// 控制面签发的 relay 证书包（manage-service#81：私钥/证书/CRL）。
+		return "relay_certificate"
 	case "metrics":
 		return "metrics_push"
 	case "topk":

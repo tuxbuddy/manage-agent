@@ -82,6 +82,13 @@ type TLSConfig struct {
 	CertFile   string `yaml:"cert_file" json:"cert_file"`
 	KeyFile    string `yaml:"key_file" json:"key_file"`
 	ServerName string `yaml:"server_name" json:"server_name"`
+	// VerifyIdentity 开启后握手强制校验对端证书身份（SAN URI relay://<node_id>
+	// 或 CN relay:<node_id>）与 Hello/HelloAck 声称的 node_id 一致；默认 false
+	// 保持 r32 仅 CA 校验行为（manage-service#81）。
+	VerifyIdentity bool `yaml:"verify_identity" json:"verify_identity"`
+	// CRLFile 是 PEM 格式 CRL 文件路径；配置后每次握手按文件 mtime 重载并校验
+	// 对端证书序列号未吊销（文件缺失/非法/过期 fail-closed）。
+	CRLFile string `yaml:"crl_file" json:"crl_file"`
 }
 
 // EnabledForUse 报告是否三项证书均配置（启用 mTLS）。
@@ -268,11 +275,22 @@ func (c *Config) Validate() error {
 	if count != 0 && count != 3 {
 		return fmt.Errorf("tls: ca_file, cert_file and key_file must all be set (mTLS)")
 	}
+	if tls.VerifyIdentity && count != 3 {
+		return fmt.Errorf("tls.verify_identity requires tls.ca_file, cert_file and key_file (mTLS)")
+	}
+	if strings.TrimSpace(tls.CRLFile) != "" && count != 3 {
+		return fmt.Errorf("tls.crl_file requires tls.ca_file, cert_file and key_file (mTLS)")
+	}
 	if count == 3 {
 		for name, path := range map[string]string{"ca_file": tls.CAFile, "cert_file": tls.CertFile, "key_file": tls.KeyFile} {
 			if _, err := os.Stat(path); err != nil {
 				return fmt.Errorf("tls.%s: %w", name, err)
 			}
+		}
+	}
+	if strings.TrimSpace(tls.CRLFile) != "" {
+		if _, err := os.Stat(strings.TrimSpace(tls.CRLFile)); err != nil {
+			return fmt.Errorf("tls.crl_file: %w", err)
 		}
 	}
 	if c.Telemetry.Enabled {

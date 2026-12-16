@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -80,6 +81,8 @@ type Node struct {
 	// tlsServer 仅监听器使用；tlsBase 是出站 dial 的模板（按对端地址克隆）。
 	tlsServer *tls.Config
 	tlsBase   *tls.Config
+	caCert    *x509.Certificate
+	crl       *crlChecker
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -178,6 +181,22 @@ func (n *Node) initTLS() error {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return fmt.Errorf("relay ca file has no valid certificate")
+	}
+	block, _ := pem.Decode(caPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fmt.Errorf("relay ca file contains no CERTIFICATE")
+	}
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse relay ca certificate: %w", err)
+	}
+	n.caCert = caCert
+	if strings.TrimSpace(n.cfg.TLS.CRLFile) != "" {
+		checker, err := newCRLChecker(n.cfg.TLS.CRLFile, caCert)
+		if err != nil {
+			return fmt.Errorf("load relay CRL: %w", err)
+		}
+		n.crl = checker
 	}
 	n.tlsServer = &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -385,6 +404,10 @@ func (n *Node) handshakeListener(conn net.Conn) (string, error) {
 		_ = writeFrame(conn, HelloAck{V: ProtocolVersion, OK: false, Error: "unrelated node prefix"})
 		return "", fmt.Errorf("unrelated peer node_id %q", peerID)
 	}
+	if err := n.verifyPeerCertificate(conn, peerID); err != nil {
+		_ = writeFrame(conn, HelloAck{V: ProtocolVersion, OK: false, Error: err.Error()})
+		return "", fmt.Errorf("verify peer certificate: %w", err)
+	}
 	if err := writeFrame(conn, HelloAck{V: ProtocolVersion, OK: true, NodeID: n.cfg.NodeID}); err != nil {
 		return "", fmt.Errorf("write hello ack: %w", err)
 	}
@@ -410,6 +433,13 @@ func (n *Node) handshakeDialer(conn net.Conn, link config.Link) (string, error) 
 	}
 	if !strictAncestor(ack.NodeID, n.cfg.NodeID) && !strictAncestor(n.cfg.NodeID, ack.NodeID) {
 		return "", fmt.Errorf("unrelated peer node_id %q", ack.NodeID)
+	}
+	expected := strings.TrimSpace(link.PeerID)
+	if expected == "" {
+		expected = strings.TrimSpace(ack.NodeID)
+	}
+	if err := n.verifyPeerCertificate(conn, expected); err != nil {
+		return "", fmt.Errorf("verify peer certificate: %w", err)
 	}
 	return ack.NodeID, nil
 }

@@ -277,6 +277,62 @@ func (c *Client) Register(ctx context.Context, identity Identity, registerToken 
 	}, nil
 }
 
+// RelayCertificateBundle 是控制面为中继节点签发的证书包（仅所属 agent 可拉取）。
+type RelayCertificateBundle struct {
+	Serial      string    `json:"serial"`
+	Fingerprint string    `json:"fingerprint"`
+	NodeID      string    `json:"node_id"`
+	NotBefore   time.Time `json:"not_before"`
+	NotAfter    time.Time `json:"not_after"`
+	CAPEM       string    `json:"ca_cert_pem"`
+	CertPEM     string    `json:"cert_pem"`
+	KeyPEM      string    `json:"key_pem"`
+	CRLPEM      string    `json:"crl_pem"`
+}
+
+// RelayCertificate 拉取指定中继证书包（manage-service#81）。
+func (c *Client) RelayCertificate(ctx context.Context, agentID, certID uint64) (*RelayCertificateBundle, error) {
+	path := fmt.Sprintf("/api/v1/agents/%d/relay-certificates/%d", agentID, certID)
+	var bundle RelayCertificateBundle
+	if err := c.call(ctx, http.MethodGet, path, nil, nil, &bundle); err != nil {
+		return nil, err
+	}
+	if bundle.CertPEM == "" || bundle.KeyPEM == "" || bundle.CAPEM == "" {
+		return nil, errors.New("relay certificate bundle is incomplete")
+	}
+	return &bundle, nil
+}
+
+// FetchCRL 拉取公开的 agent CA CRL（/api/v1/agent-ca/crl，返回原始 PEM 而非
+// JSON envelope；中继证书与 agent 客户端证书共用同一 CA/CRL）。
+func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/agent-ca/crl", nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.recordReach(false)
+		return nil, err
+	}
+	c.recordReach(true)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errors.New("fetch CRL: empty response")
+	}
+	return raw, nil
+}
+
 // Heartbeat 刷新节点心跳。
 //
 // 心跳体除 agent_version 外，还携带 heartbeat.Fields() 的观测块

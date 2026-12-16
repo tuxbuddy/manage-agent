@@ -151,3 +151,56 @@ func TestValidateRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestTLSVerifyIdentityAndCRLValidation(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	caFile, certFile, keyFile, crlFile := write("ca.crt"), write("node.crt"), write("node.key"), write("crl.pem")
+	base := func() *Config {
+		return &Config{
+			Enabled: true, NodeID: "/a/b",
+			Links: []Link{{PeerID: "/a", Addr: "127.0.0.1:9", Dial: DialSelf}},
+		}
+	}
+
+	cfg := base()
+	cfg.TLS = TLSConfig{VerifyIdentity: true}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "verify_identity") {
+		t.Fatalf("verify_identity without TLS err = %v", err)
+	}
+	cfg = base()
+	cfg.TLS = TLSConfig{CRLFile: crlFile}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "crl_file") {
+		t.Fatalf("crl_file without TLS err = %v", err)
+	}
+	cfg = base()
+	cfg.TLS = TLSConfig{CAFile: caFile, CertFile: certFile, KeyFile: keyFile, VerifyIdentity: true, CRLFile: crlFile}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid verify_identity+CRL config: %v", err)
+	}
+	cfg = base()
+	cfg.TLS = TLSConfig{CAFile: caFile, CertFile: certFile, KeyFile: keyFile, CRLFile: filepath.Join(dir, "missing.pem")}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "crl_file") {
+		t.Fatalf("missing crl_file err = %v", err)
+	}
+	// 默认关闭：TLS 存在也不强制身份校验，行为与 r32 一致。
+	cfg = base()
+	cfg.TLS = TLSConfig{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default verify_identity config: %v", err)
+	}
+	if cfg.TLS.VerifyIdentity {
+		t.Fatal("VerifyIdentity must default false")
+	}
+}

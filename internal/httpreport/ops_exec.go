@@ -145,6 +145,10 @@ type pluginActionPayload struct {
 	Filename   string `json:"filename"`
 	Config     string `json:"config"`
 	Enable     bool   `json:"enable"`
+	// CertificateID 是控制面签发的 relay 证书记录 ID（manage-service#81）：
+	// agent 凭接入令牌到控制面拉取证书包并落盘到 <data_dir>/relay/tls/，
+	// 随后把实际 TLS 路径注入下发的 relay 配置后再合并写回。
+	CertificateID uint64 `json:"certificate_id,omitempty"`
 }
 
 var pluginNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -185,7 +189,7 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 	case "uninstall":
 		return executePluginUninstall(cfg, dataDir, name)
 	case "configure":
-		return executePluginConfigure(cfg, name, payload)
+		return executePluginConfigure(ctx, cfg, dataDir, name, payload, client, agentID)
 	case "run":
 		if err := plugins.RunNow(name); err != nil {
 			return failed(err.Error())
@@ -218,7 +222,9 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 // name/exec_path 等清单字段，仅覆盖/追加下发键，例如 enable 与插件的
 // 自定义配置段），原子写回后由调用方重启 agent 让插件管理器重新加载。
 // 返回 restartAfter=true（与 install/uninstall 同一契约）。
-func executePluginConfigure(cfg config.ControlPlaneConfig, name string, payload pluginActionPayload) (OpsReport, bool) {
+func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, dataDir, name string,
+	payload pluginActionPayload, client *Client, agentID uint64,
+) (OpsReport, bool) {
 	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
 		return failed("plugins_conf_dir is not configured")
 	}
@@ -230,7 +236,35 @@ func executePluginConfigure(cfg config.ControlPlaneConfig, name string, payload 
 	if err != nil {
 		return failed("plugin config not found (install the plugin first): " + err.Error())
 	}
-	merged, err := mergePluginConfigYAML(existing, []byte(payload.Config), name)
+	incoming := []byte(payload.Config)
+	var certMeta map[string]any
+	if payload.CertificateID != 0 {
+		if name != "relay" {
+			return failed("certificate_id is only supported for relay plugin")
+		}
+		if client == nil {
+			return failed("control plane client is unavailable for relay certificate fetch")
+		}
+		bundle, fetchErr := client.RelayCertificate(ctx, agentID, payload.CertificateID)
+		if fetchErr != nil {
+			return failed("fetch relay certificate: " + fetchErr.Error())
+		}
+		tlsDir, writeErr := installRelayCertificateFiles(dataDir, bundle)
+		if writeErr != nil {
+			return failed("install relay certificate: " + writeErr.Error())
+		}
+		incoming, err = injectRelayTLSPaths(incoming, tlsDir, strings.TrimSpace(bundle.CRLPEM) != "")
+		if err != nil {
+			return failed("rewrite relay TLS paths: " + err.Error())
+		}
+		certMeta = map[string]any{
+			"certificate_dir":         tlsDir,
+			"certificate_serial":      bundle.Serial,
+			"certificate_fingerprint": bundle.Fingerprint,
+			"certificate_node_id":     bundle.NodeID,
+		}
+	}
+	merged, err := mergePluginConfigYAML(existing, incoming, name)
 	if err != nil {
 		return failed("invalid plugin config: " + err.Error())
 	}
@@ -253,9 +287,13 @@ func executePluginConfigure(cfg config.ControlPlaneConfig, name string, payload 
 	if err := os.Rename(tmpPath, configPath); err != nil {
 		return failed("replace plugin config: " + err.Error())
 	}
-	result, _ := json.Marshal(map[string]any{
+	resultMap := map[string]any{
 		"configured": name, "config": configPath, "restart": true,
-	})
+	}
+	for k, v := range certMeta {
+		resultMap[k] = v
+	}
+	result, _ := json.Marshal(resultMap)
 	return OpsReport{Status: "success", Message: "plugin config updated; restarting agent",
 		Result: result}, true
 }

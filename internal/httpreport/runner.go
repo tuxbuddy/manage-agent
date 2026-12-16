@@ -210,6 +210,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	// 命令任务与心跳分离：执行长命令时不阻塞心跳；worker 数量有界。
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
+	// 控制面签发中继证书的 CRL 定时刷新（本机未启用控制面中继证书时零请求）。
+	go runRelayCRLRefreshLoop(runCtx, client, dataDir, log)
 
 	// 结果 Outbox（issue #3）：命令/运维结果先落盘再回传，回传失败不丢，
 	// 重启/断线恢复后由补发循环按 (task_id, attempt, fencing) 幂等补投。
