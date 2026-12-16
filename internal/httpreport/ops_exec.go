@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -221,7 +222,10 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 // executePluginConfigure 把控制面下发的 YAML 合并进既有插件清单（保留
 // name/exec_path 等清单字段，仅覆盖/追加下发键，例如 enable 与插件的
 // 自定义配置段），原子写回后由调用方重启 agent 让插件管理器重新加载。
-// 返回 restartAfter=true（与 install/uninstall 同一契约）。
+// 若证书包已落盘且合并后的插件配置与既有配置语义一致（典型场景：控制面
+// 续签/轮换 relay 证书，清单路径不变），则不触发 agent 重启——relay 插件
+// 每次握手热加载证书文件，避免整机 agent 及全部插件被中断。
+// 返回 restartAfter=true（与 install/uninstall 同一契约）仅当配置实际变更。
 func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, dataDir, name string,
 	payload pluginActionPayload, client *Client, agentID uint64,
 ) (OpsReport, bool) {
@@ -268,6 +272,20 @@ func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, 
 	if err != nil {
 		return failed("invalid plugin config: " + err.Error())
 	}
+	if pluginConfigSemanticallyEqual(existing, merged) {
+		resultMap := map[string]any{
+			"configured": name, "config": configPath, "restart": false, "config_unchanged": true,
+		}
+		for k, v := range certMeta {
+			resultMap[k] = v
+		}
+		result, _ := json.Marshal(resultMap)
+		message := "plugin config unchanged"
+		if payload.CertificateID != 0 {
+			message = "plugin config unchanged; relay certificate reloaded in place"
+		}
+		return OpsReport{Status: "success", Message: message, Result: result}, false
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(configPath), ".plugin-config-*")
 	if err != nil {
 		return failed("create temp plugin config: " + err.Error())
@@ -296,6 +314,19 @@ func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, 
 	result, _ := json.Marshal(resultMap)
 	return OpsReport{Status: "success", Message: "plugin config updated; restarting agent",
 		Result: result}, true
+}
+
+// pluginConfigSemanticallyEqual 比较两份 YAML 配置解析后的语义是否一致
+// （忽略注释、缩进与键顺序差异）。
+func pluginConfigSemanticallyEqual(existing, merged []byte) bool {
+	var a, b any
+	if err := yaml.Unmarshal(existing, &a); err != nil {
+		return false
+	}
+	if err := yaml.Unmarshal(merged, &b); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // mergePluginConfigYAML 把 incoming（YAML mapping）的顶层键合并进 existing

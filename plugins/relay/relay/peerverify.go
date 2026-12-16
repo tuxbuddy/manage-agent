@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"strings"
@@ -149,21 +150,48 @@ func (c *crlChecker) check(cert *x509.Certificate) error {
 	if cert == nil {
 		return fmt.Errorf("peer certificate is missing")
 	}
+	rl, err := c.snapshot()
+	if err != nil {
+		return err
+	}
+	if crlHasSerial(rl, cert.SerialNumber) {
+		return fmt.Errorf("peer certificate serial %s is revoked", cert.SerialNumber.Text(16))
+	}
+	return nil
+}
+
+// snapshot 返回当前有效 CRL：按文件 mtime/size 惰性重载，并始终校验
+// nextUpdate 未过期（即使文件未变化，过期后也 fail-closed）。
+func (c *crlChecker) snapshot() (*x509.RevocationList, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	info, err := os.Stat(c.path)
 	if err != nil {
-		return fmt.Errorf("stat CRL file: %w", err)
+		return nil, fmt.Errorf("stat CRL file: %w", err)
 	}
 	if c.crl == nil || !info.ModTime().Equal(c.modTime) || info.Size() != c.size {
 		if err := c.reloadLocked(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	for _, entry := range c.crl.RevokedCertificateEntries {
-		if entry.SerialNumber != nil && entry.SerialNumber.Cmp(cert.SerialNumber) == 0 {
-			return fmt.Errorf("peer certificate serial %s is revoked", cert.SerialNumber.Text(16))
+	if c.crl == nil {
+		return nil, fmt.Errorf("CRL is not loaded")
+	}
+	if !c.crl.NextUpdate.IsZero() && time.Now().After(c.crl.NextUpdate) {
+		return nil, fmt.Errorf("CRL nextUpdate %s is in the past", c.crl.NextUpdate.UTC().Format(time.RFC3339))
+	}
+	return c.crl, nil
+}
+
+// crlHasSerial 判断序列号是否出现在吊销列表。
+func crlHasSerial(crl *x509.RevocationList, serial *big.Int) bool {
+	if crl == nil || serial == nil {
+		return false
+	}
+	for _, entry := range crl.RevokedCertificateEntries {
+		if entry.SerialNumber != nil && entry.SerialNumber.Cmp(serial) == 0 {
+			return true
 		}
 	}
-	return nil
+	return false
 }

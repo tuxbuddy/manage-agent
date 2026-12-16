@@ -31,7 +31,10 @@ const Version = "relay/1.0.0"
 const (
 	keepAliveInterval = 15 * time.Second
 	dialBackoffMin    = 1 * time.Second
-	dialBackoffMax    = 30 * time.Second
+	dialBackoffMax    = 5 * time.Second
+	// crlWatchInterval 是运行中会话的 CRL 复查周期：承担对端证书被吊销后
+	// 及时断开既有会话（无需等待重连）与 CRL 过期 fail-closed。
+	crlWatchInterval = 1 * time.Second
 
 	// OpenResultOK 是 OPEN 成功的固定结果标签。
 	OpenResultOK       = "ok"
@@ -113,6 +116,7 @@ type peerSession struct {
 	nodeID    string
 	sess      *yamux.Session
 	conn      net.Conn
+	peerCert  *x509.Certificate
 	isParent  bool
 	created   time.Time
 	closeOnce sync.Once
@@ -170,8 +174,7 @@ func New(cfg config.Config, log *slog.Logger) (*Node, error) {
 }
 
 func (n *Node) initTLS() error {
-	cert, err := tls.LoadX509KeyPair(n.cfg.TLS.CertFile, n.cfg.TLS.KeyFile)
-	if err != nil {
+	if _, err := n.loadOwnKeyPair(); err != nil {
 		return fmt.Errorf("load relay keypair: %w", err)
 	}
 	caPEM, err := os.ReadFile(n.cfg.TLS.CAFile)
@@ -199,18 +202,42 @@ func (n *Node) initTLS() error {
 		n.crl = checker
 	}
 	n.tlsServer = &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS13,
+		// 每次握手从磁盘读取最新证书/私钥：控制面轮换证书后无需重启 relay
+		// 进程即可让新握手生效（已有会话由 CRL 复查按吊销结果断开重连）。
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return n.loadOwnKeyPair()
+		},
+		ClientCAs:  pool,
+		ClientAuth: tls.RequireAndVerifyClientCert,
 	}
 	n.tlsBase = &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-		ServerName:   n.cfg.TLS.ServerName,
+		MinVersion: tls.VersionTLS13,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return n.loadOwnKeyPair()
+		},
+		RootCAs:    pool,
+		ServerName: n.cfg.TLS.ServerName,
 	}
 	return nil
+}
+
+// loadOwnKeyPair 从磁盘加载当前证书/私钥。agent 轮换证书时原子替换两个
+// 文件，存在极短的「新证书 + 旧私钥」窗口；遇到不匹配短暂重试后失败
+// （fail-closed，不长期沿用可能已吊销的旧证书）。
+func (n *Node) loadOwnKeyPair() (*tls.Certificate, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		cert, err := tls.LoadX509KeyPair(n.cfg.TLS.CertFile, n.cfg.TLS.KeyFile)
+		if err == nil {
+			return &cert, nil
+		}
+		lastErr = err
+		if attempt < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return nil, lastErr
 }
 
 // Run 启动监听/出站链路/入口转发并阻塞直到 ctx 取消或致命错误；返回时
@@ -260,6 +287,10 @@ func (n *Node) Run(ctx context.Context) error {
 		}
 		n.wg.Add(1)
 		go n.dialLoop(link)
+	}
+	if n.crl != nil {
+		n.wg.Add(1)
+		go n.crlWatchLoop()
 	}
 
 	<-n.ctx.Done()
@@ -343,6 +374,7 @@ func (n *Node) acceptTunnelLoop(ln net.Listener) {
 
 func (n *Node) serveInbound(raw net.Conn) {
 	conn := raw
+	var peerCert *x509.Certificate
 	if n.tlsServer != nil {
 		tconn := tls.Server(raw, n.tlsServer)
 		hctx, cancel := context.WithTimeout(n.ctx, n.openTimeout())
@@ -354,6 +386,9 @@ func (n *Node) serveInbound(raw net.Conn) {
 			return
 		}
 		conn = tconn
+		if state := tconn.ConnectionState(); len(state.PeerCertificates) > 0 {
+			peerCert = state.PeerCertificates[0]
+		}
 	}
 	peerID, err := n.handshakeListener(conn)
 	if err != nil {
@@ -370,7 +405,7 @@ func (n *Node) serveInbound(raw net.Conn) {
 	}
 	peerIsParent := strictAncestor(peerID, n.cfg.NodeID)
 	n.log.Info("relay tunnel established", "peer", peerID, "direction", directionLabel(peerIsParent))
-	n.runSession(conn, sess, peerID, peerIsParent)
+	n.runSession(conn, sess, peerID, peerIsParent, peerCert)
 }
 
 func directionLabel(peerIsParent bool) string {
@@ -493,6 +528,7 @@ func (n *Node) runDialLink(link config.Link) error {
 		return err
 	}
 	conn := raw
+	var peerCert *x509.Certificate
 	if n.tlsBase != nil {
 		tcfg := n.tlsBase.Clone()
 		if tcfg.ServerName == "" {
@@ -505,6 +541,9 @@ func (n *Node) runDialLink(link config.Link) error {
 			return fmt.Errorf("tls handshake: %w", err)
 		}
 		conn = tconn
+		if state := tconn.ConnectionState(); len(state.PeerCertificates) > 0 {
+			peerCert = state.PeerCertificates[0]
+		}
 	}
 	peerID, err := n.handshakeDialer(conn, link)
 	if err != nil {
@@ -518,14 +557,14 @@ func (n *Node) runDialLink(link config.Link) error {
 	}
 	peerIsParent := strictAncestor(peerID, n.cfg.NodeID)
 	n.log.Info("relay tunnel established", "peer", peerID, "addr", link.Addr, "direction", directionLabel(peerIsParent))
-	n.runSession(conn, sess, peerID, peerIsParent)
+	n.runSession(conn, sess, peerID, peerIsParent, peerCert)
 	return nil
 }
 
 // ---- 会话生命周期 ----
 
-func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, peerIsParent bool) {
-	ps := &peerSession{nodeID: peerID, sess: sess, conn: conn, isParent: peerIsParent, created: time.Now()}
+func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, peerIsParent bool, peerCert *x509.Certificate) {
+	ps := &peerSession{nodeID: peerID, sess: sess, conn: conn, peerCert: peerCert, isParent: peerIsParent, created: time.Now()}
 	if peerIsParent {
 		n.mu.Lock()
 		old := n.parent
@@ -578,6 +617,60 @@ func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, pee
 		} else {
 			// 数据流只允许父节点向子节点打开；子节点反向开流一律拒绝。
 			go n.rejectStream(stream)
+		}
+	}
+}
+
+// crlWatchLoop 周期复查既有会话的对端证书：对端证书被吊销或 CRL 不可用/
+// 过期时主动断开会话（fail-closed），迫使对端用当前证书重新握手。
+func (n *Node) crlWatchLoop() {
+	defer n.wg.Done()
+	ticker := time.NewTicker(crlWatchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+			n.enforcePeerCRL()
+		}
+	}
+}
+
+func (n *Node) enforcePeerCRL() {
+	if n.crl == nil {
+		return
+	}
+	rl, err := n.crl.snapshot()
+	type sessionEntry struct {
+		peerID string
+		ps     *peerSession
+		cert   *x509.Certificate
+	}
+	n.mu.Lock()
+	sessions := make([]sessionEntry, 0, len(n.children)+1)
+	if n.parent != nil {
+		sessions = append(sessions, sessionEntry{peerID: n.parent.nodeID, ps: n.parent, cert: n.parent.peerCert})
+	}
+	for id, ps := range n.children {
+		sessions = append(sessions, sessionEntry{peerID: id, ps: ps, cert: ps.peerCert})
+	}
+	n.mu.Unlock()
+	if err != nil {
+		n.log.Warn("relay CRL unavailable; closing peer sessions", "err", err)
+		for _, s := range sessions {
+			s.ps.close()
+		}
+		return
+	}
+	for _, s := range sessions {
+		if s.cert == nil || s.ps.sess.IsClosed() {
+			continue
+		}
+		if crlHasSerial(rl, s.cert.SerialNumber) {
+			n.log.Warn("relay closing session with revoked peer certificate",
+				"peer", s.peerID, "serial", s.cert.SerialNumber.Text(16))
+			s.ps.close()
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
@@ -176,6 +177,116 @@ func TestVerifyIdentityDisabledKeepsLegacyBehavior(t *testing.T) {
 	waitFor(t, 5*time.Second, "legacy tunnel established without identity check", func() bool {
 		return a.node.Stats().Children == 1 && b.node.Stats().HasParent
 	})
+}
+
+func TestCRLWatcherClosesEstablishedRevokedSession(t *testing.T) {
+	pki := newTestPKI(t)
+	addrA := freeAddr(t)
+	certA, keyA, _ := pki.issueIdentity(t, "relay:/crlw/a", "/crlw/a")
+	certB, keyB, serialB := pki.issueIdentity(t, "relay:/crlw/a/b", "/crlw/a/b")
+	certC, keyC, _ := pki.issueIdentity(t, "relay:/crlw/a/c", "/crlw/a/c")
+	crlFile := filepath.Join(t.TempDir(), "crl.pem")
+	writeRevocationList(t, crlFile, pki)
+	limits := config.Limits{MaxStreams: 16, HopLimit: 8, OpenTimeoutMs: 1000}
+	cfgA := config.Config{
+		Enabled: true, NodeID: "/crlw/a", Listen: addrA, Limits: limits,
+		Expose: []config.Expose{{Name: "http", Addr: "127.0.0.1:1"}},
+		TLS:    config.TLSConfig{CAFile: pki.caFile, CertFile: certA, KeyFile: keyA, CRLFile: crlFile},
+	}
+	cfgB := config.Config{
+		Enabled: true, NodeID: "/crlw/a/b", Limits: limits,
+		Links: []config.Link{{PeerID: "/crlw/a", Addr: addrA, Dial: config.DialSelf}},
+		TLS:   config.TLSConfig{CAFile: pki.caFile, CertFile: certB, KeyFile: keyB},
+	}
+	cfgC := config.Config{
+		Enabled: true, NodeID: "/crlw/a/c", Limits: limits,
+		Links: []config.Link{{PeerID: "/crlw/a", Addr: addrA, Dial: config.DialSelf}},
+		TLS:   config.TLSConfig{CAFile: pki.caFile, CertFile: certC, KeyFile: keyC},
+	}
+	a := startNode(t, cfgA)
+	b := startNode(t, cfgB)
+	c := startNode(t, cfgC)
+	waitFor(t, 5*time.Second, "both child tunnels established", func() bool {
+		return a.node.Stats().Children == 2 && b.node.Stats().HasParent && c.node.Stats().HasParent
+	})
+
+	// 运行中吊销 B：A 的 CRL 复查应主动断开 B 的既有会话，且不影响未吊销的 C。
+	writeRevocationList(t, crlFile, pki, serialB)
+	waitFor(t, 5*time.Second, "revoked child session closed without restart", func() bool {
+		return a.node.Stats().Children == 1 && !b.node.Stats().HasParent
+	})
+	if !c.node.Stats().HasParent {
+		t.Fatalf("unrelated child session C was closed")
+	}
+	waitFor(t, 8*time.Second, "revoked peer reconnect rejected", func() bool {
+		return b.node.Stats().DialFailures >= 1
+	})
+	if a.node.Stats().Children != 1 || !c.node.Stats().HasParent || b.node.Stats().HasParent {
+		t.Fatalf("post-revocation state: A children=%d B parent=%v C parent=%v",
+			a.node.Stats().Children, b.node.Stats().HasParent, c.node.Stats().HasParent)
+	}
+}
+
+func TestRelayHotReloadsRotatedCertificate(t *testing.T) {
+	pki := newTestPKI(t)
+	addrA := freeAddr(t)
+	certA, keyA, oldSerial := pki.issueIdentity(t, "relay:/hot/a", "/hot/a")
+	limits := config.Limits{MaxStreams: 16, HopLimit: 8, OpenTimeoutMs: 1000}
+	cfgA := config.Config{
+		Enabled: true, NodeID: "/hot/a", Listen: addrA, Limits: limits,
+		Expose: []config.Expose{{Name: "http", Addr: "127.0.0.1:1"}},
+		TLS:    config.TLSConfig{CAFile: pki.caFile, CertFile: certA, KeyFile: keyA, VerifyIdentity: true},
+	}
+	startNode(t, cfgA)
+
+	// 覆盖证书/私钥文件模拟控制面轮换（同身份新序列），不重启节点。
+	newCert, newKey, newSerial := pki.issueIdentity(t, "relay:/hot/a", "/hot/a")
+	certPEM, err := os.ReadFile(newCert)
+	if err != nil {
+		t.Fatalf("read rotated cert: %v", err)
+	}
+	keyPEM, err := os.ReadFile(newKey)
+	if err != nil {
+		t.Fatalf("read rotated key: %v", err)
+	}
+	if err := os.WriteFile(certA, certPEM, 0o600); err != nil {
+		t.Fatalf("overwrite cert: %v", err)
+	}
+	if err := os.WriteFile(keyA, keyPEM, 0o600); err != nil {
+		t.Fatalf("overwrite key: %v", err)
+	}
+
+	clientCert, clientKey, _ := pki.issueIdentity(t, "relay:/hot/a/b", "/hot/a/b")
+	clientPair, err := tls.LoadX509KeyPair(clientCert, clientKey)
+	if err != nil {
+		t.Fatalf("load client keypair: %v", err)
+	}
+	caPEM, err := os.ReadFile(pki.caFile)
+	if err != nil {
+		t.Fatalf("read CA: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatalf("invalid CA PEM")
+	}
+	conn, err := tls.Dial("tcp", addrA, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		RootCAs:      pool,
+		ServerName:   "localhost",
+		Certificates: []tls.Certificate{clientPair},
+	})
+	if err != nil {
+		t.Fatalf("tls dial: %v", err)
+	}
+	defer conn.Close()
+	peerCerts := conn.ConnectionState().PeerCertificates
+	if len(peerCerts) == 0 {
+		t.Fatalf("server presented no certificate")
+	}
+	gotSerial := peerCerts[0].SerialNumber.Text(16)
+	if gotSerial != newSerial || gotSerial == oldSerial {
+		t.Fatalf("server certificate serial = %s, want rotated %s (old %s)", gotSerial, newSerial, oldSerial)
+	}
 }
 
 func TestCRLRejectsRevokedPeerAfterReload(t *testing.T) {

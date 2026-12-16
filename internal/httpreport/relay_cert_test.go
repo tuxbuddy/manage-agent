@@ -152,6 +152,83 @@ func TestPluginConfigureInstallsRelayCertificate(t *testing.T) {
 	}
 }
 
+func TestPluginConfigureCertificateRotationSkipsRestart(t *testing.T) {
+	certPEM1, keyPEM1 := testSelfSignedPEM(t, "relay:/dc1/rot")
+	certPEM2, keyPEM2 := testSelfSignedPEM(t, "relay:/dc1/rot")
+	caPEM, _ := testSelfSignedPEM(t, "test-ca")
+	crl1 := "-----BEGIN X509 CRL-----\nCRL1\n-----END X509 CRL-----\n"
+	crl2 := "-----BEGIN X509 CRL-----\nCRL2\n-----END X509 CRL-----\n"
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agents/7/relay-certificates/99" {
+			http.NotFound(w, r)
+			return
+		}
+		certPEM, keyPEM, crlPEM, serial := certPEM1, keyPEM1, crl1, "aa"
+		if calls.Add(1) > 1 {
+			certPEM, keyPEM, crlPEM, serial = certPEM2, keyPEM2, crl2, "bb"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0, "message": "ok",
+			"data": map[string]any{
+				"serial": serial, "fingerprint": "fp-" + serial,
+				"node_id":     "/dc1/rot",
+				"not_before":  time.Now().Add(-time.Hour).Format(time.RFC3339),
+				"not_after":   time.Now().Add(time.Hour).Format(time.RFC3339),
+				"ca_cert_pem": caPEM, "cert_pem": certPEM, "key_pem": keyPEM, "crl_pem": crlPEM,
+			},
+		})
+	}))
+	defer server.Close()
+
+	dataDir := t.TempDir()
+	confDir := t.TempDir()
+	existing := "name: relay\nexec_path: /opt/manage-agent/plugins/relay/relay\nenable: false\nrelay:\n  enabled: false\n"
+	if err := os.WriteFile(filepath.Join(confDir, "relay.yaml"), []byte(existing), 0o644); err != nil {
+		t.Fatalf("write relay.yaml: %v", err)
+	}
+	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL, AgentToken: "agent-token"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	incoming := "name: relay\nenable: true\nrelay:\n  enabled: true\n  node_id: /dc1/rot\n  tls:\n    verify_identity: true\n"
+	cfg := config.ControlPlaneConfig{PluginsConfDir: confDir, AllowPluginManagement: true}
+	payload := pluginActionPayload{Plugin: "relay", Action: "configure", Config: incoming, CertificateID: 99}
+
+	// 首次配置：清单实际变化（enable/relay 段）→ 仍需重启 agent 重新加载配置。
+	report1, restart1 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7)
+	if report1.Status != "success" || !restart1 {
+		t.Fatalf("first configure report=%+v restart=%v", report1, restart1)
+	}
+
+	// 第二次仅轮换证书：合并后的插件配置语义未变 → 不重启 agent，证书文件原地更新。
+	report2, restart2 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7)
+	if report2.Status != "success" || restart2 {
+		t.Fatalf("rotation configure report=%+v restart=%v", report2, restart2)
+	}
+	if !strings.Contains(report2.Message, "in place") {
+		t.Fatalf("rotation message = %q, want in-place reload", report2.Message)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(report2.Result, &result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if result["restart"] != false || result["certificate_serial"] != "bb" {
+		t.Fatalf("rotation result = %+v", result)
+	}
+	tlsDir := filepath.Join(dataDir, "relay", "tls")
+	for name, want := range map[string]string{
+		"relay.crt": certPEM2,
+		"relay.key": keyPEM2,
+		"crl.pem":   crl2,
+	} {
+		got, readErr := os.ReadFile(filepath.Join(tlsDir, name))
+		if readErr != nil || string(got) != want {
+			t.Fatalf("%s not updated on rotation: err=%v", name, readErr)
+		}
+	}
+}
+
 func TestRefreshRelayCRL(t *testing.T) {
 	var requests atomic.Int32
 	crlBody := "-----BEGIN X509 CRL-----\nNEWCRL\n-----END X509 CRL-----\n"
