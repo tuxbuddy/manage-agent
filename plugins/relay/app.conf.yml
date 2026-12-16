@@ -1,0 +1,25 @@
+# relay 独立运行示例配置（节点配置在根节点；agent 插件形态见 relay.yaml 的 relay: 段）。
+# 默认关：enabled=false 时不监听任何端口、不发起任何拨号。
+enabled: false
+node_id: /dc1/zone-b/relay-b
+# 接受对端（父/子）隧道接入的监听地址；反向建链场景下由子节点出站 dial 本节点。
+listen: 0.0.0.0:9443
+# 主动出站链路：本节点 dial 上游（默认，穿 NAT）；dial: peer 表示由对端 dial 本节点。
+links:
+  - peer_id: /dc1/ingress
+    addr: ingress.example.com:9443
+    dial: self
+# 逐跳 mTLS：三项必须同时配置；留空 = 明文（仅限可信内网/实验环境）。
+tls:
+  ca_file: /etc/manage-agent/relay/ca.crt
+  cert_file: /etc/manage-agent/relay/relay-b.crt
+  key_file: /etc/manage-agent/relay/relay-b.key
+  server_name: ""
+# 仅端点节点需要：服务白名单（服务名 → 本地地址；allow_from 为空 = 任意已认证节点）。
+expose: []
+# 仅入口节点需要：本地端口转发（本地监听 → target 节点 service）。
+ingress: []
+limits:
+  max_streams: 1024
+  hop_limit: 16
+  open_timeout_ms: 5000

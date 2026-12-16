@@ -37,6 +37,8 @@ build:
 	# 产 bin/plugins/<bin>/ + bin/plugin-conf/<清单>.yml，随 tar 包分发。
 	$(PLUGIN_CGO) ./plugins/kmsg-monitor/build.sh
 	$(PLUGIN_CGO) ./plugins/exporter-bridge/build.sh
+	# relay（r31）：通用多跳中继 daemon 插件（默认关，配置由控制台下发）。
+	$(PLUGIN_CGO) ./plugins/relay/build.sh
 
 test:
 	go test ./... -short

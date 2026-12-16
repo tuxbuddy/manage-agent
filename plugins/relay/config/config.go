@@ -1,0 +1,312 @@
+// Package config 是中继插件/独立二进制的配置模型（通用多跳中继，r31）。
+//
+// 配置来源有两种形态：
+//   - 独立运行：YAML 根节点直接是节点配置（node_id/listen/links/...）；
+//   - agent daemon 插件：配置文件就是 <plugins_conf_dir>/relay.yaml（插件清单），
+//     节点配置放在顶层 relay: 段下，插件清单其它字段由 agent 消费。
+//
+// enabled 默认 false（双层开关的外层）：关闭时不监听任何端口、不发起任何
+// 出站拨号，进程静默等待信号退出。
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// 链路 dial 方向取值。
+const (
+	// DialSelf 本节点出站 dial 对端地址（默认；下游 / 隔离区节点用，穿 NAT）。
+	DialSelf = "self"
+	// DialPeer 由对端 dial 本节点（本节点只需 listen，正向可达场景）。
+	DialPeer = "peer"
+)
+
+// 缺省限额。
+const (
+	DefaultMaxStreams    = 1024
+	DefaultHopLimit      = 16
+	DefaultOpenTimeoutMs = 5000
+)
+
+// Config 是一个中继节点的全部配置。
+type Config struct {
+	// Enabled 是节点总开关，默认 false：关闭时零监听、零出站。
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// NodeID 是层级前缀（如 /dc1/zone-b/relay-c）；前缀关系决定父子与路由。
+	NodeID string `yaml:"node_id" json:"node_id"`
+	// Listen 是接受对端（父/子）隧道的监听地址（host:port）；空 = 不监听。
+	Listen string `yaml:"listen" json:"listen"`
+	// Links 是本节点主动发起的链路（dial: self，默认）或声明由对端发起的链路。
+	Links []Link `yaml:"links" json:"links"`
+	// TLS 是逐跳 mTLS 配置；三项都配置才启用 TLS（否则明文并告警）。
+	TLS TLSConfig `yaml:"tls" json:"tls"`
+	// Expose 是本节点作为端点的服务白名单（服务名 → 本地地址 + 来源 ACL）。
+	Expose []Expose `yaml:"expose" json:"expose"`
+	// Ingress 是本节点作为入口的本地端口转发（本地监听 → target/service）。
+	Ingress []Ingress `yaml:"ingress" json:"ingress"`
+	// Limits 是限额与超时。
+	Limits Limits `yaml:"limits" json:"limits"`
+}
+
+// Link 描述一条到对端节点的隧道链路。
+type Link struct {
+	// PeerID 是对端节点前缀（用于握手校验，留空则按前缀关系自动判定）。
+	PeerID string `yaml:"peer_id" json:"peer_id"`
+	// Addr 是 dial 目标地址（dial=self 时必填）。
+	Addr string `yaml:"addr" json:"addr"`
+	// Dial 为 self（默认，本节点出站连对端）或 peer（对端连本节点）。
+	Dial string `yaml:"dial" json:"dial"`
+}
+
+// TLSConfig 是逐跳 mTLS 的证书路径配置。
+type TLSConfig struct {
+	CAFile     string `yaml:"ca_file" json:"ca_file"`
+	CertFile   string `yaml:"cert_file" json:"cert_file"`
+	KeyFile    string `yaml:"key_file" json:"key_file"`
+	ServerName string `yaml:"server_name" json:"server_name"`
+}
+
+// EnabledForUse 报告是否三项证书均配置（启用 mTLS）。
+func (t TLSConfig) EnabledForUse() bool {
+	return strings.TrimSpace(t.CAFile) != "" || strings.TrimSpace(t.CertFile) != "" ||
+		strings.TrimSpace(t.KeyFile) != ""
+}
+
+// Expose 是端点暴露的一个本地服务。
+type Expose struct {
+	Name      string   `yaml:"name" json:"name"`
+	Addr      string   `yaml:"addr" json:"addr"`
+	AllowFrom []string `yaml:"allow_from" json:"allow_from"`
+}
+
+// Ingress 是入口本地端口转发项。
+type Ingress struct {
+	Listen  string `yaml:"listen" json:"listen"`
+	Target  string `yaml:"target" json:"target"`
+	Service string `yaml:"service" json:"service"`
+}
+
+// Limits 是节点级限额。
+type Limits struct {
+	// MaxStreams 是单节点并发 stream 上限（<=0 取 DefaultMaxStreams）。
+	MaxStreams int `yaml:"max_streams" json:"max_streams"`
+	// HopLimit 是入口发起请求时的最大跳数（<=0 取 DefaultHopLimit）。
+	HopLimit int `yaml:"hop_limit" json:"hop_limit"`
+	// OpenTimeoutMs 是 OPEN 建立/握手/本地拨号的超时毫秒（<=0 取 DefaultOpenTimeoutMs）。
+	OpenTimeoutMs int `yaml:"open_timeout_ms" json:"open_timeout_ms"`
+}
+
+// File 是 agent 插件清单的探测结构：顶层 relay: 段存在即按插件清单形态读取。
+type fileDoc struct {
+	Relay *Config `yaml:"relay"`
+}
+
+// LoadFile 从 path 加载配置：自动识别「插件清单形态（顶层 relay: 段）」与
+// 「独立节点配置形态（根节点即节点配置）」。
+func LoadFile(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(raw)
+}
+
+// Parse 解析配置字节（形态识别同 LoadFile），补齐缺省值并校验。
+func Parse(raw []byte) (*Config, error) {
+	var doc fileDoc
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse relay config: %w", err)
+	}
+	var cfg *Config
+	if doc.Relay != nil {
+		cfg = doc.Relay
+	} else {
+		cfg = &Config{}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse relay config: %w", err)
+		}
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// ApplyDefaults 补齐限额缺省值（只在启用时对限额补缺省；关闭时保持零值，
+// 与既有默认关开关约定一致——关闭零开销）。
+func (c *Config) ApplyDefaults() {
+	if !c.Enabled {
+		return
+	}
+	if c.Limits.MaxStreams <= 0 {
+		c.Limits.MaxStreams = DefaultMaxStreams
+	}
+	if c.Limits.HopLimit <= 0 {
+		c.Limits.HopLimit = DefaultHopLimit
+	}
+	if c.Limits.OpenTimeoutMs <= 0 {
+		c.Limits.OpenTimeoutMs = DefaultOpenTimeoutMs
+	}
+	for i := range c.Links {
+		if strings.TrimSpace(c.Links[i].Dial) == "" {
+			c.Links[i].Dial = DialSelf
+		}
+	}
+}
+
+// Validate 校验配置。enabled=false 时只做形态校验（允许空 node_id），
+// 避免关闭状态下的半成品配置阻塞进程启动。
+func (c *Config) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if err := ValidatePrefix(c.NodeID); err != nil {
+		return fmt.Errorf("node_id: %w", err)
+	}
+	if c.Listen != "" {
+		if err := validateHostPort(c.Listen); err != nil {
+			return fmt.Errorf("listen: %w", err)
+		}
+	}
+	if c.Limits.MaxStreams <= 0 || c.Limits.HopLimit <= 0 || c.Limits.OpenTimeoutMs <= 0 {
+		return fmt.Errorf("limits: max_streams/hop_limit/open_timeout_ms must be positive")
+	}
+	if c.Limits.HopLimit > 64 {
+		return fmt.Errorf("limits.hop_limit must be <= 64")
+	}
+	for i, link := range c.Links {
+		if err := ValidatePrefix(link.PeerID); err != nil {
+			return fmt.Errorf("links[%d].peer_id: %w", i, err)
+		}
+		switch link.Dial {
+		case DialSelf:
+			if strings.TrimSpace(link.Addr) == "" {
+				return fmt.Errorf("links[%d]: addr is required when dial=self", i)
+			}
+			if err := validateHostPort(link.Addr); err != nil {
+				return fmt.Errorf("links[%d].addr: %w", i, err)
+			}
+		case DialPeer:
+			if link.Addr != "" {
+				if err := validateHostPort(link.Addr); err != nil {
+					return fmt.Errorf("links[%d].addr: %w", i, err)
+				}
+			}
+		default:
+			return fmt.Errorf("links[%d].dial must be self or peer", i)
+		}
+	}
+	// 至少要有一种工作方式：监听（接子节点）或入口转发或出站链路。
+	if len(c.Links) == 0 && len(c.Ingress) == 0 && len(c.Expose) == 0 {
+		return fmt.Errorf("relay has no links, ingress or expose configured")
+	}
+	seen := map[string]bool{}
+	for i, e := range c.Expose {
+		e.Name = strings.TrimSpace(e.Name)
+		if e.Name == "" {
+			return fmt.Errorf("expose[%d].name is required", i)
+		}
+		if seen[e.Name] {
+			return fmt.Errorf("expose[%d]: duplicate service %q", i, e.Name)
+		}
+		seen[e.Name] = true
+		if err := validateHostPort(e.Addr); err != nil {
+			return fmt.Errorf("expose[%d].addr: %w", i, err)
+		}
+		for j, allowed := range e.AllowFrom {
+			if err := ValidatePrefix(allowed); err != nil {
+				return fmt.Errorf("expose[%d].allow_from[%d]: %w", i, j, err)
+			}
+		}
+	}
+	seenListen := map[string]bool{}
+	for i, in := range c.Ingress {
+		if err := validateHostPort(in.Listen); err != nil {
+			return fmt.Errorf("ingress[%d].listen: %w", i, err)
+		}
+		if seenListen[in.Listen] {
+			return fmt.Errorf("ingress[%d]: duplicate listen %q", i, in.Listen)
+		}
+		seenListen[in.Listen] = true
+		if err := ValidatePrefix(in.Target); err != nil {
+			return fmt.Errorf("ingress[%d].target: %w", i, err)
+		}
+		if strings.TrimSpace(in.Service) == "" {
+			return fmt.Errorf("ingress[%d].service is required", i)
+		}
+	}
+	tls := c.TLS
+	set := []string{strings.TrimSpace(tls.CAFile), strings.TrimSpace(tls.CertFile), strings.TrimSpace(tls.KeyFile)}
+	count := 0
+	for _, item := range set {
+		if item != "" {
+			count++
+		}
+	}
+	if count != 0 && count != 3 {
+		return fmt.Errorf("tls: ca_file, cert_file and key_file must all be set (mTLS)")
+	}
+	if count == 3 {
+		for name, path := range map[string]string{"ca_file": tls.CAFile, "cert_file": tls.CertFile, "key_file": tls.KeyFile} {
+			if _, err := os.Stat(path); err != nil {
+				return fmt.Errorf("tls.%s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatePrefix 校验层级前缀："/" 或 "/seg/seg..."，无空段、无尾斜杠，
+// 字符限定 [A-Za-z0-9._-]。
+func ValidatePrefix(prefix string) error {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return fmt.Errorf("prefix is required")
+	}
+	if prefix == "/" {
+		return nil
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		return fmt.Errorf("prefix must start with /")
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return fmt.Errorf("prefix must not end with /")
+	}
+	if strings.Contains(prefix, "//") {
+		return fmt.Errorf("prefix must not contain empty segment")
+	}
+	for _, seg := range strings.Split(prefix[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid segment %q", seg)
+		}
+		for _, r := range seg {
+			if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') &&
+				!(r >= '0' && r <= '9') && r != '.' && r != '_' && r != '-' {
+				return fmt.Errorf("invalid character %q in segment %q", r, seg)
+			}
+		}
+	}
+	return nil
+}
+
+func validateHostPort(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return fmt.Errorf("address is required")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid host:port %q: %w", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("port is required in %q", addr)
+	}
+	_ = host
+	return nil
+}

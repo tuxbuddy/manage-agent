@@ -1,0 +1,90 @@
+# relay — 通用多跳中继（L4 隧道 + 层级前缀路由）
+
+> manage-agent 的 daemon 插件，也可作为独立二进制运行。默认关闭（`relay.enabled: false`）。
+
+A 无法直接访问 D 时，按层级前缀逐跳转发：**A → B → C → D**。
+
+- **每跳一条持久隧道**：TLS 1.3 双向认证（mTLS）+ [yamux](https://github.com/hashicorp/yamux) 多路复用；
+- **默认反向建链**：下游主动出站连上游（D → C → B → A），天然穿 NAT/防火墙；正向可达时把链路的 `dial` 配成 `peer` 即可，协议不变；
+- **前缀路由**：节点 ID 是层级前缀（如 `/dc1/zone-b/relay-c`），父节点按「最长子前缀匹配」把 `OPEN` 流转发给对应子节点；
+- **协议无关**：中继只透传字节流，HTTP / gRPC / SSH / 数据库都能过；
+- **端点白名单**：终点节点只转发 `expose` 里声明的服务名 → 本地地址，默认拒绝裸地址；
+- **限额与超时**：`max_streams` / `hop_limit` / `open_timeout_ms`，超限返回明确错误码。
+
+## 角色
+
+| 角色 | 配置 | 说明 |
+| --- | --- | --- |
+| 入口 Ingress（A） | `ingress: [{listen, target, service}]` | 本地端口转发到目标节点的服务；也可作为库直接调 `Node.Dial(ctx, target, service)` |
+| 中继 Relay（B/C） | `listen` + `links` | 只持有子会话与路由表，按前缀转发流；无业务状态、不落盘 |
+| 端点 Endpoint（D） | `expose: [{name, addr, allow_from}]` | 收到 `OPEN` 后校验服务名与来源前缀，再拨本地地址 |
+
+同一二进制可扮演任意角色；一个节点也可以同时是入口/端点。
+
+## 配置
+
+独立运行：根节点即配置（见 `app.conf.yml`）；agent 插件：配置位于插件清单
+`<plugins_conf_dir>/relay.yaml` 的顶层 `relay:` 段（agent 启动插件时以
+`MANAGE_PLUGIN_CONFIG` 环境变量传入清单绝对路径）。
+
+```yaml
+relay:
+  enabled: true                     # 默认 false：关闭时零监听、零出站
+  node_id: /dc1/zone-b/relay-b      # 层级前缀：父/子关系与路由由它决定
+  listen: 0.0.0.0:9443              # 接受对端隧道；可留空
+  links:
+    - peer_id: /dc1/zone-b          # 对端节点前缀（握手校验）
+      addr: 10.0.0.10:9443          # dial=self 时必填
+      dial: self                    # self（默认）= 本节点出站连对端；peer = 对端连本节点
+  tls:                              # 三项同时配置才启用 mTLS；全空 = 明文（仅可信内网）
+    ca_file: /etc/manage-agent/relay/ca.crt
+    cert_file: /etc/manage-agent/relay/relay-b.crt
+    key_file: /etc/manage-agent/relay/relay-b.key
+    server_name: ""                 # 缺省取对端地址主机名
+  expose:                           # 仅端点节点需要
+    - name: http
+      addr: 127.0.0.1:18081
+      allow_from: ["/dc1"]          # 允许的来源前缀；空 = 任意已认证节点
+  ingress:                          # 仅入口节点需要
+    - listen: 127.0.0.1:18090
+      target: /dc1/zone-b/relay-c/host-d
+      service: http
+  limits:
+    max_streams: 1024
+    hop_limit: 16
+    open_timeout_ms: 5000
+```
+
+## 线协议
+
+- 建链：TLS（可选）→ 握手帧 `Hello{node_id}` / `HelloAck{ok, node_id}`（校验双方前缀为严格祖先/后代关系）→ yamux 会话；
+- 一条代理流 = 一条 yamux stream：首帧 `OpenRequest{v, target, service, trace_id, origin, hops, deadline_ms}`，
+  下游回 `OpenResponse{ok, error, message}`；`ok=true` 之后是双向裸字节拷贝（半关闭传播）；
+- 错误码：`no_route`（第一跳查不到路由即拒）、`denied`（服务未暴露/allow_from 拒绝/子节点反向开流）、
+  `unreachable`（下一跳断开或本地拨号失败）、`deadline`、`loop`（跳数耗尽）、`busy`（并发流超限）、`bad_request`；
+- 数据流只允许父节点向子节点打开；子节点反向开流一律 `denied`。
+
+## 与 agent/控制面集成
+
+- agent 侧：`<plugins_conf_dir>/relay.yaml` 随包分发（`enable: false` 默认关）；
+- 控制台「系统管理 → 中继管理」页面保存节点配置后点「下发」：控制面渲染这份插件清单
+  （`enable` + `relay:` 段），经 `plugin_action configure` 下发——agent 把 YAML 合并进既有
+  清单（保留 `name`/`exec_path` 等字段）、原子写回并重启 agent 让插件管理器重新加载
+  （agent 需开启 `control_plane.allow_plugin_management`）；
+- 独立运行：`relay -config /path/to/relay.conf.yml`（或 `RELAY_CONFIG`）。
+
+## 构建
+
+```bash
+./build.sh   # 产出 ../bin/plugins/relay/relay 与 ../bin/plugin-conf/relay.yaml
+```
+
+## 测试
+
+```bash
+GOWORK=off go test -race ./...
+```
+
+覆盖：四节点链（A→B→C→D）ingress HTTP 与 `Dial` API、keep-alive 单流多请求、
+错误面（no_route / denied / allow_from / hop_limit=loop）、mTLS 错 CA 拒链、
+中间节点重启后路由摘除与自动重连、父 dial 子正向链路 + 明文模式。

@@ -1,0 +1,33 @@
+# relay — 通用多跳中继插件清单（r31）。
+#
+# 默认关（双层开关的外层）：agent 不拉起插件；内层 relay.enabled 同为 false。
+# 控制台「系统管理 → 中继管理」页面编辑节点配置并「下发」时，会重写本文件
+# （保留 name/exec_path 等清单字段，仅更新 enable 与 relay: 段）并重启插件。
+name: relay
+version: v1.0.0
+description: 通用多跳中继（mTLS + yamux 多路复用 + 层级前缀路由）
+mode: daemon
+exec_path: /opt/manage-agent/plugins/relay/relay
+args:
+timeout: -1
+enable: false
+run_on_boot: true
+shutdown_grace_sec: 10
+
+# 节点配置（配置契约见 plugins/relay/README.md）。
+relay:
+  enabled: false
+  node_id: ""
+  listen: ""
+  links: []
+  tls:
+    ca_file: ""
+    cert_file: ""
+    key_file: ""
+    server_name: ""
+  expose: []
+  ingress: []
+  limits:
+    max_streams: 1024
+    hop_limit: 16
+    open_timeout_ms: 5000
