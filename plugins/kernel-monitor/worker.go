@@ -128,6 +128,7 @@ func (w *Worker) collectData() {
 
 // pushMetrics 推送指标数据（MetricGroup 带插件名，与 disk-health 同口径）。
 func (w *Worker) pushMetrics(metrics []*agent.Metric) error {
+	metrics = latestMetricsBySeries(metrics)
 	if len(metrics) == 0 {
 		return nil
 	}

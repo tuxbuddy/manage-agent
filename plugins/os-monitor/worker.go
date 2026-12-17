@@ -213,6 +213,7 @@ func (w *Worker) collectThrottle() {
 
 // pushMetrics 推送指标数据
 func (w *Worker) pushMetrics(metrics []*agent.Metric) error {
+	metrics = latestMetricsBySeries(metrics)
 	if len(metrics) == 0 {
 		return nil
 	}
