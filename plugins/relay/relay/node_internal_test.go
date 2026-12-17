@@ -42,6 +42,25 @@ func TestTruncateLogFieldBoundAndUTF8Safe(t *testing.T) {
 	}
 }
 
+func TestYamuxConfigAcceptBacklog(t *testing.T) {
+	cases := []struct {
+		maxStreams int64
+		want       int
+	}{
+		{1024, 2048},
+		{0, 2048},
+		{100, 2048},
+		{16384, 32768},
+		{100000, 65536},
+	}
+	for _, tc := range cases {
+		cfg := yamuxConfig(tc.maxStreams)
+		if cfg.AcceptBacklog != tc.want {
+			t.Errorf("maxStreams=%d AcceptBacklog=%d, want %d", tc.maxStreams, cfg.AcceptBacklog, tc.want)
+		}
+	}
+}
+
 func TestOpenRejectedLogSamplingPerSecond(t *testing.T) {
 	n := &Node{}
 	allowed := 0

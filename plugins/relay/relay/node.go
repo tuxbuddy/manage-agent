@@ -403,7 +403,7 @@ func (n *Node) serveInbound(raw net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	cfg := yamuxConfig()
+	cfg := yamuxConfig(n.maxStreams())
 	sess, err := yamux.Server(conn, cfg)
 	if err != nil {
 		n.log.Warn("relay inbound yamux failed", "peer", peerID, "err", err)
@@ -422,11 +422,22 @@ func directionLabel(peerIsParent bool) string {
 	return "downstream(child)"
 }
 
-func yamuxConfig() *yamux.Config {
+func yamuxConfig(maxStreams int64) *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = keepAliveInterval
 	cfg.LogOutput = io.Discard
+	// yamux 默认 AcceptBacklog=256：单会话突发并发打开流（1k 并发流压测）时
+	// acceptCh 来不及排空会触发 "backlog exceeded" 并 RST 流。按 max_streams
+	// 放大接收缓冲（至少 2048，留足单会话并发 stream 的突发余量）。
+	backlog := maxStreams * 2
+	if backlog < 2048 {
+		backlog = 2048
+	}
+	if backlog > 65536 {
+		backlog = 65536
+	}
+	cfg.AcceptBacklog = int(backlog)
 	return cfg
 }
 
@@ -557,7 +568,7 @@ func (n *Node) runDialLink(link config.Link) error {
 		_ = conn.Close()
 		return err
 	}
-	sess, err := yamux.Client(conn, yamuxConfig())
+	sess, err := yamux.Client(conn, yamuxConfig(n.maxStreams()))
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("yamux client: %w", err)
