@@ -14,6 +14,7 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,14 +99,21 @@ type Node struct {
 	listeners []net.Listener
 	closed    atomic.Bool
 
-	mu       sync.Mutex
-	children map[string]*peerSession
-	parent   *peerSession
+	mu         sync.Mutex
+	children   map[string]*peerSession         // peerID -> active child session（路由表）
+	childPool  map[string]map[int]*peerSession // HA: peerID -> priority -> all child sessions
+	parent     *peerSession                    // active parent session
+	parentPool map[string]map[int]*peerSession // HA: peerID -> priority -> all parent sessions
+	// childFailedOver / parentFailedOver 记录该 peer 已发生过故障接管：
+	// 一旦为 true，failback=false 时更好的主链路恢复不再自动回切。
+	childFailedOver  map[string]bool
+	parentFailedOver map[string]bool
 
 	activeStreams atomic.Int64
 	streamsTotal  atomic.Int64
 	dialFailures  atomic.Int64
 	reconnects    atomic.Int64
+	failovers     atomic.Int64
 	bytesRx       atomic.Int64
 	bytesTx       atomic.Int64
 	openResults   [openResultCount]atomic.Int64
@@ -122,6 +130,9 @@ type peerSession struct {
 	conn      net.Conn
 	peerCert  *x509.Certificate
 	isParent  bool
+	priority  int
+	addr      string
+	failback  bool
 	created   time.Time
 	closeOnce sync.Once
 }
@@ -135,19 +146,27 @@ func (p *peerSession) close() {
 
 // Stats 是节点运行态只读快照（测试 / 遥测指标用）。
 type Stats struct {
-	NodeID        string
-	Children      int
-	HasParent     bool
-	ActiveStreams int64
-	StreamsTotal  int64
-	DialFailures  int64
-	Reconnects    int64
+	NodeID    string
+	Children  int
+	HasParent bool
+	// ChildSessions / ParentSessions 含 HA 备链路会话（默认关闭时分别等于 Children / 0|1）。
+	ChildSessions  int
+	ParentSessions int
+	ActiveStreams  int64
+	StreamsTotal   int64
+	DialFailures   int64
+	Reconnects     int64
 	// BytesRx/BytesTx 是隧道 stream 上读入/写出的累计字节数。
 	BytesRx int64
 	BytesTx int64
-	// OpenResults 是按固定结果分类（ok/no_route/denied/unreachable/deadline/loop/busy/bad_request）
-	// 累计的 OPEN 次数；始终包含全部 8 个键（零值也返回）。
+	// OpenResults 是按固定结果分类（ok/no_route/denied/unreachable/deadline/loop/busy/bad_request/e2e_failed）
+	// 累计的 OPEN 次数；始终包含全部 9 个键（零值也返回）。
 	OpenResults map[string]int64
+	// Failovers 是主备链路切换（故障接管/回切）累计次数（manage-agent#104）。
+	Failovers int64
+	// ActiveUplinkPriority / ActiveUplinkAddr 是当前 active 上游父链路（无则 -1/空）。
+	ActiveUplinkPriority int
+	ActiveUplinkAddr     string
 }
 
 // New 构造节点并校验配置/TLS 材料（不监听、不拨号，Run 才启动）。
@@ -168,10 +187,14 @@ func NewWithOptions(cfg config.Config, log *slog.Logger, opts Options) (*Node, e
 		return nil, err
 	}
 	n := &Node{
-		cfg:       cfg,
-		log:       log.With("node_id", cfg.NodeID),
-		children:  make(map[string]*peerSession),
-		auditSink: opts.AuditSink,
+		cfg:              cfg,
+		log:              log.With("node_id", cfg.NodeID),
+		children:         make(map[string]*peerSession),
+		childPool:        make(map[string]map[int]*peerSession),
+		parentPool:       make(map[string]map[int]*peerSession),
+		childFailedOver:  make(map[string]bool),
+		parentFailedOver: make(map[string]bool),
+		auditSink:        opts.AuditSink,
 	}
 	if cfg.TLS.EnabledForUse() {
 		if err := n.initTLS(); err != nil {
@@ -350,18 +373,35 @@ func (n *Node) shutdown() {
 	n.cancel()
 	n.closeListeners(n.listeners)
 	n.mu.Lock()
-	parent := n.parent
-	n.parent = nil
-	children := make([]*peerSession, 0, len(n.children))
+	closing := make(map[*peerSession]bool)
+	if n.parent != nil {
+		closing[n.parent] = true
+	}
 	for _, ps := range n.children {
-		children = append(children, ps)
+		if ps != nil {
+			closing[ps] = true
+		}
 	}
+	for _, group := range n.childPool {
+		for _, ps := range group {
+			if ps != nil {
+				closing[ps] = true
+			}
+		}
+	}
+	for _, group := range n.parentPool {
+		for _, ps := range group {
+			if ps != nil {
+				closing[ps] = true
+			}
+		}
+	}
+	n.parent = nil
 	n.children = map[string]*peerSession{}
+	n.childPool = map[string]map[int]*peerSession{}
+	n.parentPool = map[string]map[int]*peerSession{}
 	n.mu.Unlock()
-	if parent != nil {
-		parent.close()
-	}
-	for _, ps := range children {
+	for ps := range closing {
 		ps.close()
 	}
 	n.wg.Wait()
@@ -435,11 +475,17 @@ func (n *Node) serveInbound(raw net.Conn) {
 			peerCert = state.PeerCertificates[0]
 		}
 	}
-	peerID, err := n.handshakeListener(conn)
+	hello, err := n.handshakeListener(conn)
 	if err != nil {
 		n.log.Warn("relay inbound handshake failed", "remote", conn.RemoteAddr().String(), "err", err)
 		_ = conn.Close()
 		return
+	}
+	peerID := strings.TrimSpace(hello.NodeID)
+	priority := hello.Priority
+	linkAddr := strings.TrimSpace(hello.LinkAddr)
+	if linkAddr == "" {
+		linkAddr = conn.RemoteAddr().String()
 	}
 	cfg := yamuxConfig(n.maxStreams())
 	sess, err := yamux.Server(conn, cfg)
@@ -449,8 +495,8 @@ func (n *Node) serveInbound(raw net.Conn) {
 		return
 	}
 	peerIsParent := strictAncestor(peerID, n.cfg.NodeID)
-	n.log.Info("relay tunnel established", "peer", peerID, "direction", directionLabel(peerIsParent))
-	n.runSession(conn, sess, peerID, peerIsParent, peerCert)
+	n.log.Info("relay tunnel established", "peer", peerID, "addr", linkAddr, "priority", priority, "direction", directionLabel(peerIsParent))
+	n.runSession(conn, sess, peerID, peerIsParent, peerCert, priority, linkAddr, hello.Failback)
 }
 
 func directionLabel(peerIsParent bool) string {
@@ -479,36 +525,37 @@ func yamuxConfig(maxStreams int64) *yamux.Config {
 	return cfg
 }
 
-func (n *Node) handshakeListener(conn net.Conn) (string, error) {
+func (n *Node) handshakeListener(conn net.Conn) (Hello, error) {
 	_ = conn.SetDeadline(time.Now().Add(n.openTimeout()))
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	var hello Hello
 	if err := readFrame(conn, &hello); err != nil {
-		return "", fmt.Errorf("read hello: %w", err)
+		return Hello{}, fmt.Errorf("read hello: %w", err)
 	}
 	if hello.V != ProtocolVersion {
 		_ = writeFrame(conn, HelloAck{V: ProtocolVersion, OK: false, Error: "unsupported protocol version"})
-		return "", fmt.Errorf("unsupported protocol version %d", hello.V)
+		return Hello{}, fmt.Errorf("unsupported protocol version %d", hello.V)
 	}
 	peerID := strings.TrimSpace(hello.NodeID)
 	if !strictAncestor(peerID, n.cfg.NodeID) && !strictAncestor(n.cfg.NodeID, peerID) {
 		_ = writeFrame(conn, HelloAck{V: ProtocolVersion, OK: false, Error: "unrelated node prefix"})
-		return "", fmt.Errorf("unrelated peer node_id %q", peerID)
+		return Hello{}, fmt.Errorf("unrelated peer node_id %q", peerID)
 	}
 	if err := n.verifyPeerCertificate(conn, peerID); err != nil {
 		_ = writeFrame(conn, HelloAck{V: ProtocolVersion, OK: false, Error: err.Error()})
-		return "", fmt.Errorf("verify peer certificate: %w", err)
+		return Hello{}, fmt.Errorf("verify peer certificate: %w", err)
 	}
 	if err := writeFrame(conn, HelloAck{V: ProtocolVersion, OK: true, NodeID: n.cfg.NodeID}); err != nil {
-		return "", fmt.Errorf("write hello ack: %w", err)
+		return Hello{}, fmt.Errorf("write hello ack: %w", err)
 	}
-	return peerID, nil
+	return hello, nil
 }
 
 func (n *Node) handshakeDialer(conn net.Conn, link config.Link) (string, error) {
 	_ = conn.SetDeadline(time.Now().Add(n.openTimeout()))
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	hello := Hello{V: ProtocolVersion, NodeID: n.cfg.NodeID, Role: "relay", Version: Version}
+	hello := Hello{V: ProtocolVersion, NodeID: n.cfg.NodeID, Role: "relay", Version: Version,
+		Priority: link.Priority, LinkAddr: link.Addr, Failback: n.cfg.HA.Failback}
 	if err := writeFrame(conn, hello); err != nil {
 		return "", fmt.Errorf("write hello: %w", err)
 	}
@@ -612,44 +659,49 @@ func (n *Node) runDialLink(link config.Link) error {
 		return fmt.Errorf("yamux client: %w", err)
 	}
 	peerIsParent := strictAncestor(peerID, n.cfg.NodeID)
-	n.log.Info("relay tunnel established", "peer", peerID, "addr", link.Addr, "direction", directionLabel(peerIsParent))
-	n.runSession(conn, sess, peerID, peerIsParent, peerCert)
+	n.log.Info("relay tunnel established", "peer", peerID, "addr", link.Addr, "priority", link.Priority, "direction", directionLabel(peerIsParent))
+	n.runSession(conn, sess, peerID, peerIsParent, peerCert, link.Priority, link.Addr, n.cfg.HA.Failback)
 	return nil
 }
 
 // ---- 会话生命周期 ----
 
-func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, peerIsParent bool, peerCert *x509.Certificate) {
-	ps := &peerSession{nodeID: peerID, sess: sess, conn: conn, peerCert: peerCert, isParent: peerIsParent, created: time.Now()}
-	if peerIsParent {
+func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, peerIsParent bool, peerCert *x509.Certificate, priority int, addr string, failback bool) {
+	ps := &peerSession{nodeID: peerID, sess: sess, conn: conn, peerCert: peerCert,
+		isParent: peerIsParent, priority: priority, addr: addr, failback: failback, created: time.Now()}
+	var old *peerSession
+	if n.cfg.HA.Enabled {
+		old = n.registerHASession(ps)
+	} else if peerIsParent {
 		n.mu.Lock()
-		old := n.parent
+		old = n.parent
 		n.parent = ps
 		n.mu.Unlock()
-		if old != nil && old != ps {
-			old.close()
-		}
 	} else {
 		n.mu.Lock()
-		old := n.children[peerID]
+		old = n.children[peerID]
 		n.children[peerID] = ps
 		n.mu.Unlock()
-		if old != nil && old != ps {
-			old.close()
-		}
+	}
+	if old != nil && old != ps {
+		old.close()
 	}
 	defer func() {
-		n.mu.Lock()
-		if peerIsParent {
-			if n.parent == ps {
-				n.parent = nil
+		if n.cfg.HA.Enabled {
+			n.unregisterHASession(ps)
+		} else {
+			n.mu.Lock()
+			if peerIsParent {
+				if n.parent == ps {
+					n.parent = nil
+				}
+			} else if n.children[peerID] == ps {
+				delete(n.children, peerID)
 			}
-		} else if n.children[peerID] == ps {
-			delete(n.children, peerID)
+			n.mu.Unlock()
 		}
-		n.mu.Unlock()
 		ps.close()
-		n.log.Info("relay tunnel closed", "peer", peerID, "direction", directionLabel(peerIsParent))
+		n.log.Info("relay tunnel closed", "peer", peerID, "addr", addr, "priority", priority, "direction", directionLabel(peerIsParent))
 	}()
 
 	// ctx 取消时关闭会话，唤醒 AcceptStream（shutdown 也会直接 close，双保险）。
@@ -675,6 +727,196 @@ func (n *Node) runSession(conn net.Conn, sess *yamux.Session, peerID string, pee
 			go n.rejectStream(stream)
 		}
 	}
+}
+
+// ---- 双上游主备会话池（manage-agent#104，仅 ha.enabled=true 使用）----
+
+// registerHASession 把会话放入对应 HA 会话池并决定 active 会话；返回需要关闭的同优先级旧会话。
+// 选择规则：priority 数值越小越优先；仅当无 active、active 已关闭或 failback=true 且新链路更优时切换。
+func (n *Node) registerHASession(ps *peerSession) *peerSession {
+	var oldToClose, prev, next *peerSession
+	reason := ""
+	active := false
+	n.mu.Lock()
+	if ps.isParent {
+		group := n.parentPool[ps.nodeID]
+		if group == nil {
+			group = map[int]*peerSession{}
+			n.parentPool[ps.nodeID] = group
+		}
+		oldSame := group[ps.priority]
+		group[ps.priority] = ps
+		if oldSame != nil && oldSame != ps {
+			oldToClose = oldSame
+		}
+		cur := n.parent
+		switch {
+		case cur == oldSame:
+			n.parent = ps
+			prev, next, reason = cur, ps, "active_closed"
+			active = true
+		case cur == nil || cur.sess.IsClosed():
+			n.parent = ps
+			if cur != nil && cur != ps {
+				prev, next, reason = cur, ps, "active_closed"
+			}
+			active = true
+		case ps.priority < cur.priority && (ps.failback || !n.parentFailedOver[ps.nodeID]):
+			n.parent = ps
+			prev, next = cur, ps
+			if ps.failback {
+				reason = "failback"
+			} else {
+				reason = "primary_ready"
+			}
+			active = true
+		}
+	} else {
+		group := n.childPool[ps.nodeID]
+		if group == nil {
+			group = map[int]*peerSession{}
+			n.childPool[ps.nodeID] = group
+		}
+		oldSame := group[ps.priority]
+		group[ps.priority] = ps
+		if oldSame != nil && oldSame != ps {
+			oldToClose = oldSame
+		}
+		cur := n.children[ps.nodeID]
+		switch {
+		case cur == oldSame:
+			n.children[ps.nodeID] = ps
+			prev, next, reason = cur, ps, "active_closed"
+			active = true
+		case cur == nil || cur.sess.IsClosed():
+			n.children[ps.nodeID] = ps
+			if cur != nil && cur != ps {
+				prev, next, reason = cur, ps, "active_closed"
+			}
+			active = true
+		case ps.priority < cur.priority && (ps.failback || !n.childFailedOver[ps.nodeID]):
+			n.children[ps.nodeID] = ps
+			prev, next = cur, ps
+			if ps.failback {
+				reason = "failback"
+			} else {
+				reason = "primary_ready"
+			}
+			active = true
+		}
+	}
+	n.mu.Unlock()
+	if prev != nil && next != nil && prev != next {
+		n.failovers.Add(1)
+		n.logSessionSwitch(ps, prev, next, reason)
+	}
+	if !active {
+		role := "child"
+		if ps.isParent {
+			role = "uplink"
+		}
+		n.log.Info("relay session standby", "role", role, "peer", ps.nodeID, "priority", ps.priority, "addr", ps.addr)
+	}
+	return oldToClose
+}
+
+// unregisterHASession 从 HA 会话池摘除会话；active 关闭时立即提升优先级最优的存活备链路。
+func (n *Node) unregisterHASession(ps *peerSession) {
+	var prev, next *peerSession
+	n.mu.Lock()
+	if ps.isParent {
+		if group := n.parentPool[ps.nodeID]; group != nil {
+			if group[ps.priority] == ps {
+				delete(group, ps.priority)
+			}
+			if len(group) == 0 {
+				delete(n.parentPool, ps.nodeID)
+			}
+		}
+		if n.parent == ps {
+			prev = ps
+			next = n.bestParentLocked()
+			n.parent = next
+			if next != nil {
+				n.parentFailedOver[ps.nodeID] = true
+			}
+		}
+		if len(n.parentPool) == 0 {
+			n.parentFailedOver = make(map[string]bool)
+		}
+	} else {
+		if group := n.childPool[ps.nodeID]; group != nil {
+			if group[ps.priority] == ps {
+				delete(group, ps.priority)
+			}
+			if len(group) == 0 {
+				delete(n.childPool, ps.nodeID)
+			}
+		}
+		if n.children[ps.nodeID] == ps {
+			prev = ps
+			next = n.bestChildLocked(ps.nodeID)
+			if next != nil {
+				n.children[ps.nodeID] = next
+				n.childFailedOver[ps.nodeID] = true
+			} else {
+				delete(n.children, ps.nodeID)
+				delete(n.childFailedOver, ps.nodeID)
+			}
+		}
+	}
+	n.mu.Unlock()
+	if prev != nil && next != nil && prev != next {
+		n.failovers.Add(1)
+		n.logSessionSwitch(ps, prev, next, "active_closed")
+	}
+}
+
+func (n *Node) bestParentLocked() *peerSession {
+	var best *peerSession
+	for _, group := range n.parentPool {
+		for _, ps := range group {
+			if ps == nil || ps.sess.IsClosed() {
+				continue
+			}
+			if best == nil || ps.priority < best.priority {
+				best = ps
+			}
+		}
+	}
+	return best
+}
+
+func (n *Node) bestChildLocked(peerID string) *peerSession {
+	var best *peerSession
+	for _, ps := range n.childPool[peerID] {
+		if ps == nil || ps.sess.IsClosed() {
+			continue
+		}
+		if best == nil || ps.priority < best.priority {
+			best = ps
+		}
+	}
+	return best
+}
+
+// logSessionSwitch 输出结构化切换日志：记录角色、对端、原因、切换前后 priority/addr 与累计切换次数。
+func (n *Node) logSessionSwitch(ps, from, to *peerSession, reason string) {
+	role := "child"
+	if ps.isParent {
+		role = "uplink"
+	}
+	attrs := []any{
+		"role", role, "peer", ps.nodeID, "reason", reason,
+		"from_priority", from.priority, "from_addr", from.addr,
+		"to_priority", to.priority, "to_addr", to.addr,
+		"failovers_total", n.failovers.Load(),
+	}
+	if reason == "failback" || reason == "primary_ready" {
+		n.log.Info("relay session failover", attrs...)
+		return
+	}
+	n.log.Warn("relay session failover", attrs...)
 }
 
 // crlWatchLoop 周期复查既有会话的对端证书：对端证书被吊销或 CRL 不可用/
@@ -704,12 +946,30 @@ func (n *Node) enforcePeerCRL() {
 		cert   *x509.Certificate
 	}
 	n.mu.Lock()
+	seen := make(map[*peerSession]bool)
 	sessions := make([]sessionEntry, 0, len(n.children)+1)
+	add := func(id string, ps *peerSession) {
+		if ps == nil || seen[ps] {
+			return
+		}
+		seen[ps] = true
+		sessions = append(sessions, sessionEntry{peerID: id, ps: ps, cert: ps.peerCert})
+	}
 	if n.parent != nil {
-		sessions = append(sessions, sessionEntry{peerID: n.parent.nodeID, ps: n.parent, cert: n.parent.peerCert})
+		add(n.parent.nodeID, n.parent)
 	}
 	for id, ps := range n.children {
-		sessions = append(sessions, sessionEntry{peerID: id, ps: ps, cert: ps.peerCert})
+		add(id, ps)
+	}
+	for id, group := range n.childPool {
+		for _, ps := range group {
+			add(id, ps)
+		}
+	}
+	for id, group := range n.parentPool {
+		for _, ps := range group {
+			add(id, ps)
+		}
 	}
 	n.mu.Unlock()
 	if err != nil {
@@ -739,23 +999,54 @@ func (n *Node) rejectStream(stream *yamux.Stream) {
 		Message: "data streams may only be opened from parent to child"})
 }
 
-func (n *Node) matchChild(target string) *peerSession {
+// matchChildCandidates 返回匹配目标前缀的子节点候选会话：active 在前，HA 备链路按 priority
+// 升序随后（主链路关闭/打开失败时可立即用备链路接管）；无可用路由返回 nil。
+func (n *Node) matchChildCandidates(target string) []*peerSession {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	var best *peerSession
-	for id, ps := range n.children {
-		if ps.sess.IsClosed() {
-			delete(n.children, id)
-			continue
-		}
+	bestID := ""
+	for id, active := range n.children {
 		if !IsPrefix(id, target) {
 			continue
 		}
-		if best == nil || len(id) > len(best.nodeID) {
-			best = ps
+		live := active != nil && !active.sess.IsClosed()
+		if !live && n.cfg.HA.Enabled {
+			for _, ps := range n.childPool[id] {
+				if ps != nil && !ps.sess.IsClosed() {
+					live = true
+					break
+				}
+			}
+		}
+		if !live {
+			continue
+		}
+		if bestID == "" || len(id) > len(bestID) {
+			bestID = id
 		}
 	}
-	return best
+	if bestID == "" {
+		return nil
+	}
+	active := n.children[bestID]
+	out := make([]*peerSession, 0, 2)
+	if active != nil && !active.sess.IsClosed() {
+		out = append(out, active)
+	}
+	if n.cfg.HA.Enabled {
+		var standby []*peerSession
+		for _, ps := range n.childPool[bestID] {
+			if ps != nil && ps != active && !ps.sess.IsClosed() {
+				standby = append(standby, ps)
+			}
+		}
+		sort.Slice(standby, func(i, j int) bool { return standby[i].priority < standby[j].priority })
+		out = append(out, standby...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ---- 数据流处理 ----
@@ -809,24 +1100,34 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 		}
 		return
 	}
-	child := n.matchChild(req.Target)
-	if child == nil {
+	candidates := n.matchChildCandidates(req.Target)
+	if len(candidates) == 0 {
 		reject(ErrCodeNoRoute, fmt.Sprintf("no route to %s", req.Target))
 		return
 	}
-	if code := n.forwardStream(stream, child, req); code != OpenResultOK {
+	if code := n.forwardStream(stream, candidates, req); code != OpenResultOK {
 		n.recordOpenResult(code)
 	}
 }
 
-func (n *Node) forwardStream(stream *yamux.Stream, child *peerSession, req OpenRequest) string {
+func (n *Node) forwardStream(stream *yamux.Stream, candidates []*peerSession, req OpenRequest) string {
 	reject := func(code, message string) string {
 		n.logOpenRejected(code, req, message)
 		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
 		return code
 	}
-	childStream, err := openStreamTimeout(child.sess, n.openTimeout())
-	if err != nil {
+	var childStream *yamux.Stream
+	for _, child := range candidates {
+		if child == nil || child.sess.IsClosed() {
+			continue
+		}
+		var err error
+		childStream, err = openStreamTimeout(child.sess, n.openTimeout())
+		if err == nil {
+			break
+		}
+	}
+	if childStream == nil {
 		return reject(ErrCodeUnreachable, "next hop tunnel closed")
 	}
 	defer childStream.Close()
@@ -1010,13 +1311,23 @@ func (n *Node) DialWithOptions(ctx context.Context, target, service string, opts
 		n.recordOpenResult(OpenResultOK)
 		return n.wrapAuditConn(n.countConn(conn), auditEvent, start), nil
 	}
-	child := n.matchChild(target)
-	if child == nil {
+	candidates := n.matchChildCandidates(target)
+	if len(candidates) == 0 {
 		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target), baseReq)
 	}
 	openTimeout := n.openTimeout()
-	stream, err := openStreamTimeout(child.sess, openTimeout)
-	if err != nil {
+	var stream *yamux.Stream
+	for _, child := range candidates {
+		if child == nil || child.sess.IsClosed() {
+			continue
+		}
+		var err error
+		stream, err = openStreamTimeout(child.sess, openTimeout)
+		if err == nil {
+			break
+		}
+	}
+	if stream == nil {
 		return recordFailure(ErrCodeUnreachable, "next hop tunnel closed", baseReq)
 	}
 	req := OpenRequest{
@@ -1305,22 +1616,54 @@ func (n *Node) Stats() Stats {
 	n.mu.Lock()
 	children := len(n.children)
 	hasParent := n.parent != nil
+	activePriority := -1
+	activeAddr := ""
+	if n.parent != nil {
+		activePriority = n.parent.priority
+		activeAddr = n.parent.addr
+	}
+	childSessions, parentSessions := children, 0
+	if hasParent {
+		parentSessions = 1
+	}
+	if n.cfg.HA.Enabled {
+		childSessions, parentSessions = 0, 0
+		for _, group := range n.childPool {
+			for _, ps := range group {
+				if ps != nil && !ps.sess.IsClosed() {
+					childSessions++
+				}
+			}
+		}
+		for _, group := range n.parentPool {
+			for _, ps := range group {
+				if ps != nil && !ps.sess.IsClosed() {
+					parentSessions++
+				}
+			}
+		}
+	}
 	n.mu.Unlock()
 	results := make(map[string]int64, openResultCount)
 	for i, code := range openResultCodes {
 		results[code] = n.openResults[i].Load()
 	}
 	return Stats{
-		NodeID:        n.cfg.NodeID,
-		Children:      children,
-		HasParent:     hasParent,
-		ActiveStreams: n.activeStreams.Load(),
-		StreamsTotal:  n.streamsTotal.Load(),
-		DialFailures:  n.dialFailures.Load(),
-		Reconnects:    n.reconnects.Load(),
-		BytesRx:       n.bytesRx.Load(),
-		BytesTx:       n.bytesTx.Load(),
-		OpenResults:   results,
+		NodeID:               n.cfg.NodeID,
+		Children:             children,
+		HasParent:            hasParent,
+		ChildSessions:        childSessions,
+		ParentSessions:       parentSessions,
+		ActiveStreams:        n.activeStreams.Load(),
+		StreamsTotal:         n.streamsTotal.Load(),
+		DialFailures:         n.dialFailures.Load(),
+		Reconnects:           n.reconnects.Load(),
+		BytesRx:              n.bytesRx.Load(),
+		BytesTx:              n.bytesTx.Load(),
+		OpenResults:          results,
+		Failovers:            n.failovers.Load(),
+		ActiveUplinkPriority: activePriority,
+		ActiveUplinkAddr:     activeAddr,
 	}
 }
 

@@ -20,6 +20,11 @@ relay:
   node_id: ""
   listen: ""
   links: []
+  # 双上游主备（manage-agent#104）：默认关；开启后允许同一父 peer_id 多条链路，
+  # links[].priority 数值越小越优先（0 最高）；failback 默认 false 不自动回切。
+  ha:
+    enabled: false
+    failback: false
   tls:
     ca_file: ""
     cert_file: ""

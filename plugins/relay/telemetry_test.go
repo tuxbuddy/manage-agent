@@ -131,6 +131,7 @@ func sampleStats() relay.Stats {
 	return relay.Stats{
 		NodeID: "/a/b", Children: 2, HasParent: true,
 		ActiveStreams: 3, StreamsTotal: 5, DialFailures: 1, Reconnects: 2,
+		Failovers: 3, ActiveUplinkPriority: 1, ActiveUplinkAddr: "127.0.0.1:19443",
 		BytesRx: 100, BytesTx: 200,
 		OpenResults: map[string]int64{relay.OpenResultOK: 4, relay.ErrCodeDenied: 1},
 	}
@@ -206,8 +207,8 @@ func TestTelemetryEnabledPushesViaSDK(t *testing.T) {
 		t.Fatalf("metric groups = %+v, want single %q group", md.Groups, PluginName)
 	}
 	byName := metricsByName(md.Groups[0].Metrics)
-	if len(byName) != 9 || len(md.Groups[0].Metrics) != 17 {
-		t.Fatalf("metrics = %d entries / %d unique names, want 17 / 9", len(md.Groups[0].Metrics), len(byName))
+	if len(byName) != 11 || len(md.Groups[0].Metrics) != 19 {
+		t.Fatalf("metrics = %d entries / %d unique names, want 19 / 11", len(md.Groups[0].Metrics), len(byName))
 	}
 	if v := metricValue(t, byName[MetricParentConnected][0]); v != 1 {
 		t.Errorf("parent_connected = %v, want 1", v)
@@ -217,6 +218,12 @@ func TestTelemetryEnabledPushesViaSDK(t *testing.T) {
 	}
 	if v := metricValue(t, byName[MetricBytesRxTotal][0]); v != 100 {
 		t.Errorf("bytes_rx = %v, want 100", v)
+	}
+	if v := metricValue(t, byName[MetricFailovers][0]); v != 3 {
+		t.Errorf("failovers_total = %v, want 3", v)
+	}
+	if v := metricValue(t, byName[MetricActiveUplinkPriority][0]); v != 1 {
+		t.Errorf("active_uplink_priority = %v, want 1", v)
 	}
 	openResults := byName[MetricOpenTotal]
 	if len(openResults) != len(relay.OpenResultCodes()) {

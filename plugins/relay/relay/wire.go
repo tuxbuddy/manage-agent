@@ -36,11 +36,16 @@ const (
 )
 
 // Hello 是建链握手帧（dialer → listener）。
+// Priority / LinkAddr 是主备链路元数据（manage-agent#104，缺省 0/空兼容旧版本）。
 type Hello struct {
-	V       int    `json:"v"`
-	NodeID  string `json:"node_id"`
-	Role    string `json:"role,omitempty"`
-	Version string `json:"version,omitempty"`
+	V        int    `json:"v"`
+	NodeID   string `json:"node_id"`
+	Role     string `json:"role,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Priority int    `json:"priority,omitempty"`
+	LinkAddr string `json:"link_addr,omitempty"`
+	// Failback 是拨号侧 ha.failback 策略：对端据此决定主链路恢复后是否自动回切。
+	Failback bool `json:"failback,omitempty"`
 }
 
 // HelloAck 是握手应答（listener → dialer）。

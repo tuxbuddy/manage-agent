@@ -7,7 +7,8 @@
 //   - 会话/路由：relay.parent_connected / relay.children
 //   - 流：relay.streams_active / relay.streams_total
 //   - OPEN 结果：relay.open_total{result}（标签只允许 9 个固定错误码/ok）
-//   - 链路：relay.dial_failures_total / relay.reconnects_total
+//   - 链路：relay.dial_failures_total / relay.reconnects_total / relay.failovers_total
+//   - 主备：relay.active_uplink_priority（当前 active 父链路 priority，无则 -1）
 //   - 流量：relay.bytes_rx_total / relay.bytes_tx_total
 //
 // 标签严格有界：除 open_total 的 result 外不带任何标签，禁止 peer_id/target/service 等高基数维度。
@@ -31,21 +32,23 @@ const (
 	// PluginVersion 是插件版本。
 	PluginVersion = "v1.0.0"
 
-	MetricParentConnected = "relay.parent_connected"
-	MetricChildren        = "relay.children"
-	MetricStreamsActive   = "relay.streams_active"
-	MetricStreamsTotal    = "relay.streams_total"
-	MetricOpenTotal       = "relay.open_total"
-	MetricDialFailures    = "relay.dial_failures_total"
-	MetricReconnects      = "relay.reconnects_total"
-	MetricBytesRxTotal    = "relay.bytes_rx_total"
-	MetricBytesTxTotal    = "relay.bytes_tx_total"
-	tagOpenResult         = "result"
+	MetricParentConnected      = "relay.parent_connected"
+	MetricChildren             = "relay.children"
+	MetricStreamsActive        = "relay.streams_active"
+	MetricStreamsTotal         = "relay.streams_total"
+	MetricOpenTotal            = "relay.open_total"
+	MetricDialFailures         = "relay.dial_failures_total"
+	MetricReconnects           = "relay.reconnects_total"
+	MetricFailovers            = "relay.failovers_total"
+	MetricActiveUplinkPriority = "relay.active_uplink_priority"
+	MetricBytesRxTotal         = "relay.bytes_rx_total"
+	MetricBytesTxTotal         = "relay.bytes_tx_total"
+	tagOpenResult              = "result"
 )
 
 // buildRelayMetrics 把节点运行态快照转成指标列表（纯函数，便于单测与字典对账）。
 func buildRelayMetrics(stats relay.Stats, tsNs uint64) []*agent.Metric {
-	metrics := make([]*agent.Metric, 0, 4+len(relay.OpenResultCodes())+4)
+	metrics := make([]*agent.Metric, 0, 6+len(relay.OpenResultCodes())+4)
 	push := func(name string, value float64, tags map[string]string) {
 		metrics = append(metrics, &agent.Metric{Name: name, NumValue: &value, TsNs: tsNs, Tags: tags})
 	}
@@ -63,6 +66,8 @@ func buildRelayMetrics(stats relay.Stats, tsNs uint64) []*agent.Metric {
 	}
 	push(MetricDialFailures, float64(stats.DialFailures), nil)
 	push(MetricReconnects, float64(stats.Reconnects), nil)
+	push(MetricFailovers, float64(stats.Failovers), nil)
+	push(MetricActiveUplinkPriority, float64(stats.ActiveUplinkPriority), nil)
 	push(MetricBytesRxTotal, float64(stats.BytesRx), nil)
 	push(MetricBytesTxTotal, float64(stats.BytesTx), nil)
 	return metrics

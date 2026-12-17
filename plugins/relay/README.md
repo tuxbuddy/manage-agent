@@ -10,6 +10,7 @@ A 无法直接访问 D 时，按层级前缀逐跳转发：**A → B → C → D
 - **协议无关**：中继只透传字节流，HTTP / gRPC / SSH / 数据库都能过；
 - **端点白名单**：终点节点只转发 `expose` 里声明的服务名 → 本地地址，默认拒绝裸地址；
 - **端到端内层加密（默认关）**：入口 A 与端点 D 可在 OPEN 流内再做一次 TLS 1.3 双向认证，B/C 只透传密文；
+- **双上游主备（默认关）**：同一父节点可配置 priority 主备多条链路，备链路预热待命，主链路断开立即接管；
 - **限额与超时**：`max_streams` / `hop_limit` / `open_timeout_ms`，超限返回明确错误码。
 
 ## 角色
@@ -37,6 +38,10 @@ relay:
     - peer_id: /dc1/zone-b          # 对端节点前缀（握手校验）
       addr: 10.0.0.10:9443          # dial=self 时必填
       dial: self                    # self（默认）= 本节点出站连对端；peer = 对端连本节点
+      priority: 0                   # 同一父 peer_id 多链路优先级（0 最高，默认 0；仅 HA 主备用）
+  ha:                               # 双上游主备（manage-agent#104，默认关；两端均需开启）
+    enabled: false
+    failback: false                 # 默认 false：主链路恢复后不自动回切（仅预热为备链路）
   tls:                              # 三项同时配置才启用 mTLS；全空 = 明文（仅可信内网）
     ca_file: /etc/manage-agent/relay/ca.crt
     cert_file: /etc/manage-agent/relay/relay-b.crt
@@ -80,7 +85,7 @@ relay:
 
 ## 线协议
 
-- 建链：TLS（可选）→ 握手帧 `Hello{node_id}` / `HelloAck{ok, node_id}`（校验双方前缀为严格祖先/后代关系）→ yamux 会话；
+- 建链：TLS（可选）→ 握手帧 `Hello{node_id, priority, link_addr, failback}` / `HelloAck{ok, node_id}`（校验双方前缀为严格祖先/后代关系；priority/link_addr/failback 为 HA 主备元数据，缺省兼容旧版本）→ yamux 会话；
 - 一条代理流 = 一条 yamux stream：首帧 `OpenRequest{v, target, service, trace_id, origin, hops, deadline_ms, e2e}`，
   下游回 `OpenResponse{ok, error, message}`；`ok=true` 之后是双向裸字节拷贝（半关闭传播）；
   - 当 `e2e=true`（两端条目均声明）时，`ok=true` 后先在 stream 内做一次 TLS 1.3 双向握手，之后透传的是内层 TLS 记录；中继节点 B/C 只做字节拷贝，看不到 HTTP 等业务明文；
@@ -115,6 +120,8 @@ relay:
 | `relay.open_total` | counter | `result` | 按结果分类的 OPEN 次数：`ok` / `no_route` / `denied` / `unreachable` / `deadline` / `loop` / `busy` / `bad_request` / `e2e_failed` |
 | `relay.dial_failures_total` | counter | - | 上游链路拨号失败次数 |
 | `relay.reconnects_total` | counter | - | 上游链路重连尝试次数 |
+| `relay.failovers_total` | counter | - | 主备链路切换（故障接管/回切）累计次数（HA） |
+| `relay.active_uplink_priority` | gauge | - | 当前 active 上游父链路 priority（0 最高；无 active 父链路或未启用 HA 为 -1） |
 | `relay.bytes_rx_total` | counter | - | 隧道 stream 读入字节数 |
 | `relay.bytes_tx_total` | counter | - | 隧道 stream 写出字节数 |
 
@@ -148,6 +155,25 @@ relay:
 
   开启后 QPS 约 -19%、p99 约 +121%（每 stream 一次 TLS 1.3 握手 + 加解密开销）；B/C 内存基本不变，A/D 因 TLS 状态翻倍增长。
 
+## 双上游主备（HA，默认关，manage-agent#104）
+
+单上游故障时只能退避重连同一地址；HA 允许同一父节点配置主备多条链路（不同地址/路径）实现快速故障切换：
+
+- **双层开关**：`relay.ha.enabled` 默认 `false`；关闭时保持 `peer_id` 不得重复的既有校验与单链路行为（逐字节等价）。
+  开启后允许同一**上游父** `peer_id` 多条 `dial: self` 链路，`links[].priority` 数值越小越优先（0 最高、默认 0），
+  同一父的 priority 必须唯一；关闭 HA 时重复 `peer_id`、同 priority、重复后代 peer、`priority < 0` 均被配置校验拒绝。
+- **双端开启**：拨号节点配置主备 `links` 与 `ha.enabled=true`；接收备会话的父节点也需 `ha.enabled=true`，
+  否则会按非 HA 规则「新会话替换旧会话」，无法保留预热备链路。
+- **预热与单 active 路由**：各链路同时拨号；父节点按 Hello priority 保留全部会话，但只把最优 priority 的 active 会话写入路由表
+  （备会话不写入路由；`children` 统计仍按 peer 计 1，不产生双父路由/重复子会话）。
+- **快速故障切换**：active 会话关闭时在关闭回调内立即提升最优存活备链路，新请求走备会话（实测本机 Docker 链路接管 ~15ms）；
+  活跃流随原会话关闭明确报错（`unreachable`/EOF），不会静默挂起。若 active 打开 stream 失败，会在同一请求内顺序尝试备候选会话。
+- **回切策略**：`relay.ha.failback` 默认 `false`——发生故障接管后，主链路恢复只作为备链路预热，不自动回切（避免抖动）；
+  设为 `true` 时主链路恢复自动切回 active（拨号侧通过 Hello 把 failback 策略同步给对端，保证两端 active 选择一致）。
+- **两链路都断**：路由摘除后明确返回 `no_route`（父侧无子会话）/`unreachable`；每条链路独立指数退避（1s→5s + jitter），无重连风暴。
+- **多入口**：同一入口节点支持多条 `ingress`（不同 `listen`）；下游节点可主动 dial 多个入口/入口前置 LB，配置校验仍拒绝重复 listen。
+- **日志与指标**：切换事件输出结构化日志 `relay session failover`（字段 `role`=`uplink`/`child`、`peer`、`reason`=`active_closed`/`failback`/`primary_ready`、`from_priority`/`to_priority`、`from_addr`/`to_addr`、`failovers_total`）；备会话建立输出 `relay session standby`；指标新增 `relay.failovers_total` 与 `relay.active_uplink_priority`。
+
 ## 访问控制与 OPEN 审计（默认关）
 
 - `relay.acl.enabled` 默认 `false`：关闭时不做任何裁决，行为与 r32 逐字节一致。
@@ -175,4 +201,6 @@ GOWORK=off go test -race ./...
 错误面（no_route / denied / allow_from / hop_limit=loop）、mTLS 错 CA 拒链、
 中间节点重启后路由摘除与自动重连、父 dial 子正向链路 + 明文模式；
 E2E 覆盖：配置校验（默认关/条目开关/证书必填）、A↔D 加密链路与协商、两端不一致 `denied`、
-错误 CA 返回 `e2e_failed` 且不降级明文、中间节点 B 侧抓流仅见 TLS 记录（无 HTTP 明文）。
+错误 CA 返回 `e2e_failed` 且不降级明文、中间节点 B 侧抓流仅见 TLS 记录（无 HTTP 明文）；
+HA 覆盖：关闭 HA 重复 peer_id 拒绝、priority/父链路/dial=self 校验、主链路断开 <1s 备链路接管与活跃流报错、
+failback 默认不回切/可配回切、两链路都断 no_route 与重连退避无风暴、结构化切换日志与指标、多 ingress 同时工作。

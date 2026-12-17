@@ -174,6 +174,41 @@ func TestSeedConfigsParseWithTelemetryDisabled(t *testing.T) {
 	}
 }
 
+// TestHAConfigValidation 覆盖 manage-agent#104：默认关重复 peer_id 拒绝；开启后允许同一父
+// 多条链路但 priority 必须唯一，且仅允许上游父链路 dial=self。
+func TestHAConfigValidation(t *testing.T) {
+	base := "enabled: true\nnode_id: /a/b\n"
+	dupNoHA := base + "links:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n  - peer_id: /a\n    addr: 127.0.0.1:2\n"
+	if _, err := Parse([]byte(dupNoHA)); err == nil || !strings.Contains(err.Error(), "duplicate peer_id") {
+		t.Fatalf("duplicate peer_id without ha enabled: err = %v, want duplicate peer_id", err)
+	}
+	valid := base + "ha:\n  enabled: true\n  failback: false\nlinks:\n" +
+		"  - peer_id: /a\n    addr: 127.0.0.1:1\n    dial: self\n    priority: 0\n" +
+		"  - peer_id: /a\n    addr: 127.0.0.1:2\n    dial: self\n    priority: 1\n"
+	cfg, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("valid HA config: %v", err)
+	}
+	if !cfg.HA.Enabled || cfg.HA.Failback || len(cfg.Links) != 2 || cfg.Links[1].Priority != 1 {
+		t.Fatalf("HA config lost: %+v", cfg)
+	}
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"same priority", base + "ha:\n  enabled: true\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n    priority: 0\n  - peer_id: /a\n    addr: 127.0.0.1:2\n    priority: 0\n", "same priority"},
+		{"descendant duplicate", base + "ha:\n  enabled: true\nlinks:\n  - peer_id: /a/b/c\n    addr: 127.0.0.1:1\n    priority: 0\n  - peer_id: /a/b/c\n    addr: 127.0.0.1:2\n    priority: 1\n", "upstream parent"},
+		{"dial peer duplicate", base + "ha:\n  enabled: true\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n    dial: peer\n  - peer_id: /a\n    addr: 127.0.0.1:2\n    dial: peer\n    priority: 1\n", "requires dial=self"},
+		{"negative priority", base + "ha:\n  enabled: true\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n    priority: -1\n", "priority must be >= 0"},
+	}
+	for _, tc := range cases {
+		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want contains %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestValidateRejects(t *testing.T) {
 	tmp := t.TempDir()
 	ca := filepath.Join(tmp, "ca.pem")

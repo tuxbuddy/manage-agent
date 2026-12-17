@@ -61,6 +61,14 @@ type AuditConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
 }
 
+// HAConfig 是双上游主备配置（manage-agent#104）。
+// 默认关闭：关闭时保持 peer_id 不得重复的既有校验与单链路行为。
+// Failback 默认 false：主链路恢复后不自动回切，避免抖动。
+type HAConfig struct {
+	Enabled  bool `yaml:"enabled" json:"enabled"`
+	Failback bool `yaml:"failback" json:"failback"`
+}
+
 // E2EConfig 是端到端内层加密总开关与内层 TLS 证书配置（manage-agent#103）。
 // 默认关闭：关闭时不加载内层证书、不做任何内层握手。
 type E2EConfig struct {
@@ -94,6 +102,8 @@ type Config struct {
 	ACL ACLConfig `yaml:"acl" json:"acl"`
 	// Audit 是 OPEN 审计上报开关（默认关闭）。
 	Audit AuditConfig `yaml:"audit" json:"audit"`
+	// HA 是双上游主备配置（manage-agent#104，默认关闭）。
+	HA HAConfig `yaml:"ha" json:"ha"`
 	// E2E 是 A↔D 端到端内层加密配置（默认关闭；关闭时零证书加载零额外握手）。
 	E2E E2EConfig `yaml:"e2e" json:"e2e"`
 	// Expose 是本节点作为端点的服务白名单（服务名 → 本地地址 + 来源 ACL）。
@@ -122,6 +132,8 @@ type Link struct {
 	Addr string `yaml:"addr" json:"addr"`
 	// Dial 为 self（默认，本节点出站连对端）或 peer（对端连本节点）。
 	Dial string `yaml:"dial" json:"dial"`
+	// Priority 是同一 peer_id 多条链路时的优先级（0 最高，默认 0；需 ha.enabled=true）。
+	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
 }
 
 // TLSConfig 是逐跳 mTLS 的证书路径配置。
@@ -256,9 +268,17 @@ func (c *Config) Validate() error {
 	if c.Limits.HopLimit > 64 {
 		return fmt.Errorf("limits.hop_limit must be <= 64")
 	}
+	type seenLink struct {
+		dial       string
+		priorities map[int]bool
+	}
+	seenLinks := map[string]*seenLink{}
 	for i, link := range c.Links {
 		if err := ValidatePrefix(link.PeerID); err != nil {
 			return fmt.Errorf("links[%d].peer_id: %w", i, err)
+		}
+		if link.Priority < 0 {
+			return fmt.Errorf("links[%d].priority must be >= 0", i)
 		}
 		switch link.Dial {
 		case DialSelf:
@@ -277,6 +297,24 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("links[%d].dial must be self or peer", i)
 		}
+		peerID := strings.TrimSpace(link.PeerID)
+		if prev, ok := seenLinks[peerID]; ok {
+			if !c.HA.Enabled {
+				return fmt.Errorf("links[%d]: duplicate peer_id %q (requires ha.enabled=true)", i, peerID)
+			}
+			if !isStrictAncestor(peerID, c.NodeID) {
+				return fmt.Errorf("links[%d]: duplicate peer_id %q only allowed for upstream parent", i, peerID)
+			}
+			if prev.dial != DialSelf || link.Dial != DialSelf {
+				return fmt.Errorf("links[%d]: duplicate peer_id %q requires dial=self", i, peerID)
+			}
+			if prev.priorities[link.Priority] {
+				return fmt.Errorf("links[%d]: duplicate peer_id %q with same priority %d", i, peerID, link.Priority)
+			}
+			prev.priorities[link.Priority] = true
+			continue
+		}
+		seenLinks[peerID] = &seenLink{dial: link.Dial, priorities: map[int]bool{link.Priority: true}}
 	}
 	// 至少要有一种工作方式：监听（接子节点）或入口转发或出站链路。
 	if len(c.Links) == 0 && len(c.Ingress) == 0 && len(c.Expose) == 0 {
@@ -415,6 +453,17 @@ func validateE2E(c *Config) error {
 		}
 	}
 	return nil
+}
+
+// isStrictAncestor 报告 parent 是否为 child 的严格祖先前缀。
+func isStrictAncestor(parent, child string) bool {
+	if parent == "" || parent == child {
+		return false
+	}
+	if parent == "/" {
+		return len(child) > 0 && child[0] == '/'
+	}
+	return len(child) > len(parent) && child[:len(parent)] == parent && child[len(parent)] == '/'
 }
 
 // ValidatePrefix 校验层级前缀："/" 或 "/seg/seg..."，无空段、无尾斜杠，

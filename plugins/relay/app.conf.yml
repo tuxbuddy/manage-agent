@@ -9,6 +9,11 @@ links:
   - peer_id: /dc1/ingress
     addr: ingress.example.com:9443
     dial: self
+    priority: 0    # 同一父 peer_id 多链路时越小越优先（需 ha.enabled=true）
+# 双上游主备（manage-agent#104）：默认关；开启后允许同一父 peer_id 多条链路。
+ha:
+  enabled: false
+  failback: false
 # 逐跳 mTLS：三项必须同时配置；留空 = 明文（仅限可信内网/实验环境）。
 tls:
   ca_file: /etc/manage-agent/relay/ca.crt
