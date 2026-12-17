@@ -24,9 +24,10 @@ func (fakePluginsForSDK) Snapshot() []plugin.Status {
 	}}
 }
 
-func (fakePluginsForSDK) RunNow(string) error                  { return nil }
-func (fakePluginsForSDK) StopNow(string) error                 { return nil }
-func (fakePluginsForSDK) SetEnabled(string, bool) error        { return nil }
+func (fakePluginsForSDK) RunNow(string) error           { return nil }
+func (fakePluginsForSDK) StopNow(string) error          { return nil }
+func (fakePluginsForSDK) SetEnabled(string, bool) error { return nil }
+func (fakePluginsForSDK) Reload(string) error           { return nil }
 
 // TestCollectPluginInventory_Capabilities 验收 issue #6「插件能力可被控制面
 // 发现」：manifest 声明随插件清单上报（sdk_version / capabilities）。
@@ -68,6 +69,7 @@ func (legacyPluginsStub) Snapshot() []plugin.Status {
 func (legacyPluginsStub) RunNow(string) error           { return nil }
 func (legacyPluginsStub) StopNow(string) error          { return nil }
 func (legacyPluginsStub) SetEnabled(string, bool) error { return nil }
+func (legacyPluginsStub) Reload(string) error           { return nil }
 
 // TestInventoryMergesNegotiatedSDKVersion 跨模块端到端：真实 sdk.Client 对
 // 真实 dc.Server 完成 SDK 握手后，清单应合并出 negotiated_sdk_version。

@@ -97,6 +97,8 @@ type PluginController interface {
 	RunNow(name string) error
 	StopNow(name string) error
 	SetEnabled(name string, enabled bool) error
+	// Reload 从磁盘重读目标插件配置并仅重启该插件（不退出 agent 进程）。
+	Reload(name string) error
 }
 
 type InventorySystemArg struct {

@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -411,6 +412,119 @@ func (m *Manager) StopNow(name string) error {
 		m.Lock.Unlock()
 		return err
 	}
+	return nil
+}
+
+// Reload 从磁盘重新读取指定插件的 YAML 配置并在进程内热重载该插件：
+//   - 仅重启目标插件实例（daemon 走优雅停机后由新 supervisor 拉起），
+//     不退出 agent 进程、不影响其他插件；
+//   - 配置解析/校验失败时不改动当前运行实例（错误如实返回）；
+//   - enable=false 时只停止并禁用，不拉起新实例；
+//   - cron 插件按新配置重新注册调度，原先运行中或 run_on_boot 时立即拉起。
+func (m *Manager) Reload(name string) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	m.Lock.Lock()
+	old, ok := m.AllPlugins[name]
+	if !ok {
+		m.Lock.Unlock()
+		return fmt.Errorf("plugin %s not found", name)
+	}
+	sourcePath := old.SourcePath
+	m.Lock.Unlock()
+	if strings.TrimSpace(sourcePath) == "" {
+		return fmt.Errorf("plugin %s has no source config file", name)
+	}
+	content, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return fmt.Errorf("read plugin config: %w", err)
+	}
+	fresh := &Plugin{log: m.log}
+	if err := yaml.Unmarshal(content, fresh); err != nil {
+		return fmt.Errorf("parse plugin config: %w", err)
+	}
+	fresh.SourcePath = sourcePath
+	if fresh.Name != name {
+		return fmt.Errorf("config name %q does not match plugin %q", fresh.Name, name)
+	}
+	if err := fresh.Validate(); err != nil {
+		return fmt.Errorf("validate plugin config: %w", err)
+	}
+
+	// 1) 先停止旧实例/旧 supervisor（不持有 m.Lock，允许其完成优雅停机）。
+	m.Lock.Lock()
+	sup := m.daemons[name]
+	rp := m.RunningPlugins[name]
+	wasRunning := rp != nil && !rp.exited()
+	m.Lock.Unlock()
+	if sup != nil {
+		sup.requestStop()
+		<-sup.done
+	} else if rp != nil && !rp.exited() {
+		rp.manualStop.Store(true)
+		var stopErr error
+		if rp.Plugin.IsDaemon() {
+			stopErr = rp.StopGracefully(rp.Plugin.ShutdownGrace())
+		} else {
+			stopErr = rp.Stop()
+		}
+		if stopErr != nil {
+			return stopErr
+		}
+	}
+
+	// 2) 替换配置与状态表；之后按新配置启动（仅当 manager 已 Start）。
+	m.Lock.Lock()
+	if cur := m.daemons[name]; cur == sup {
+		delete(m.daemons, name)
+	}
+	if cur, exists := m.RunningPlugins[name]; exists && (cur == rp || cur.exited()) {
+		delete(m.RunningPlugins, name)
+	}
+	if cancel, exists := m.schedStops[name]; exists {
+		cancel()
+		delete(m.schedStops, name)
+	}
+	m.AllPlugins[name] = fresh
+	if fresh.Enable {
+		m.Plugins[name] = fresh
+	} else {
+		delete(m.Plugins, name)
+	}
+	started := m.started
+	if !fresh.Enable || !started {
+		m.Lock.Unlock()
+		m.log.Info("plugin config reloaded (not started)", "plugin", name, "enable", fresh.Enable)
+		return nil
+	}
+	shouldStart := fresh.RunOnBoot || wasRunning
+	if fresh.IsDaemon() {
+		newSup := m.launchDaemon(fresh)
+		m.Lock.Unlock()
+		if shouldStart {
+			if err := newSup.sendOp(true); err != nil {
+				return err
+			}
+		}
+		m.log.Info("plugin config reloaded", "plugin", name, "mode", fresh.Mode, "started", shouldStart)
+		return nil
+	}
+	if err := m.schedulePlugin(fresh); err != nil {
+		m.Lock.Unlock()
+		return fmt.Errorf("schedule plugin: %w", err)
+	}
+	m.Lock.Unlock()
+	if shouldStart {
+		newRp, err := m.RunPlugin(fresh)
+		if err != nil {
+			return err
+		}
+		m.Lock.Lock()
+		m.RunningPlugins[name] = newRp
+		m.Lock.Unlock()
+	}
+	m.log.Info("plugin config reloaded", "plugin", name, "mode", fresh.Mode, "started", shouldStart)
 	return nil
 }
 

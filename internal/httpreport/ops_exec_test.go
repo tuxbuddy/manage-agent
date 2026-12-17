@@ -121,8 +121,10 @@ func TestOpsGuards(t *testing.T) {
 }
 
 type fakePluginController struct {
-	snapshot   []plugin.Status
-	lastAction string
+	snapshot    []plugin.Status
+	lastAction  string
+	reloadCount int
+	reloadErr   error
 }
 
 func (f *fakePluginController) Snapshot() []plugin.Status { return f.snapshot }
@@ -134,6 +136,12 @@ func (f *fakePluginController) StopNow(name string) error {
 	f.lastAction = "stop:" + name
 	return nil
 }
+func (f *fakePluginController) Reload(name string) error {
+	f.lastAction = "reload:" + name
+	f.reloadCount++
+	return f.reloadErr
+}
+
 func (f *fakePluginController) SetEnabled(name string, enabled bool) error {
 	if enabled {
 		f.lastAction = "enable:" + name
@@ -165,11 +173,15 @@ relay:
   enabled: true
   node_id: /a/b
 `
+	controller := &fakePluginController{}
 	report, restart := executeOpsTask(context.Background(), cfg, t.TempDir(),
 		taskFor("plugin_action", pluginActionPayload{Action: "configure", Plugin: "relay", Config: incoming}),
-		nil, 0, logx.Nop(), &fakePluginController{}, nil)
-	if report.Status != "success" || !restart {
+		nil, 0, logx.Nop(), controller, nil)
+	if report.Status != "success" || restart {
 		t.Fatalf("configure report = %+v restart=%v", report, restart)
+	}
+	if controller.lastAction != "reload:relay" || controller.reloadCount != 1 {
+		t.Fatalf("configure did not hot reload plugin: last=%q reloads=%d", controller.lastAction, controller.reloadCount)
 	}
 	raw, err := os.ReadFile(manifest)
 	if err != nil {

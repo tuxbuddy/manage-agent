@@ -84,10 +84,11 @@ func TestPluginConfigureInstallsRelayCertificate(t *testing.T) {
 	}
 	incoming := "name: relay\nenable: true\nrelay:\n  enabled: true\n  node_id: /dc1/b\n  tls:\n    verify_identity: true\n"
 	cfg := config.ControlPlaneConfig{PluginsConfDir: confDir, AllowPluginManagement: true}
+	controller := &fakePluginController{}
 	report, restart := executePluginConfigure(context.Background(), cfg, dataDir, "relay",
-		pluginActionPayload{Plugin: "relay", Action: "configure", Config: incoming, CertificateID: 99}, client, 7)
-	if report.Status != "success" || !restart {
-		t.Fatalf("configure report = %+v restart=%v", report, restart)
+		pluginActionPayload{Plugin: "relay", Action: "configure", Config: incoming, CertificateID: 99}, client, 7, controller)
+	if report.Status != "success" || restart || controller.reloadCount != 1 {
+		t.Fatalf("configure report = %+v restart=%v reloads=%d", report, restart, controller.reloadCount)
 	}
 
 	tlsDir := filepath.Join(dataDir, "relay", "tls")
@@ -146,7 +147,7 @@ func TestPluginConfigureInstallsRelayCertificate(t *testing.T) {
 		t.Fatalf("write other.yaml: %v", err)
 	}
 	report2, _ := executePluginConfigure(context.Background(), cfg, dataDir, "other",
-		pluginActionPayload{Plugin: "other", Action: "configure", Config: "name: other\n", CertificateID: 99}, client, 7)
+		pluginActionPayload{Plugin: "other", Action: "configure", Config: "name: other\n", CertificateID: 99}, client, 7, controller)
 	if report2.Status == "success" || !strings.Contains(report2.Message, "relay") {
 		t.Fatalf("non-relay certificate configure = %+v", report2)
 	}
@@ -195,16 +196,17 @@ func TestPluginConfigureCertificateRotationSkipsRestart(t *testing.T) {
 	cfg := config.ControlPlaneConfig{PluginsConfDir: confDir, AllowPluginManagement: true}
 	payload := pluginActionPayload{Plugin: "relay", Action: "configure", Config: incoming, CertificateID: 99}
 
-	// 首次配置：清单实际变化（enable/relay 段）→ 仍需重启 agent 重新加载配置。
-	report1, restart1 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7)
-	if report1.Status != "success" || !restart1 {
-		t.Fatalf("first configure report=%+v restart=%v", report1, restart1)
+	controller := &fakePluginController{}
+	// 首次配置：清单实际变化（enable/relay 段）→ 仅热重载目标插件，不重启 agent。
+	report1, restart1 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7, controller)
+	if report1.Status != "success" || restart1 || controller.reloadCount != 1 {
+		t.Fatalf("first configure report=%+v restart=%v reloads=%d", report1, restart1, controller.reloadCount)
 	}
 
-	// 第二次仅轮换证书：合并后的插件配置语义未变 → 不重启 agent，证书文件原地更新。
-	report2, restart2 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7)
-	if report2.Status != "success" || restart2 {
-		t.Fatalf("rotation configure report=%+v restart=%v", report2, restart2)
+	// 第二次仅轮换证书：合并后的插件配置语义未变 → 连插件重启都不需要，证书文件原地更新。
+	report2, restart2 := executePluginConfigure(context.Background(), cfg, dataDir, "relay", payload, client, 7, controller)
+	if report2.Status != "success" || restart2 || controller.reloadCount != 1 {
+		t.Fatalf("rotation configure report=%+v restart=%v reloads=%d", report2, restart2, controller.reloadCount)
 	}
 	if !strings.Contains(report2.Message, "in place") {
 		t.Fatalf("rotation message = %q, want in-place reload", report2.Message)

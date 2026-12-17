@@ -204,6 +204,7 @@ func TestPluginControllerSurfaceCannotExecuteCommands(t *testing.T) {
 		"RunNow":     true, // 运行已登记插件（exec_path 来自本地配置文件）
 		"StopNow":    true,
 		"SetEnabled": true,
+		"Reload":     true, // 仅从本地清单重读并重启目标插件，不执行任意命令
 	}
 	typ := reflect.TypeOf((*PluginController)(nil)).Elem()
 	for i := 0; i < typ.NumMethod(); i++ {

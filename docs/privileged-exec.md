@@ -39,7 +39,8 @@
 ## 采集面边界
 
 - 插件进程与管理面的唯一通路是 `PluginController`（Snapshot / RunNow /
-  StopNow / SetEnabled）——**没有任何命令执行入口**；
+  StopNow / SetEnabled / Reload）——**没有任何命令执行入口**（Reload 只从
+  本地清单重读并重启目标插件）；
   `TestPluginControllerSurfaceCannotExecuteCommands` 会在接口新增执行类
   方法时失败，防止采集面意外获得执行能力。
 - 插件数据链路（SDK → Unix socket → datachan → 上报）只搬运字节，

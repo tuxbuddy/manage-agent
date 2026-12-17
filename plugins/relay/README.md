@@ -82,7 +82,7 @@ relay:
 - agent 侧：`<plugins_conf_dir>/relay.yaml` 随包分发（`enable: false` 默认关）；
 - 控制台「系统管理 → 中继管理」页面保存节点配置后点「下发」：控制面渲染这份插件清单
   （`enable` + `relay:` 段），经 `plugin_action configure` 下发——agent 把 YAML 合并进既有
-  清单（保留 `name`/`exec_path` 等字段）、原子写回并重启 agent 让插件管理器重新加载
+  清单（保留 `name`/`exec_path` 等字段）、原子写回并仅热重载 relay 插件（不退出 agent 进程）
   （agent 需开启 `control_plane.allow_plugin_management`）；
 - 独立运行：`relay -config /path/to/relay.conf.yml`（或 `RELAY_CONFIG`）。
 

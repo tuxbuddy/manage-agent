@@ -190,7 +190,7 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 	case "uninstall":
 		return executePluginUninstall(cfg, dataDir, name)
 	case "configure":
-		return executePluginConfigure(ctx, cfg, dataDir, name, payload, client, agentID)
+		return executePluginConfigure(ctx, cfg, dataDir, name, payload, client, agentID, plugins)
 	case "run":
 		if err := plugins.RunNow(name); err != nil {
 			return failed(err.Error())
@@ -221,13 +221,14 @@ func executePluginAction(ctx context.Context, cfg config.ControlPlaneConfig, dat
 
 // executePluginConfigure 把控制面下发的 YAML 合并进既有插件清单（保留
 // name/exec_path 等清单字段，仅覆盖/追加下发键，例如 enable 与插件的
-// 自定义配置段），原子写回后由调用方重启 agent 让插件管理器重新加载。
+// 自定义配置段），原子写回后通过 plugins.Reload 仅热重载目标插件
+// （进程内重启该插件，不退出 agent 进程，避免 kubelet 重启退避）；
 // 若证书包已落盘且合并后的插件配置与既有配置语义一致（典型场景：控制面
-// 续签/轮换 relay 证书，清单路径不变），则不触发 agent 重启——relay 插件
-// 每次握手热加载证书文件，避免整机 agent 及全部插件被中断。
-// 返回 restartAfter=true（与 install/uninstall 同一契约）仅当配置实际变更。
+// 续签/轮换 relay 证书，清单路径不变），则连插件重启都不需要——relay 插件
+// 每次握手热加载证书文件。
+// 返回 restartAfter=false：configure 不再要求 agent 进程退出重启。
 func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, dataDir, name string,
-	payload pluginActionPayload, client *Client, agentID uint64,
+	payload pluginActionPayload, client *Client, agentID uint64, plugins PluginController,
 ) (OpsReport, bool) {
 	if strings.TrimSpace(cfg.PluginsConfDir) == "" {
 		return failed("plugins_conf_dir is not configured")
@@ -305,15 +306,21 @@ func executePluginConfigure(ctx context.Context, cfg config.ControlPlaneConfig, 
 	if err := os.Rename(tmpPath, configPath); err != nil {
 		return failed("replace plugin config: " + err.Error())
 	}
+	if plugins == nil {
+		return failed("plugin manager is not available for reload")
+	}
+	if err := plugins.Reload(name); err != nil {
+		return failed("reload plugin: " + err.Error())
+	}
 	resultMap := map[string]any{
-		"configured": name, "config": configPath, "restart": true,
+		"configured": name, "config": configPath, "restart": false, "reloaded": true,
 	}
 	for k, v := range certMeta {
 		resultMap[k] = v
 	}
 	result, _ := json.Marshal(resultMap)
-	return OpsReport{Status: "success", Message: "plugin config updated; restarting agent",
-		Result: result}, true
+	return OpsReport{Status: "success", Message: "plugin config updated; plugin reloaded",
+		Result: result}, false
 }
 
 // pluginConfigSemanticallyEqual 比较两份 YAML 配置解析后的语义是否一致
