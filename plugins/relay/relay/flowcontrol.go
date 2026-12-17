@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,7 @@ type rateLimiter struct {
 
 func newRateLimiter(mbps float64) *rateLimiter {
 	rate := mbps * 1e6 / 8.0
-	if rate <= 0 {
+	if !(rate > 0) || math.IsInf(rate, 0) || math.IsNaN(rate) {
 		return nil
 	}
 	burst := rate * 0.05
@@ -68,7 +69,12 @@ func (l *rateLimiter) wait(ctx context.Context, n int) (bool, error) {
 	l.tokens -= float64(n)
 	var wait time.Duration
 	if l.tokens < 0 {
-		wait = time.Duration((-l.tokens / l.rateBytesPerSec) * float64(time.Second))
+		secs := -l.tokens / l.rateBytesPerSec
+		// 防御极端小带宽导致 Duration 溢出/退化为立即放行：单次等待上限 24h。
+		if secs > 86400 {
+			secs = 86400
+		}
+		wait = time.Duration(secs * float64(time.Second))
 	}
 	l.mu.Unlock()
 	if wait <= 0 {
@@ -96,7 +102,8 @@ type activityTracker struct {
 
 func newActivityTracker() *activityTracker {
 	t := &activityTracker{activity: make(chan struct{}, 1)}
-	t.touch()
+	// 只初始化最近活动时间，不向通道发送初始事件（看门狗初始计时已从创建时刻开始）。
+	t.last.Store(time.Now().UnixNano())
 	return t
 }
 

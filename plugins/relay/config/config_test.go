@@ -228,6 +228,8 @@ func TestFlowControlLimitsValidation(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, yaml, want string }{
 		{"negative bandwidth", base + "limits:\n  bandwidth_mbps: -1\n", "bandwidth_mbps"},
+		{"nan bandwidth", base + "limits:\n  bandwidth_mbps: .nan\n", "bandwidth_mbps"},
+		{"inf bandwidth", base + "limits:\n  bandwidth_mbps: .inf\n", "bandwidth_mbps"},
 		{"negative idle", base + "limits:\n  idle_timeout_ms: -5\n", "idle_timeout_ms"},
 	} {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {

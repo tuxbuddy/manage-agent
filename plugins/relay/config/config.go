@@ -11,6 +11,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -274,8 +275,8 @@ func (c *Config) Validate() error {
 	if c.Limits.HopLimit > 64 {
 		return fmt.Errorf("limits.hop_limit must be <= 64")
 	}
-	if c.Limits.BandwidthMbps < 0 {
-		return fmt.Errorf("limits.bandwidth_mbps must be >= 0")
+	if math.IsNaN(c.Limits.BandwidthMbps) || math.IsInf(c.Limits.BandwidthMbps, 0) || c.Limits.BandwidthMbps < 0 {
+		return fmt.Errorf("limits.bandwidth_mbps must be a finite number >= 0")
 	}
 	if c.Limits.IdleTimeoutMs < 0 {
 		return fmt.Errorf("limits.idle_timeout_ms must be >= 0")
