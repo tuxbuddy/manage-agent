@@ -6,7 +6,7 @@
 // （sdk.PushMetricsData，data_type=1 既有路径）周期上报有界指标集：
 //   - 会话/路由：relay.parent_connected / relay.children
 //   - 流：relay.streams_active / relay.streams_total
-//   - OPEN 结果：relay.open_total{result}（标签只允许 8 个固定错误码/ok）
+//   - OPEN 结果：relay.open_total{result}（标签只允许 9 个固定错误码/ok）
 //   - 链路：relay.dial_failures_total / relay.reconnects_total
 //   - 流量：relay.bytes_rx_total / relay.bytes_tx_total
 //

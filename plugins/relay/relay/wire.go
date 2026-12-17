@@ -30,6 +30,9 @@ const (
 	ErrCodeLoop        = "loop"
 	ErrCodeBusy        = "busy"
 	ErrCodeBadRequest  = "bad_request"
+	// ErrCodeE2EFailed 是端到端内层 TLS 握手/协商失败（manage-agent#103）；
+	// fail-closed，不降级明文。
+	ErrCodeE2EFailed = "e2e_failed"
 )
 
 // Hello 是建链握手帧（dialer → listener）。
@@ -58,6 +61,9 @@ type OpenRequest struct {
 	Hops     int               `json:"hops,omitempty"`
 	Deadline int64             `json:"deadline_ms,omitempty"`
 	Meta     map[string]string `json:"meta,omitempty"`
+	// E2E 表示本条流协商 A↔D 内层 TLS 加密（入口 ingress.e2e=true）；
+	// 与端点 expose.e2e 不一致时端点明确拒绝（denied），握手失败返回 e2e_failed。
+	E2E bool `json:"e2e,omitempty"`
 }
 
 // OpenResponse 是一条代理流首部的应答头（OK=true 之后进入裸字节转发）。

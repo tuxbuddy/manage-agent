@@ -25,6 +25,15 @@ relay:
     cert_file: ""
     key_file: ""
     server_name: ""
+  # 端到端内层加密（manage-agent#103）：默认关；开启需配内层 mTLS 证书，
+  # 并对入口 ingress[].e2e / 端点 expose[].e2e 置 true（两端必须同时开启）。
+  e2e:
+    enabled: false
+    tls:
+      ca_file: ""
+      cert_file: ""
+      key_file: ""
+      server_name: ""
   expose: []
   ingress: []
   limits:

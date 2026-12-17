@@ -79,6 +79,56 @@ func TestDisabledKeepsZeroValuesAndSkipsValidation(t *testing.T) {
 	}
 }
 
+func TestE2EConfigValidation(t *testing.T) {
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "e2e-ca.crt")
+	certFile := filepath.Join(dir, "e2e.crt")
+	keyFile := filepath.Join(dir, "e2e.key")
+	for _, p := range []string{caFile, certFile, keyFile} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	base := "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n"
+
+	// 默认关：普通入口/暴露配置可解析，不加载 e2e 证书。
+	cfg, err := Parse([]byte(base + "expose:\n  - name: http\n    addr: 127.0.0.1:2\n"))
+	if err != nil {
+		t.Fatalf("e2e disabled parse: %v", err)
+	}
+	if cfg.E2E.Enabled {
+		t.Fatal("e2e should default disabled")
+	}
+
+	// 条目级 e2e=true 但总开关关闭：明确拒绝，避免静默回退明文。
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"ingress", "ingress:\n  - listen: 127.0.0.1:18090\n    target: /a/b/c\n    service: http\n    e2e: true\n", "ingress[0].e2e requires e2e.enabled=true"},
+		{"expose", "expose:\n  - name: http\n    addr: 127.0.0.1:2\n    e2e: true\n", "expose[0].e2e requires e2e.enabled=true"},
+		{"missing tls", "e2e:\n  enabled: true\n", "e2e.tls: ca_file, cert_file and key_file must all be set"},
+		{"missing server_name", "e2e:\n  enabled: true\n  tls:\n    ca_file: " + caFile + "\n    cert_file: " + certFile + "\n    key_file: " + keyFile + "\n", "e2e.tls.server_name is required"},
+		{"missing file", "e2e:\n  enabled: true\n  tls:\n    ca_file: " + caFile + "\n    cert_file: " + certFile + "\n    key_file: " + filepath.Join(dir, "nope.key") + "\n    server_name: d.e2e\n", "e2e.tls.key_file"},
+	} {
+		if _, err := Parse([]byte(base + tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want contains %q", tc.name, err, tc.want)
+		}
+	}
+
+	valid := base + "e2e:\n  enabled: true\n  tls:\n    ca_file: " + caFile + "\n    cert_file: " + certFile + "\n    key_file: " + keyFile + "\n    server_name: d.e2e\n" +
+		"ingress:\n  - listen: 127.0.0.1:18090\n    target: /a/b/c\n    service: http\n    e2e: true\n" +
+		"expose:\n  - name: http\n    addr: 127.0.0.1:2\n    e2e: true\n"
+	cfg, err = Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("valid e2e config: %v", err)
+	}
+	if !cfg.E2E.Enabled || !cfg.Ingress[0].E2E || !cfg.Expose[0].E2E || cfg.E2E.TLS.ServerName != "d.e2e" {
+		t.Fatalf("e2e config lost: %+v", cfg)
+	}
+}
+
 func TestTelemetryDefaultsAndValidation(t *testing.T) {
 	base := "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n"
 	// 开启遥测但未写 push_interval：补默认 60s。
@@ -117,6 +167,9 @@ func TestSeedConfigsParseWithTelemetryDisabled(t *testing.T) {
 		}
 		if cfg.Telemetry.PushInterval != DefaultTelemetryPushInterval {
 			t.Fatalf("%s telemetry.push_interval = %q, want %q", path, cfg.Telemetry.PushInterval, DefaultTelemetryPushInterval)
+		}
+		if cfg.E2E.Enabled {
+			t.Fatalf("%s e2e should default disabled: %+v", path, cfg.E2E)
 		}
 	}
 }

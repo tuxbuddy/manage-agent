@@ -206,8 +206,8 @@ func TestTelemetryEnabledPushesViaSDK(t *testing.T) {
 		t.Fatalf("metric groups = %+v, want single %q group", md.Groups, PluginName)
 	}
 	byName := metricsByName(md.Groups[0].Metrics)
-	if len(byName) != 9 || len(md.Groups[0].Metrics) != 16 {
-		t.Fatalf("metrics = %d entries / %d unique names, want 16 / 9", len(md.Groups[0].Metrics), len(byName))
+	if len(byName) != 9 || len(md.Groups[0].Metrics) != 17 {
+		t.Fatalf("metrics = %d entries / %d unique names, want 17 / 9", len(md.Groups[0].Metrics), len(byName))
 	}
 	if v := metricValue(t, byName[MetricParentConnected][0]); v != 1 {
 		t.Errorf("parent_connected = %v, want 1", v)
@@ -229,7 +229,7 @@ func TestTelemetryEnabledPushesViaSDK(t *testing.T) {
 		}
 		gotResults[m.Tags["result"]] = metricValue(t, m)
 	}
-	wantResults := map[string]float64{"ok": 4, "denied": 1, "no_route": 0, "unreachable": 0, "deadline": 0, "loop": 0, "busy": 0, "bad_request": 0}
+	wantResults := map[string]float64{"ok": 4, "denied": 1, "no_route": 0, "unreachable": 0, "deadline": 0, "loop": 0, "busy": 0, "bad_request": 0, "e2e_failed": 0}
 	for code, want := range wantResults {
 		if gotResults[code] != want {
 			t.Errorf("open_total{result=%s} = %v, want %v", code, gotResults[code], want)

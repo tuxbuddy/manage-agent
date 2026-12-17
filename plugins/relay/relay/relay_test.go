@@ -240,6 +240,61 @@ func newChain(t *testing.T, tlsOn bool, pki *testPKI, hopLimit int) *chainFixtur
 	return fx
 }
 
+// newE2EChain 搭四节点链并启用/关闭入口与端点的端到端内层加密：
+// ingressE2E 控制 A 的 ingress[].e2e，exposeE2E 控制 D 的 expose[].e2e；
+// mismatchCA=true 时 A 的内层证书来自另一套 CA（用于验证握手失败 fail-closed）。
+func newE2EChain(t *testing.T, ingressE2E, exposeE2E, mismatchCA bool) *chainFixture {
+	t.Helper()
+	outerPKI := newTestPKI(t)
+	innerPKI := newTestPKI(t)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Path)
+	}))
+	t.Cleanup(backend.Close)
+	httpAddr := strings.TrimPrefix(backend.URL, "http://")
+	addrA, addrB, addrC := freeAddr(t), freeAddr(t), freeAddr(t)
+	ingress := freeAddr(t)
+	aCert, aKey := innerPKI.issue(t, "e2e-a")
+	dCert, dKey := innerPKI.issue(t, "e2e-d")
+	aInner := config.E2ETLSConfig{CAFile: innerPKI.caFile, CertFile: aCert, KeyFile: aKey, ServerName: "localhost"}
+	dInner := config.E2ETLSConfig{CAFile: innerPKI.caFile, CertFile: dCert, KeyFile: dKey, ServerName: "localhost"}
+	if mismatchCA {
+		wrongPKI := newTestPKI(t)
+		wrongCert, wrongKey := wrongPKI.issue(t, "e2e-a-wrong")
+		aInner = config.E2ETLSConfig{CAFile: wrongPKI.caFile, CertFile: wrongCert, KeyFile: wrongKey, ServerName: "localhost"}
+	}
+	limits := config.Limits{MaxStreams: 64, HopLimit: 16, OpenTimeoutMs: 2000}
+	cfgA := config.Config{
+		Enabled: true, NodeID: "/a", Listen: addrA, TLS: outerPKI.tlsFor(t, "a-outer"), Limits: limits,
+		Ingress: []config.Ingress{{Listen: ingress, Target: "/a/b/c/d", Service: "http", E2E: ingressE2E}},
+	}
+	if ingressE2E {
+		cfgA.E2E = config.E2EConfig{Enabled: true, TLS: aInner}
+	}
+	cfgB := config.Config{
+		Enabled: true, NodeID: "/a/b", Listen: addrB, TLS: outerPKI.tlsFor(t, "b-outer"), Limits: limits,
+		Links: []config.Link{{PeerID: "/a", Addr: addrA, Dial: config.DialSelf}},
+	}
+	cfgC := config.Config{
+		Enabled: true, NodeID: "/a/b/c", Listen: addrC, TLS: outerPKI.tlsFor(t, "c-outer"), Limits: limits,
+		Links: []config.Link{{PeerID: "/a/b", Addr: addrB, Dial: config.DialSelf}},
+	}
+	cfgD := config.Config{
+		Enabled: true, NodeID: "/a/b/c/d", TLS: outerPKI.tlsFor(t, "d-outer"), Limits: limits,
+		Links:  []config.Link{{PeerID: "/a/b/c", Addr: addrC, Dial: config.DialSelf}},
+		Expose: []config.Expose{{Name: "http", Addr: httpAddr, E2E: exposeE2E}},
+	}
+	if exposeE2E {
+		cfgD.E2E = config.E2EConfig{Enabled: true, TLS: dInner}
+	}
+	fx := &chainFixture{ingress: ingress, httpAddr: httpAddr, cfgA: cfgA, cfgB: cfgB, cfgC: cfgC, cfgD: cfgD}
+	fx.a = startNode(t, cfgA)
+	fx.b = startNode(t, cfgB)
+	fx.c = startNode(t, cfgC)
+	fx.d = startNode(t, cfgD)
+	return fx
+}
+
 func (fx *chainFixture) waitReady(t *testing.T) {
 	t.Helper()
 	waitFor(t, 5*time.Second, "chain tunnels established", func() bool {
@@ -315,6 +370,84 @@ func TestChainIngressHTTPAndDial(t *testing.T) {
 	// 统计：中间跳与端点都处理了 stream（入口节点是开流方，不计数入站流）。
 	if fx.c.node.Stats().StreamsTotal == 0 || fx.d.node.Stats().StreamsTotal == 0 {
 		t.Fatalf("stream counters not incremented: C=%+v D=%+v", fx.c.node.Stats(), fx.d.node.Stats())
+	}
+}
+
+func TestChainE2EEncryptionAndNegotiation(t *testing.T) {
+	fx := newE2EChain(t, true, true, false)
+	fx.waitReady(t)
+
+	// 内层加密开启：经 A 入口访问 D 的暴露服务成功。
+	waitFor(t, 5*time.Second, "e2e ingress http", func() bool {
+		code, body, err := httpGetBody(t, "http://"+fx.ingress+"/secret")
+		return err == nil && code == 200 && body == "ok:/secret"
+	})
+
+	// 直接 DialWithOptions(E2E=true) 成功。
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := fx.a.node.DialWithOptions(ctx, "/a/b/c/d", "http", relay.DialOptions{E2E: true})
+	if err != nil {
+		t.Fatalf("DialWithOptions(E2E): %v", err)
+	}
+	_, _ = conn.Write([]byte("GET /direct-e2e HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+	raw, _ := io.ReadAll(conn)
+	_ = conn.Close()
+	if !strings.Contains(string(raw), "ok:/direct-e2e") {
+		t.Fatalf("direct e2e response = %q", string(raw))
+	}
+
+	// 入口未声明 e2e 而端点要求 e2e：明确拒绝，不降级明文。
+	if _, err := fx.a.node.Dial(ctx, "/a/b/c/d", "http"); relay.CodeOf(err) != relay.ErrCodeDenied {
+		t.Fatalf("plaintext dial to e2e expose code = %q (err=%v), want denied", relay.CodeOf(err), err)
+	}
+}
+
+func TestChainE2ENegotiationMismatchRejected(t *testing.T) {
+	// 入口开 e2e、端点关 e2e：端点拒绝 denied。
+	fx := newE2EChain(t, true, false, false)
+	fx.waitReady(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := fx.a.node.DialWithOptions(ctx, "/a/b/c/d", "http", relay.DialOptions{E2E: true})
+	if relay.CodeOf(err) != relay.ErrCodeDenied {
+		t.Fatalf("ingress e2e / expose plain code = %q (err=%v), want denied", relay.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "does not enable e2e") {
+		t.Fatalf("mismatch message = %q", err.Error())
+	}
+	if code, _, herr := httpGetBody(t, "http://"+fx.ingress+"/secret"); herr == nil && code == 200 {
+		t.Fatalf("ingress e2e mismatch unexpectedly succeeded: %d", code)
+	}
+
+	// 入口关 e2e、端点开 e2e：端点拒绝，明确提示 requires e2e。
+	fx2 := newE2EChain(t, false, true, false)
+	fx2.waitReady(t)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	_, err = fx2.a.node.Dial(ctx2, "/a/b/c/d", "http")
+	if relay.CodeOf(err) != relay.ErrCodeDenied {
+		t.Fatalf("ingress plain / expose e2e code = %q (err=%v), want denied", relay.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "requires e2e") {
+		t.Fatalf("mismatch message = %q", err.Error())
+	}
+}
+
+func TestChainE2EWrongCAFailsClosed(t *testing.T) {
+	fx := newE2EChain(t, true, true, true)
+	fx.waitReady(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := fx.a.node.DialWithOptions(ctx, "/a/b/c/d", "http", relay.DialOptions{E2E: true})
+	if relay.CodeOf(err) != relay.ErrCodeE2EFailed {
+		t.Fatalf("wrong inner CA code = %q (err=%v), want e2e_failed", relay.CodeOf(err), err)
+	}
+	if fx.a.node.Stats().OpenResults[relay.ErrCodeE2EFailed] == 0 {
+		t.Fatalf("entry e2e_failed stats not incremented: %+v", fx.a.node.Stats().OpenResults)
+	}
+	if code, _, herr := httpGetBody(t, "http://"+fx.ingress+"/secret"); herr == nil && code == 200 {
+		t.Fatalf("wrong inner CA unexpectedly served plaintext: %d", code)
 	}
 }
 

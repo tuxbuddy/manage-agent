@@ -9,6 +9,7 @@ A 无法直接访问 D 时，按层级前缀逐跳转发：**A → B → C → D
 - **前缀路由**：节点 ID 是层级前缀（如 `/dc1/zone-b/relay-c`），父节点按「最长子前缀匹配」把 `OPEN` 流转发给对应子节点；
 - **协议无关**：中继只透传字节流，HTTP / gRPC / SSH / 数据库都能过；
 - **端点白名单**：终点节点只转发 `expose` 里声明的服务名 → 本地地址，默认拒绝裸地址；
+- **端到端内层加密（默认关）**：入口 A 与端点 D 可在 OPEN 流内再做一次 TLS 1.3 双向认证，B/C 只透传密文；
 - **限额与超时**：`max_streams` / `hop_limit` / `open_timeout_ms`，超限返回明确错误码。
 
 ## 角色
@@ -45,10 +46,19 @@ relay:
     - name: http
       addr: 127.0.0.1:18081
       allow_from: ["/dc1"]          # 允许的来源前缀；空 = 任意已认证节点
+      e2e: false                    # true = 该服务要求 A↔D 内层 TLS（需 e2e.enabled=true）
   ingress:                          # 仅入口节点需要
     - listen: 127.0.0.1:18090
       target: /dc1/zone-b/relay-c/host-d
       service: http
+      e2e: false                    # true = 该入口转发使用 A↔D 内层 TLS（需 e2e.enabled=true）
+  e2e:                              # 端到端内层加密（默认关：零证书加载、零额外握手）
+    enabled: false
+    tls:                            # 开启时四项必填（手工路径，文件必须存在）
+      ca_file: /etc/manage-agent/relay/ca.crt
+      cert_file: /etc/manage-agent/relay/relay-a.crt
+      key_file: /etc/manage-agent/relay/relay-a.key
+      server_name: relay-d           # 入口校验 D 证书使用的 SAN（如 DNS:relay-d）
   limits:
     max_streams: 1024
     hop_limit: 16
@@ -71,10 +81,12 @@ relay:
 ## 线协议
 
 - 建链：TLS（可选）→ 握手帧 `Hello{node_id}` / `HelloAck{ok, node_id}`（校验双方前缀为严格祖先/后代关系）→ yamux 会话；
-- 一条代理流 = 一条 yamux stream：首帧 `OpenRequest{v, target, service, trace_id, origin, hops, deadline_ms}`，
+- 一条代理流 = 一条 yamux stream：首帧 `OpenRequest{v, target, service, trace_id, origin, hops, deadline_ms, e2e}`，
   下游回 `OpenResponse{ok, error, message}`；`ok=true` 之后是双向裸字节拷贝（半关闭传播）；
-- 错误码：`no_route`（第一跳查不到路由即拒）、`denied`（服务未暴露/allow_from 拒绝/子节点反向开流）、
-  `unreachable`（下一跳断开或本地拨号失败）、`deadline`、`loop`（跳数耗尽）、`busy`（并发流超限）、`bad_request`；
+  - 当 `e2e=true`（两端条目均声明）时，`ok=true` 后先在 stream 内做一次 TLS 1.3 双向握手，之后透传的是内层 TLS 记录；中继节点 B/C 只做字节拷贝，看不到 HTTP 等业务明文；
+- 错误码：`no_route`（第一跳查不到路由即拒）、`denied`（服务未暴露/allow_from 拒绝/子节点反向开流/e2e 两端不一致）、
+  `unreachable`（下一跳断开或本地拨号失败）、`deadline`、`loop`（跳数耗尽）、`busy`（并发流超限）、`bad_request`、
+  `e2e_failed`（内层 TLS 握手或协商失败，绝不降级明文）；
 - 数据流只允许父节点向子节点打开；子节点反向开流一律 `denied`。
 
 ## 与 agent/控制面集成
@@ -100,7 +112,7 @@ relay:
 | `relay.children` | gauge | - | 当前活跃子节点会话数 |
 | `relay.streams_active` | gauge | - | 当前活跃代理 stream 数 |
 | `relay.streams_total` | counter | - | 接收的代理 stream 总数 |
-| `relay.open_total` | counter | `result` | 按结果分类的 OPEN 次数：`ok` / `no_route` / `denied` / `unreachable` / `deadline` / `loop` / `busy` / `bad_request` |
+| `relay.open_total` | counter | `result` | 按结果分类的 OPEN 次数：`ok` / `no_route` / `denied` / `unreachable` / `deadline` / `loop` / `busy` / `bad_request` / `e2e_failed` |
 | `relay.dial_failures_total` | counter | - | 上游链路拨号失败次数 |
 | `relay.reconnects_total` | counter | - | 上游链路重连尝试次数 |
 | `relay.bytes_rx_total` | counter | - | 隧道 stream 读入字节数 |
@@ -111,6 +123,30 @@ relay:
 
 结构化日志：隧道建立/断开、OPEN 拒绝（`trace_id` / `origin` / `target` / `service`
 有界截断到 128 字节，按秒采样最多 20 条/秒防刷屏）。
+
+## 端到端内层加密（默认关，manage-agent#103）
+
+逐跳 mTLS 只保护每一跳链路，B/C 作为 yamux 端点仍能看到 OPEN 后的业务明文。开启 E2E 后：
+
+- **双层开关**：`relay.e2e.enabled` 默认 `false`，条目 `ingress[].e2e` / `expose[].e2e` 默认 `false`。
+  总开关关闭时严格走现有 `OPEN → OK → 裸字节` 路径，不加载内层证书、零额外握手；条目开启但总开关关闭会被配置校验拒绝。
+- **协议与握手复用**：内层使用 Go 标准库 TLS 1.3（双向认证：A 校 D、D 校 A），每条物理 stream 握手一次
+  （D2 按 stream；拒绝长连接首次复用，避免 yamux 多流串扰）。
+- **两端一致协商**：入口 `OpenRequest.e2e=true` 与端点 `expose.e2e` 必须一致；一端开一端关返回 `denied`
+  （message 明确 `does not enable e2e` / `requires e2e`），静默回退明文被禁止。
+- **失败 fail-closed**：内层握手失败（错误 CA、证书过期、server_name 不匹配、对端未配置等）返回 `e2e_failed`，
+  关闭该 stream，不降级明文；入口侧同时记入 `relay.open_total{result=e2e_failed}`。
+- **B/C 可见面**：仅 `OpenRequest` 路由头（target/service/trace_id/origin）与内层 TLS 密文；业务明文与响应不可见。
+- **证书**：`e2e.tls` 的 `ca_file` / `cert_file` / `key_file` / `server_name` 四项均必填且文件必须存在（手工路径，
+  控制面 CA 自动签发不在此开关范围）；两端复用各自节点证书即可（需 `serverAuth,clientAuth` EKU）。
+- **性能基线**（本机 Docker 四容器链路，1000 并发流 / 10s / 同机回环）：
+
+  | 场景 | 请求数 | QPS | 吞吐 | p50 | p95 | p99 | 峰值内存 (A/B/C/D) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | E2E 关 | 167495 | 16589 | 1.86 Mbps | 53.46ms | 105ms | 163.19ms | 75.62 / 83.49 / 77.5 / 72.93 MiB |
+  | E2E 开 | 136197 | 13443 | 1.51 Mbps | 55.85ms | 131.63ms | 360.35ms | 127.6 / 84.39 / 85.14 / 106.2 MiB |
+
+  开启后 QPS 约 -19%、p99 约 +121%（每 stream 一次 TLS 1.3 握手 + 加解密开销）；B/C 内存基本不变，A/D 因 TLS 状态翻倍增长。
 
 ## 访问控制与 OPEN 审计（默认关）
 
@@ -137,4 +173,6 @@ GOWORK=off go test -race ./...
 
 覆盖：四节点链（A→B→C→D）ingress HTTP 与 `Dial` API、keep-alive 单流多请求、
 错误面（no_route / denied / allow_from / hop_limit=loop）、mTLS 错 CA 拒链、
-中间节点重启后路由摘除与自动重连、父 dial 子正向链路 + 明文模式。
+中间节点重启后路由摘除与自动重连、父 dial 子正向链路 + 明文模式；
+E2E 覆盖：配置校验（默认关/条目开关/证书必填）、A↔D 加密链路与协商、两端不一致 `denied`、
+错误 CA 返回 `e2e_failed` 且不降级明文、中间节点 B 侧抓流仅见 TLS 记录（无 HTTP 明文）。

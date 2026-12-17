@@ -38,7 +38,7 @@ const (
 
 	// OpenResultOK 是 OPEN 成功的固定结果标签。
 	OpenResultOK       = "ok"
-	openResultCount    = 8
+	openResultCount    = 9
 	logSamplePerSecond = 20
 	logFieldLimit      = 128
 )
@@ -46,7 +46,7 @@ const (
 // openResultCodes 是 OPEN 结果的固定有界标签集合（指标标签只允许取这些值）。
 var openResultCodes = [openResultCount]string{
 	OpenResultOK, ErrCodeNoRoute, ErrCodeDenied, ErrCodeUnreachable,
-	ErrCodeDeadline, ErrCodeLoop, ErrCodeBusy, ErrCodeBadRequest,
+	ErrCodeDeadline, ErrCodeLoop, ErrCodeBusy, ErrCodeBadRequest, ErrCodeE2EFailed,
 }
 
 // OpenResultCodes 返回 OPEN 结果分类标签的副本（供遥测指标构造/字典测试使用）。
@@ -86,6 +86,9 @@ type Node struct {
 	tlsBase   *tls.Config
 	caCert    *x509.Certificate
 	crl       *crlChecker
+	// e2eServer / e2eClientBase 是 A↔D 内层 TLS 1.3 配置（仅 e2e.enabled=true 时加载）。
+	e2eServer     *tls.Config
+	e2eClientBase *tls.Config
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -177,7 +180,42 @@ func NewWithOptions(cfg config.Config, log *slog.Logger, opts Options) (*Node, e
 	} else {
 		n.log.Warn("relay TLS is not configured: tunnel traffic is plaintext (configure tls.ca_file/cert_file/key_file for mTLS)")
 	}
+	if cfg.E2E.Enabled {
+		if err := n.initE2ETLS(); err != nil {
+			return nil, err
+		}
+	}
 	return n, nil
+}
+
+// initE2ETLS 加载内层 mTLS 证书材料（TLS 1.3 双向认证：A 校 D、D 校 A）。
+func (n *Node) initE2ETLS() error {
+	tlsCfg := n.cfg.E2E.TLS
+	cert, err := tls.LoadX509KeyPair(strings.TrimSpace(tlsCfg.CertFile), strings.TrimSpace(tlsCfg.KeyFile))
+	if err != nil {
+		return fmt.Errorf("load relay e2e keypair: %w", err)
+	}
+	caPEM, err := os.ReadFile(strings.TrimSpace(tlsCfg.CAFile))
+	if err != nil {
+		return fmt.Errorf("read relay e2e ca: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return fmt.Errorf("relay e2e ca file has no valid certificate")
+	}
+	n.e2eServer = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
+	n.e2eClientBase = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      pool,
+		ServerName:   strings.TrimSpace(tlsCfg.ServerName),
+	}
+	return nil
 }
 
 func (n *Node) initTLS() error {
@@ -832,6 +870,17 @@ func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
 	if !allowOrigin(expose.AllowFrom, req.Origin) {
 		return reject(ErrCodeDenied, fmt.Sprintf("origin %q is not allowed to reach service %q", req.Origin, req.Service))
 	}
+	// 端到端加密必须两端同时声明：入口 e2e 与端点 expose.e2e 不一致时明确拒绝，
+	// 不回退明文（manage-agent#103）。
+	if req.E2E != expose.E2E {
+		if req.E2E {
+			return reject(ErrCodeDenied, fmt.Sprintf("service %q does not enable e2e", req.Service))
+		}
+		return reject(ErrCodeDenied, fmt.Sprintf("service %q requires e2e", req.Service))
+	}
+	if req.E2E && n.e2eServer == nil {
+		return reject(ErrCodeE2EFailed, fmt.Sprintf("e2e is not configured on %s", n.cfg.NodeID))
+	}
 	d := net.Dialer{Timeout: n.openTimeout(), KeepAlive: keepAliveInterval}
 	conn, err := d.DialContext(n.ctx, "tcp", expose.Addr)
 	if err != nil {
@@ -841,6 +890,27 @@ func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
 	if err := writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
 		n.logOpenRejected(ErrCodeUnreachable, req, "write open response failed")
 		return ErrCodeUnreachable
+	}
+	if req.E2E {
+		// OPEN 应答 OK 之后在 stream 内做内层 TLS 1.3 握手（D 作为服务端）；
+		// 握手失败返回 e2e_failed 并关闭流，绝不降级明文。
+		tlsConn := tls.Server(stream, n.e2eServer)
+		_ = stream.SetDeadline(time.Now().Add(n.openTimeout()))
+		ctx := n.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		hctx, cancel := context.WithTimeout(ctx, n.openTimeout())
+		hsErr := tlsConn.HandshakeContext(hctx)
+		cancel()
+		_ = stream.SetDeadline(time.Time{})
+		if hsErr != nil {
+			n.logOpenRejected(ErrCodeE2EFailed, req, "e2e inner tls handshake failed: "+hsErr.Error())
+			return ErrCodeE2EFailed
+		}
+		n.recordOpenResult(OpenResultOK)
+		pipe(n.countConn(tlsConn), conn)
+		return OpenResultOK
 	}
 	n.recordOpenResult(OpenResultOK)
 	pipe(n.countConn(stream), conn)
@@ -877,15 +947,26 @@ func allowOrigin(allowed []string, origin string) bool {
 
 // ---- 入口 Dial API ----
 
+// DialOptions 是 DialWithOptions 的可选行为（默认零值 = 现有明文流路径）。
+type DialOptions struct {
+	// E2E 要求本条流使用 A↔D 内层 TLS 1.3 加密（入口 ingress.e2e=true 时透传）。
+	E2E bool
+}
+
 // Dial 通过中继网络向 target 节点的 service 建立一条字节流连接。
 // 返回的 net.Conn 关闭即结束会话；失败返回 *RelayError（CodeOf 取错误码）。
 func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, error) {
+	return n.DialWithOptions(ctx, target, service, DialOptions{})
+}
+
+// DialWithOptions 与 Dial 相同，可显式启用端到端内层加密（manage-agent#103）。
+func (n *Node) DialWithOptions(ctx context.Context, target, service string, opts DialOptions) (net.Conn, error) {
 	start := time.Now()
 	traceID := newTraceID()
 	origin := n.cfg.NodeID
 	target = strings.TrimSpace(target)
 	service = strings.TrimSpace(service)
-	baseReq := OpenRequest{Target: target, Service: service, TraceID: traceID, Origin: origin}
+	baseReq := OpenRequest{Target: target, Service: service, TraceID: traceID, Origin: origin, E2E: opts.E2E}
 	recordFailure := func(code, message string, req OpenRequest) (net.Conn, error) {
 		code = normalizeOpenResultCode(code)
 		n.recordOpenResult(code)
@@ -905,6 +986,14 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 	}
 	if target == "" || service == "" {
 		return recordFailure(ErrCodeBadRequest, "target and service are required", baseReq)
+	}
+	if opts.E2E {
+		if !n.cfg.E2E.Enabled || n.e2eClientBase == nil {
+			return recordFailure(ErrCodeE2EFailed, "e2e is not enabled on ingress node", baseReq)
+		}
+		if target == n.cfg.NodeID {
+			return recordFailure(ErrCodeE2EFailed, "e2e requires a remote target", baseReq)
+		}
 	}
 	if err := n.authorizeOpen(origin, target, service); err != nil {
 		return recordFailure(CodeOf(err), err.Error(), baseReq)
@@ -937,6 +1026,7 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 		TraceID: traceID,
 		Origin:  origin,
 		Hops:    n.hopLimit(),
+		E2E:     opts.E2E,
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		req.Deadline = deadline.UnixMilli()
@@ -976,6 +1066,26 @@ func (n *Node) Dial(ctx context.Context, target, service string) (net.Conn, erro
 		_ = stream.Close()
 		code := normalizeOpenResultCode(resp.Error)
 		return recordFailure(code, resp.Message, req)
+	}
+	if opts.E2E {
+		// OPEN 应答 OK 之后在 stream 内做内层 TLS 1.3 握手（A 作为客户端）；
+		// 失败返回明确错误码 e2e_failed，不降级明文。
+		tlsConn := tls.Client(stream, n.e2eClientBase.Clone())
+		handshakeDeadline := time.Now().Add(openTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(handshakeDeadline) {
+			handshakeDeadline = d
+		}
+		hctx, cancel := context.WithDeadline(ctx, handshakeDeadline)
+		_ = stream.SetDeadline(handshakeDeadline)
+		hsErr := tlsConn.HandshakeContext(hctx)
+		cancel()
+		if hsErr != nil {
+			_ = stream.Close()
+			return recordFailure(ErrCodeE2EFailed, "e2e inner tls handshake failed: "+hsErr.Error(), req)
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		n.recordOpenResult(OpenResultOK)
+		return n.wrapAuditConn(n.countConn(tlsConn), auditEvent, start), nil
 	}
 	n.recordOpenResult(OpenResultOK)
 	return n.wrapAuditConn(n.countConn(stream), auditEvent, start), nil
@@ -1020,7 +1130,7 @@ func (n *Node) acceptIngressLoop(ln net.Listener, ing config.Ingress) {
 
 func (n *Node) serveIngressConn(conn net.Conn, ing config.Ingress) {
 	defer conn.Close()
-	targetConn, err := n.Dial(n.ctx, ing.Target, ing.Service)
+	targetConn, err := n.DialWithOptions(n.ctx, ing.Target, ing.Service, DialOptions{E2E: ing.E2E})
 	if err != nil {
 		n.log.Warn("relay ingress dial failed", "target", ing.Target, "service", ing.Service, "err", err)
 		return

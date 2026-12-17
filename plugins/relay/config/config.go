@@ -61,6 +61,23 @@ type AuditConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
 }
 
+// E2EConfig 是端到端内层加密总开关与内层 TLS 证书配置（manage-agent#103）。
+// 默认关闭：关闭时不加载内层证书、不做任何内层握手。
+type E2EConfig struct {
+	Enabled bool         `yaml:"enabled" json:"enabled"`
+	TLS     E2ETLSConfig `yaml:"tls" json:"tls"`
+}
+
+// E2ETLSConfig 是内层 TLS 1.3 证书配置：ca_file 信任对端、cert_file/key_file
+// 供本节点出示（A 作为客户端证书、D 作为服务端证书），server_name 是 A 校验
+// D 证书使用的名称（必须与 D 内层证书 SAN 一致）。
+type E2ETLSConfig struct {
+	CAFile     string `yaml:"ca_file" json:"ca_file"`
+	CertFile   string `yaml:"cert_file" json:"cert_file"`
+	KeyFile    string `yaml:"key_file" json:"key_file"`
+	ServerName string `yaml:"server_name" json:"server_name"`
+}
+
 // Config 是一个中继节点的全部配置。
 type Config struct {
 	// Enabled 是节点总开关，默认 false：关闭时零监听、零出站。
@@ -77,6 +94,8 @@ type Config struct {
 	ACL ACLConfig `yaml:"acl" json:"acl"`
 	// Audit 是 OPEN 审计上报开关（默认关闭）。
 	Audit AuditConfig `yaml:"audit" json:"audit"`
+	// E2E 是 A↔D 端到端内层加密配置（默认关闭；关闭时零证书加载零额外握手）。
+	E2E E2EConfig `yaml:"e2e" json:"e2e"`
 	// Expose 是本节点作为端点的服务白名单（服务名 → 本地地址 + 来源 ACL）。
 	Expose []Expose `yaml:"expose" json:"expose"`
 	// Ingress 是本节点作为入口的本地端口转发（本地监听 → target/service）。
@@ -131,6 +150,9 @@ type Expose struct {
 	Name      string   `yaml:"name" json:"name"`
 	Addr      string   `yaml:"addr" json:"addr"`
 	AllowFrom []string `yaml:"allow_from" json:"allow_from"`
+	// E2E 为 true 时该服务要求端到端内层加密；与入口 ingress.e2e 必须一致，
+	// 不一致默认拒绝（manage-agent#103）。
+	E2E bool `yaml:"e2e,omitempty" json:"e2e,omitempty"`
 }
 
 // Ingress 是入口本地端口转发项。
@@ -138,6 +160,8 @@ type Ingress struct {
 	Listen  string `yaml:"listen" json:"listen"`
 	Target  string `yaml:"target" json:"target"`
 	Service string `yaml:"service" json:"service"`
+	// E2E 为 true 时该入口转发使用 A↔D 内层加密（需 e2e.enabled=true）。
+	E2E bool `yaml:"e2e,omitempty" json:"e2e,omitempty"`
 }
 
 // Limits 是节点级限额。
@@ -293,6 +317,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("ingress[%d].service is required", i)
 		}
 	}
+	if err := validateE2E(c); err != nil {
+		return err
+	}
 	tls := c.TLS
 	set := []string{strings.TrimSpace(tls.CAFile), strings.TrimSpace(tls.CertFile), strings.TrimSpace(tls.KeyFile)}
 	count := 0
@@ -347,6 +374,44 @@ func (c *Config) Validate() error {
 			if svc == "" {
 				return fmt.Errorf("acl.rules[%d].services[%d] is empty", i, j)
 			}
+		}
+	}
+	return nil
+}
+
+// validateE2E 校验端到端加密配置：关闭时禁止条目级 e2e=true；开启时要求
+// 内层 mTLS 证书与 server_name 齐全且证书文件存在（fail-closed，不静默降级）。
+func validateE2E(c *Config) error {
+	if !c.E2E.Enabled {
+		for i, e := range c.Expose {
+			if e.E2E {
+				return fmt.Errorf("expose[%d].e2e requires e2e.enabled=true", i)
+			}
+		}
+		for i, in := range c.Ingress {
+			if in.E2E {
+				return fmt.Errorf("ingress[%d].e2e requires e2e.enabled=true", i)
+			}
+		}
+		return nil
+	}
+	tls := c.E2E.TLS
+	set := []string{strings.TrimSpace(tls.CAFile), strings.TrimSpace(tls.CertFile), strings.TrimSpace(tls.KeyFile)}
+	count := 0
+	for _, item := range set {
+		if item != "" {
+			count++
+		}
+	}
+	if count != 3 {
+		return fmt.Errorf("e2e.tls: ca_file, cert_file and key_file must all be set")
+	}
+	if strings.TrimSpace(tls.ServerName) == "" {
+		return fmt.Errorf("e2e.tls.server_name is required")
+	}
+	for name, path := range map[string]string{"ca_file": tls.CAFile, "cert_file": tls.CertFile, "key_file": tls.KeyFile} {
+		if _, err := os.Stat(strings.TrimSpace(path)); err != nil {
+			return fmt.Errorf("e2e.tls.%s: %w", name, err)
 		}
 	}
 	return nil
