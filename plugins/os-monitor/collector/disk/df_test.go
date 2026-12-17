@@ -117,3 +117,60 @@ func TestParseDfOutput_TotalBlocksZero(t *testing.T) {
 		t.Errorf("zero total blocks should yield 0%% usage, got %v", *metrics[0].NumValue)
 	}
 }
+
+func TestParseDfOutput_FiltersHostContainerMountsAndDedupes(t *testing.T) {
+	tk := &DfTask{}
+	output := strings.Join([]string{
+		"Filesystem           1B-blocks       Used  Available Capacity Mounted on",
+		"overlay           418916810752 288293994496 112503873536      72% /",
+		"/dev/mapper/k3sguest-ubuntu--lv 418916810752 288293994496 112503873536 72% /host",
+		"shm                   67108864          0   67108864       0% /host/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/abc/shm",
+		"overlay           418916810752 288293994496 112503873536      72% /host/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/xyz/rootfs",
+		"/dev/mapper/k3sguest-ubuntu--lv 418916810752 288293994496 112503873536 72% /host/boot",
+		"tmpfs                  3357786112   11743232    3346042880       1% /host/run",
+		"tmpfs                  5242880          0     5242880       0% /host/run/lock",
+		"tmpfs                  1048576        1024     1047552       0% /host/var/lib/kubelet/pods/abc/volumes/kubernetes.io~secret/config",
+		"udev                 16728895488          0 16728895488       0% /host/dev",
+		"efivarfs                 131072      32768        98304      25% /host/sys/firmware/efi/efivars",
+		"shm                   67108864          0   67108864       0% /dev/shm",
+	}, "\n")
+
+	metrics, err := tk.ParseDfOutput(output, 1)
+	if err != nil {
+		t.Fatalf("ParseDfOutput: %v", err)
+	}
+	if len(metrics) != 1 {
+		t.Fatalf("len(metrics) = %d, want 1 (host root only): %+v", len(metrics), metrics)
+	}
+	if got := metrics[0].Tags["name"]; got != "/dev/mapper/k3sguest-ubuntu--lv" {
+		t.Errorf("name = %q, want host root filesystem", got)
+	}
+}
+
+func TestParseDfOutput_KeepsHostRealPartitions(t *testing.T) {
+	tk := &DfTask{}
+	output := strings.Join([]string{
+		"Filesystem           1B-blocks       Used  Available Capacity Mounted on",
+		"/dev/mapper/k3sguest-ubuntu--lv 418916810752 288293994496 112503873536 72% /host",
+		"/dev/mapper/k3sguest-data--lv   946999083008 461708984320 485290098688 49% /host/data",
+		"overlay           418916810752 288293994496 112503873536      72% /host/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/xyz/rootfs",
+		"tmpfs                  3357786112   11743232    3346042880       1% /host/run",
+	}, "\n")
+
+	metrics, err := tk.ParseDfOutput(output, 1)
+	if err != nil {
+		t.Fatalf("ParseDfOutput: %v", err)
+	}
+	if len(metrics) != 2 {
+		t.Fatalf("len(metrics) = %d, want 2 (host root + host data): %+v", len(metrics), metrics)
+	}
+	got := map[string]bool{}
+	for _, m := range metrics {
+		got[m.Tags["name"]] = true
+	}
+	for _, want := range []string{"/dev/mapper/k3sguest-ubuntu--lv", "/dev/mapper/k3sguest-data--lv"} {
+		if !got[want] {
+			t.Errorf("missing real host filesystem %q in %v", want, got)
+		}
+	}
+}

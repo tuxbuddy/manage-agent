@@ -156,6 +156,25 @@ func (f *FlowTask) getFlows(devices []string) (map[string]*NetStats, error) {
 	return res, nil
 }
 
+// virtualNetDevicePrefixes 是容器网络 / 隧道 / 网桥等虚拟接口前缀。
+// 这些接口数量随 Pod 数增长（cali*/veth*/tunl* 等），逐个上报 rx_bytes/
+// tx_bytes/rx_dropped/tx_dropped 会造成高基数指标膨胀与查询变慢；监控只
+// 需要宿主机物理口 / bond / 团队口（eth*/en*/bond*/team*/em*/ib* 等）。
+var virtualNetDevicePrefixes = []string{
+	"lo", "cali", "veth", "tunl", "flannel", "cni", "docker", "virbr",
+	"br-", "vxlan", "kube-", "nodelocaldns", "dummy", "ifb", "ip6tnl",
+	"sit", "gre", "erspan", "ipip", "vti",
+}
+
+func isVirtualNetDevice(name string) bool {
+	for _, prefix := range virtualNetDevicePrefixes {
+		if name == prefix || strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *FlowTask) getTargetNetDevice() ([]string, error) {
 	var res []string
 	files, err := os.ReadDir("/sys/class/net")
@@ -165,9 +184,10 @@ func (f *FlowTask) getTargetNetDevice() ([]string, error) {
 
 	for _, file := range files {
 		name := file.Name()
-		if !strings.HasPrefix(name, "lo") {
-			res = append(res, name)
+		if isVirtualNetDevice(name) {
+			continue
 		}
+		res = append(res, name)
 	}
 	return res, nil
 }

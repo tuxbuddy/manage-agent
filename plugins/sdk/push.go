@@ -184,6 +184,7 @@ func buildMetricFrames(pluginName, version string, attr map[string]string, items
 		if item == nil {
 			continue
 		}
+		sanitizeProtoUTF8(item)
 		entry, err := proto.Marshal(item)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal metric data (item %d): %v", i, err)
@@ -416,6 +417,7 @@ func buildMessage(pluginName string, data []byte) []byte {
 //
 // 返回值：成功返回 nil；序列化、压缩或网络发送任一环节失败均返回带上下文的错误。
 func PushMetricsData(pluginName string, version string, attr map[string]string, metricData *agent.MetricsData) error {
+	sanitizeProtoUTF8(metricData)
 	data, err := proto.Marshal(metricData)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metric data: %v", err)
