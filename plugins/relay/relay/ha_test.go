@@ -347,6 +347,96 @@ func TestHADualUplinkFailbackConfigurable(t *testing.T) {
 	}
 }
 
+// TestHAPrimaryReadyDoesNotCountFailover：初始备份先连、主链路后到只算 primary_ready
+// （日志 relay session primary selected），不计入 failovers_total；之后主链路断开才计 1 次 failover。
+func TestHAPrimaryReadyDoesNotCountFailover(t *testing.T) {
+	addrA := freeAddr(t)
+	proxyAddr := freeAddr(t)
+	ingress := freeAddr(t)
+	limits := config.Limits{MaxStreams: 32, HopLimit: 16, OpenTimeoutMs: 2000}
+	cfgA := config.Config{
+		Enabled: true, NodeID: "/ha", Listen: addrA, Limits: limits,
+		HA:      config.HAConfig{Enabled: true},
+		Ingress: []config.Ingress{{Listen: ingress, Target: "/ha/b", Service: "http"}},
+	}
+	cfgB := config.Config{
+		Enabled: true, NodeID: "/ha/b", Limits: limits,
+		HA: config.HAConfig{Enabled: true},
+		Links: []config.Link{
+			{PeerID: "/ha", Addr: proxyAddr, Dial: config.DialSelf, Priority: 0},
+			{PeerID: "/ha", Addr: addrA, Dial: config.DialSelf, Priority: 1},
+		},
+	}
+	logBuf := &syncBuffer{}
+	a := startNodeWithLog(t, cfgA, logBuf)
+	b := startNodeWithLog(t, cfgB, logBuf)
+	// 主链路（代理端口）尚未监听：备份优先成为 active，不应计 failover。
+	waitFor(t, 5*time.Second, "backup becomes initial active", func() bool {
+		sa, sb := a.node.Stats(), b.node.Stats()
+		return sa.Children == 1 && sb.HasParent && sb.ActiveUplinkPriority == 1 &&
+			sa.Failovers == 0 && sb.Failovers == 0
+	})
+	proxy := &testTCPProxy{target: addrA, conns: map[net.Conn]bool{}}
+	t.Cleanup(proxy.stop)
+	if err := proxy.start(proxyAddr); err != nil {
+		t.Fatalf("start primary proxy: %v", err)
+	}
+	waitFor(t, 5*time.Second, "primary ready becomes active", func() bool {
+		sa, sb := a.node.Stats(), b.node.Stats()
+		return sb.ActiveUplinkPriority == 0 && a.node.Stats().Children == 1 &&
+			sa.Failovers == 0 && sb.Failovers == 0
+	})
+	time.Sleep(150 * time.Millisecond)
+	if sa, sb := a.node.Stats(), b.node.Stats(); sa.Failovers != 0 || sb.Failovers != 0 {
+		t.Fatalf("primary_ready must not increment failovers: A=%d B=%d", sa.Failovers, sb.Failovers)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "relay session primary selected") || !strings.Contains(logs, "reason=primary_ready") {
+		t.Fatalf("primary_ready log missing:\n%s", logs)
+	}
+	if strings.Contains(logs, "relay session failover") {
+		t.Fatalf("primary_ready unexpectedly logged as failover:\n%s", logs)
+	}
+	// 主链路断开：这次才是真正 failover，计数 +1。
+	proxy.stop()
+	waitFor(t, 2*time.Second, "real failover counted once", func() bool {
+		sa, sb := a.node.Stats(), b.node.Stats()
+		return sb.ActiveUplinkPriority == 1 && sa.Failovers == 1 && sb.Failovers == 1
+	})
+	if !strings.Contains(logBuf.String(), "relay session failover") {
+		t.Fatal("real failover log missing")
+	}
+}
+
+// TestNonHAActiveUplinkPriorityMinusOne：未开启 HA 时 active_uplink_priority 固定为 -1（与文档/指标口径一致）。
+func TestNonHAActiveUplinkPriorityMinusOne(t *testing.T) {
+	addrA := freeAddr(t)
+	ingress := freeAddr(t)
+	limits := config.Limits{MaxStreams: 16, HopLimit: 16, OpenTimeoutMs: 2000}
+	cfgA := config.Config{
+		Enabled: true, NodeID: "/nha", Listen: addrA, Limits: limits,
+		Ingress: []config.Ingress{{Listen: ingress, Target: "/nha/b", Service: "http"}},
+	}
+	cfgB := config.Config{
+		Enabled: true, NodeID: "/nha/b", Limits: limits,
+		Links: []config.Link{{PeerID: "/nha", Addr: addrA, Dial: config.DialSelf}},
+	}
+	a := startNode(t, cfgA)
+	b := startNode(t, cfgB)
+	waitFor(t, 5*time.Second, "non-HA link ready", func() bool {
+		return a.node.Stats().Children == 1 && b.node.Stats().HasParent
+	})
+	if got := b.node.Stats().ActiveUplinkPriority; got != -1 {
+		t.Fatalf("non-HA ActiveUplinkPriority = %d, want -1", got)
+	}
+	if got := b.node.Stats().ActiveUplinkAddr; got != "" {
+		t.Fatalf("non-HA ActiveUplinkAddr = %q, want empty", got)
+	}
+	if got := a.node.Stats().ActiveUplinkPriority; got != -1 {
+		t.Fatalf("root ActiveUplinkPriority = %d, want -1", got)
+	}
+}
+
 // TestHABothLinksDownBoundedReconnect：两链路都断后明确 no_route，重连退避无风暴。
 func TestHABothLinksDownBoundedReconnect(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

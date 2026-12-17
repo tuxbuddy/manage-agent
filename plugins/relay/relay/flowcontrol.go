@@ -124,6 +124,7 @@ type pipeConn struct {
 	node    *Node
 	limiter *rateLimiter
 	tracker *activityTracker
+	ctx     context.Context
 }
 
 func (c *pipeConn) Read(p []byte) (int, error) {
@@ -136,8 +137,8 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 			c.tracker.touch()
 		}
 		if c.limiter != nil {
-			var ctx context.Context
-			if c.node != nil {
+			ctx := c.ctx
+			if ctx == nil && c.node != nil {
 				ctx = c.node.ctx
 			}
 			waited, werr := c.limiter.wait(ctx, n)
@@ -185,22 +186,29 @@ func (n *Node) pipe(a, b io.ReadWriteCloser) {
 	if n.idleTimeout > 0 {
 		tracker = newActivityTracker()
 	}
+	// 流级 context：空闲看门狗关闭流时同步取消，立即唤醒阻塞在令牌桶等待中的读协程。
+	parentCtx := n.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	pipeCtx, cancelPipe := context.WithCancel(parentCtx)
+	defer cancelPipe()
 	// 仅带宽限速时 tracker 保持 nil：不产生每块读写的原子/通道开销。
-	pa := &pipeConn{rwc: a, node: n, limiter: n.rateLimiter, tracker: tracker}
-	pb := &pipeConn{rwc: b, node: n, limiter: n.rateLimiter, tracker: tracker}
+	pa := &pipeConn{rwc: a, node: n, limiter: n.rateLimiter, tracker: tracker, ctx: pipeCtx}
+	pb := &pipeConn{rwc: b, node: n, limiter: n.rateLimiter, tracker: tracker, ctx: pipeCtx}
 	if n.idleTimeout <= 0 {
 		pipe(pa, pb)
 		return
 	}
 	done := make(chan struct{})
-	go n.watchPipeIdle(pa, pb, tracker, done)
+	go n.watchPipeIdle(pa, pb, tracker, done, cancelPipe)
 	pipe(pa, pb)
 	close(done)
 }
 
 // watchPipeIdle 事件驱动监测 pipe 最近活动时间：有读写时重置计时器，超过 idleTimeout
 // 后关闭两端释放 stream/本地连接；无周期 ticker，空闲期间只保留单个计时器。
-func (n *Node) watchPipeIdle(a, b io.Closer, tracker *activityTracker, done <-chan struct{}) {
+func (n *Node) watchPipeIdle(a, b io.Closer, tracker *activityTracker, done <-chan struct{}, cancel context.CancelFunc) {
 	timeout := n.idleTimeout
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -232,6 +240,9 @@ func (n *Node) watchPipeIdle(a, b io.Closer, tracker *activityTracker, done <-ch
 			n.log.Warn("relay stream idle timeout",
 				"idle_timeout_ms", timeout.Milliseconds(),
 				"idle_age_ms", age.Milliseconds())
+			if cancel != nil {
+				cancel()
+			}
 			_ = a.Close()
 			_ = b.Close()
 			return
