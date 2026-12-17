@@ -209,6 +209,34 @@ func TestHAConfigValidation(t *testing.T) {
 	}
 }
 
+// TestFlowControlLimitsValidation 覆盖 manage-agent#105：bandwidth_mbps/idle_timeout_ms 默认 0、
+// 负值拒绝、合法值回读。
+func TestFlowControlLimitsValidation(t *testing.T) {
+	base := "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n"
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("default limits parse: %v", err)
+	}
+	if cfg.Limits.BandwidthMbps != 0 || cfg.Limits.IdleTimeoutMs != 0 {
+		t.Fatalf("flow limits default = %+v, want zeros", cfg.Limits)
+	}
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"negative bandwidth", base + "limits:\n  bandwidth_mbps: -1\n", "bandwidth_mbps"},
+		{"negative idle", base + "limits:\n  idle_timeout_ms: -5\n", "idle_timeout_ms"},
+	} {
+		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want contains %q", tc.name, err, tc.want)
+		}
+	}
+	cfg, err = Parse([]byte(base + "limits:\n  bandwidth_mbps: 2.5\n  idle_timeout_ms: 1500\n"))
+	if err != nil {
+		t.Fatalf("valid flow limits parse: %v", err)
+	}
+	if cfg.Limits.BandwidthMbps != 2.5 || cfg.Limits.IdleTimeoutMs != 1500 {
+		t.Fatalf("flow limits parsed = %+v", cfg.Limits)
+	}
+}
+
 func TestValidateRejects(t *testing.T) {
 	tmp := t.TempDir()
 	ca := filepath.Join(tmp, "ca.pem")

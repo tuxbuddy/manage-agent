@@ -9,6 +9,7 @@
 //   - OPEN 结果：relay.open_total{result}（标签只允许 9 个固定错误码/ok）
 //   - 链路：relay.dial_failures_total / relay.reconnects_total / relay.failovers_total
 //   - 主备：relay.active_uplink_priority（当前 active 父链路 priority，无则 -1）
+//   - 流控：relay.throttle_events_total / relay.idle_timeouts_total（manage-agent#105）
 //   - 流量：relay.bytes_rx_total / relay.bytes_tx_total
 //
 // 标签严格有界：除 open_total 的 result 外不带任何标签，禁止 peer_id/target/service 等高基数维度。
@@ -41,6 +42,8 @@ const (
 	MetricReconnects           = "relay.reconnects_total"
 	MetricFailovers            = "relay.failovers_total"
 	MetricActiveUplinkPriority = "relay.active_uplink_priority"
+	MetricThrottleEvents       = "relay.throttle_events_total"
+	MetricIdleTimeouts         = "relay.idle_timeouts_total"
 	MetricBytesRxTotal         = "relay.bytes_rx_total"
 	MetricBytesTxTotal         = "relay.bytes_tx_total"
 	tagOpenResult              = "result"
@@ -48,7 +51,7 @@ const (
 
 // buildRelayMetrics 把节点运行态快照转成指标列表（纯函数，便于单测与字典对账）。
 func buildRelayMetrics(stats relay.Stats, tsNs uint64) []*agent.Metric {
-	metrics := make([]*agent.Metric, 0, 6+len(relay.OpenResultCodes())+4)
+	metrics := make([]*agent.Metric, 0, 8+len(relay.OpenResultCodes())+4)
 	push := func(name string, value float64, tags map[string]string) {
 		metrics = append(metrics, &agent.Metric{Name: name, NumValue: &value, TsNs: tsNs, Tags: tags})
 	}
@@ -68,6 +71,8 @@ func buildRelayMetrics(stats relay.Stats, tsNs uint64) []*agent.Metric {
 	push(MetricReconnects, float64(stats.Reconnects), nil)
 	push(MetricFailovers, float64(stats.Failovers), nil)
 	push(MetricActiveUplinkPriority, float64(stats.ActiveUplinkPriority), nil)
+	push(MetricThrottleEvents, float64(stats.ThrottleEvents), nil)
+	push(MetricIdleTimeouts, float64(stats.IdleTimeouts), nil)
 	push(MetricBytesRxTotal, float64(stats.BytesRx), nil)
 	push(MetricBytesTxTotal, float64(stats.BytesTx), nil)
 	return metrics

@@ -68,6 +68,8 @@ relay:
     max_streams: 1024
     hop_limit: 16
     open_timeout_ms: 5000
+    bandwidth_mbps: 0             # 节点级总带宽上限（Mbps，0=不限，manage-agent#105）
+    idle_timeout_ms: 0            # 单代理 stream 空闲超时毫秒（0=关闭，manage-agent#105）
   telemetry:                        # 运行态指标上报（默认关：零 SDK 握手/零序列/零额外 goroutine）
     enabled: false
     push_interval: 60s
@@ -122,6 +124,8 @@ relay:
 | `relay.reconnects_total` | counter | - | 上游链路重连尝试次数 |
 | `relay.failovers_total` | counter | - | 主备链路切换（故障接管/回切）累计次数（HA） |
 | `relay.active_uplink_priority` | gauge | - | 当前 active 上游父链路 priority（0 最高；无 active 父链路或未启用 HA 为 -1） |
+| `relay.throttle_events_total` | counter | - | 节点级带宽限速触发的读等待累计次数（manage-agent#105） |
+| `relay.idle_timeouts_total` | counter | - | 因流空闲超时被关闭的代理 stream 累计数（manage-agent#105） |
 | `relay.bytes_rx_total` | counter | - | 隧道 stream 读入字节数 |
 | `relay.bytes_tx_total` | counter | - | 隧道 stream 写出字节数 |
 
@@ -154,6 +158,19 @@ relay:
   | E2E 开 | 136197 | 13443 | 1.51 Mbps | 55.85ms | 131.63ms | 360.35ms | 127.6 / 84.39 / 85.14 / 106.2 MiB |
 
   开启后 QPS 约 -19%、p99 约 +121%（每 stream 一次 TLS 1.3 握手 + 加解密开销）；B/C 内存基本不变，A/D 因 TLS 状态翻倍增长。
+
+## 流控（带宽配额 / 流空闲超时 / 写超时，manage-agent#105）
+
+默认全部关闭（`bandwidth_mbps: 0`、`idle_timeout_ms: 0`），关闭时转发路径与旧版完全一致（不建令牌桶、不启动空闲看门狗）：
+
+- **节点级带宽配额** `limits.bandwidth_mbps`（Mbps，1 Mbps = 125000 B/s）：节点共享一个令牌桶（带 debt 排队与约 10ms 配额的单次读取上限），
+  同时作用于 ingress / relay / endpoint 的 `pipe` copy 路径；允许 5% burst、多流按到达顺序公平共享，大流不会长时间独占、小流可穿插完成。
+- **流空闲超时** `limits.idle_timeout_ms`：每条代理 stream 的 pipe 记录双向最近读写活动，超过阈值后关闭两端释放 stream/本地连接，
+  输出结构化日志 `relay stream idle timeout`（`idle_timeout_ms` / `idle_age_ms`）并累计 `relay.idle_timeouts_total`；
+  读写活动会持续刷新计时，活跃长流不被误杀；yamux 会话 keepalive 不受影响。
+- **写超时**：OPEN 应答/拒绝帧写阻塞上限统一收口到节点 `open_timeout_ms`（不再使用固定 5s）。
+- **指标**：`relay.throttle_events_total`（限速读等待触发次数）与 `relay.idle_timeouts_total`（空闲超时关闭流数）。
+- **QUIC/UDP 评估**：决策记录见 [docs/adr/0001-relay-quic-udp.md](../../docs/adr/0001-relay-quic-udp.md)（本单不引入 quic-go、保持 `tcp` 默认传输）。
 
 ## 双上游主备（HA，默认关，manage-agent#104）
 
@@ -203,4 +220,6 @@ GOWORK=off go test -race ./...
 E2E 覆盖：配置校验（默认关/条目开关/证书必填）、A↔D 加密链路与协商、两端不一致 `denied`、
 错误 CA 返回 `e2e_failed` 且不降级明文、中间节点 B 侧抓流仅见 TLS 记录（无 HTTP 明文）；
 HA 覆盖：关闭 HA 重复 peer_id 拒绝、priority/父链路/dial=self 校验、主链路断开 <1s 备链路接管与活跃流报错、
-failback 默认不回切/可配回切、两链路都断 no_route 与重连退避无风暴、结构化切换日志与指标、多 ingress 同时工作。
+failback 默认不回切/可配回切、两链路都断 no_route 与重连退避无风暴、结构化切换日志与指标、多 ingress 同时工作；
+流控覆盖：默认 0 值零开销、单流限速、大流并发时小流快速穿插、多流公平共享、ingress/relay/endpoint 三条 copy 路径限速、
+静默流空闲超时关闭并释放本地连接、活跃流不被误杀、结构化空闲日志/指标与写超时收口。

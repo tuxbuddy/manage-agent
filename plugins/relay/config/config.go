@@ -184,6 +184,12 @@ type Limits struct {
 	HopLimit int `yaml:"hop_limit" json:"hop_limit"`
 	// OpenTimeoutMs 是 OPEN 建立/握手/本地拨号的超时毫秒（<=0 取 DefaultOpenTimeoutMs）。
 	OpenTimeoutMs int `yaml:"open_timeout_ms" json:"open_timeout_ms"`
+	// BandwidthMbps 是节点级总带宽上限（Mbps，0=不限，manage-agent#105）。
+	// 开启后所有 pipe copy 路径共享同一令牌桶，默认 0 时零令牌桶/零额外开销。
+	BandwidthMbps float64 `yaml:"bandwidth_mbps" json:"bandwidth_mbps"`
+	// IdleTimeoutMs 是单代理 stream 空闲超时毫秒（0=关闭，manage-agent#105）。
+	// 读写活动刷新计时，超时关闭 stream 并记日志/指标；不影响 yamux keepalive。
+	IdleTimeoutMs int `yaml:"idle_timeout_ms" json:"idle_timeout_ms"`
 }
 
 // File 是 agent 插件清单的探测结构：顶层 relay: 段存在即按插件清单形态读取。
@@ -267,6 +273,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Limits.HopLimit > 64 {
 		return fmt.Errorf("limits.hop_limit must be <= 64")
+	}
+	if c.Limits.BandwidthMbps < 0 {
+		return fmt.Errorf("limits.bandwidth_mbps must be >= 0")
+	}
+	if c.Limits.IdleTimeoutMs < 0 {
+		return fmt.Errorf("limits.idle_timeout_ms must be >= 0")
 	}
 	type seenLink struct {
 		dial       string

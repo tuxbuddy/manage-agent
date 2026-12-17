@@ -37,6 +37,8 @@ limits:
   max_streams: 1024
   hop_limit: 16
   open_timeout_ms: 5000
+  bandwidth_mbps: 0    # 节点级总带宽上限（Mbps，0=不限）
+  idle_timeout_ms: 0   # 单 stream 空闲超时（毫秒，0=关闭）
 # 运行态指标上报（默认关：关闭时零 SDK 握手、零序列、零额外 goroutine）。
 telemetry:
   enabled: false

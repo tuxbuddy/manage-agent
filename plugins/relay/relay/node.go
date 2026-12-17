@@ -115,8 +115,13 @@ type Node struct {
 	reconnects    atomic.Int64
 	failovers     atomic.Int64
 	bytesRx       atomic.Int64
-	bytesTx       atomic.Int64
-	openResults   [openResultCount]atomic.Int64
+	// 流控（manage-agent#105）：默认零值 = 不建令牌桶、不启用空闲看门狗。
+	rateLimiter    *rateLimiter
+	idleTimeout    time.Duration
+	throttleEvents atomic.Int64
+	idleTimeouts   atomic.Int64
+	bytesTx        atomic.Int64
+	openResults    [openResultCount]atomic.Int64
 
 	// 拒绝日志采样状态：按秒窗口限流，防止刷屏。
 	logMu     sync.Mutex
@@ -156,6 +161,9 @@ type Stats struct {
 	StreamsTotal   int64
 	DialFailures   int64
 	Reconnects     int64
+	// ThrottleEvents / IdleTimeouts 是限速等待与空闲超时关闭累计次数（manage-agent#105）。
+	ThrottleEvents int64
+	IdleTimeouts   int64
 	// BytesRx/BytesTx 是隧道 stream 上读入/写出的累计字节数。
 	BytesRx int64
 	BytesTx int64
@@ -207,6 +215,12 @@ func NewWithOptions(cfg config.Config, log *slog.Logger, opts Options) (*Node, e
 		if err := n.initE2ETLS(); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.Limits.BandwidthMbps > 0 {
+		n.rateLimiter = newRateLimiter(cfg.Limits.BandwidthMbps)
+	}
+	if cfg.Limits.IdleTimeoutMs > 0 {
+		n.idleTimeout = time.Duration(cfg.Limits.IdleTimeoutMs) * time.Millisecond
 	}
 	return n, nil
 }
@@ -1066,7 +1080,7 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 	reject := func(code, message string) {
 		n.recordOpenResult(code)
 		n.logOpenRejected(code, req, message)
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+		_ = n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
 	}
 	if active > n.maxStreams() {
 		reject(ErrCodeBusy, "relay stream limit reached")
@@ -1113,7 +1127,7 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 func (n *Node) forwardStream(stream *yamux.Stream, candidates []*peerSession, req OpenRequest) string {
 	reject := func(code, message string) string {
 		n.logOpenRejected(code, req, message)
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+		_ = n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
 		return code
 	}
 	var childStream *yamux.Stream
@@ -1144,24 +1158,24 @@ func (n *Node) forwardStream(stream *yamux.Stream, candidates []*peerSession, re
 	if !resp.OK {
 		code := normalizeOpenResultCode(resp.Error)
 		n.logOpenRejected(code, req, resp.Message)
-		_ = writeResponse(stream, resp)
+		_ = n.writeResponse(stream, resp)
 		return code
 	}
 	_ = stream.SetReadDeadline(time.Time{})
-	if err := writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
+	if err := n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
 		n.logOpenRejected(ErrCodeUnreachable, req, "write open response failed")
 		return ErrCodeUnreachable
 	}
 	// OPEN 成功在应答 OK 时即计数（不能等长连接 stream 关闭才记，否则会延迟/漏算）。
 	n.recordOpenResult(OpenResultOK)
-	pipe(n.countConn(stream), n.countConn(childStream))
+	n.pipe(n.countConn(stream), n.countConn(childStream))
 	return OpenResultOK
 }
 
 func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
 	reject := func(code, message string) string {
 		n.logOpenRejected(code, req, message)
-		_ = writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
+		_ = n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
 		return code
 	}
 	expose, ok := n.findExpose(req.Service)
@@ -1188,7 +1202,7 @@ func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
 		return reject(ErrCodeUnreachable, fmt.Sprintf("dial local service %s failed: %v", expose.Addr, err))
 	}
 	defer conn.Close()
-	if err := writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
+	if err := n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: true}); err != nil {
 		n.logOpenRejected(ErrCodeUnreachable, req, "write open response failed")
 		return ErrCodeUnreachable
 	}
@@ -1210,11 +1224,11 @@ func (n *Node) handleLocal(stream *yamux.Stream, req OpenRequest) string {
 			return ErrCodeE2EFailed
 		}
 		n.recordOpenResult(OpenResultOK)
-		pipe(n.countConn(tlsConn), conn)
+		n.pipe(n.countConn(tlsConn), conn)
 		return OpenResultOK
 	}
 	n.recordOpenResult(OpenResultOK)
-	pipe(n.countConn(stream), conn)
+	n.pipe(n.countConn(stream), conn)
 	return OpenResultOK
 }
 
@@ -1447,13 +1461,14 @@ func (n *Node) serveIngressConn(conn net.Conn, ing config.Ingress) {
 		return
 	}
 	defer targetConn.Close()
-	pipe(conn, targetConn)
+	n.pipe(conn, targetConn)
 }
 
 // ---- 工具 ----
 
-func writeResponse(w io.Writer, resp OpenResponse) error {
-	deadline := time.Now().Add(5 * time.Second)
+// writeResponse 写 OPEN 应答/拒绝帧，写阻塞上限统一收口到节点 open_timeout（manage-agent#105）。
+func (n *Node) writeResponse(w io.Writer, resp OpenResponse) error {
+	deadline := time.Now().Add(n.openTimeout())
 	if conn, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = conn.SetWriteDeadline(deadline)
 	}
@@ -1658,6 +1673,8 @@ func (n *Node) Stats() Stats {
 		StreamsTotal:         n.streamsTotal.Load(),
 		DialFailures:         n.dialFailures.Load(),
 		Reconnects:           n.reconnects.Load(),
+		ThrottleEvents:       n.throttleEvents.Load(),
+		IdleTimeouts:         n.idleTimeouts.Load(),
 		BytesRx:              n.bytesRx.Load(),
 		BytesTx:              n.bytesTx.Load(),
 		OpenResults:          results,
