@@ -134,13 +134,24 @@ func refreshRelayCRL(ctx context.Context, client *Client, dataDir string) error 
 func runRelayCRLRefreshLoop(ctx context.Context, client *Client, dataDir string, log logx.Logger) {
 	ticker := time.NewTicker(relayCRLRefreshInterval)
 	defer ticker.Stop()
+	lastErr := ""
+	lastWarnAt := time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			if err := refreshRelayCRL(ctx, client, dataDir); err != nil {
-				log.Warn("refresh relay CRL failed", logx.ErrKey, err)
+				// 同一个错误（例如控制面 agent CA 未配置）不按 30s 刷屏：
+				// 仅在错误内容变化或距上次告警超过 10 分钟时再 Warn。
+				msg := err.Error()
+				if msg != lastErr || time.Since(lastWarnAt) >= 10*time.Minute {
+					log.Warn("refresh relay CRL failed", logx.ErrKey, err)
+					lastErr = msg
+					lastWarnAt = time.Now()
+				}
+			} else {
+				lastErr = ""
 			}
 		}
 	}
