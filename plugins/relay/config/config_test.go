@@ -171,6 +171,12 @@ func TestSeedConfigsParseWithTelemetryDisabled(t *testing.T) {
 		if cfg.E2E.Enabled {
 			t.Fatalf("%s e2e should default disabled: %+v", path, cfg.E2E)
 		}
+		if cfg.HA.Enabled || cfg.HA.Failback {
+			t.Fatalf("%s ha should default disabled/no-failback: %+v", path, cfg.HA)
+		}
+		if cfg.Limits.BandwidthMbps != 0 || cfg.Limits.IdleTimeoutMs != 0 {
+			t.Fatalf("%s flow limits should default 0: %+v", path, cfg.Limits)
+		}
 	}
 }
 

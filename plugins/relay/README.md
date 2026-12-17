@@ -189,7 +189,7 @@ relay:
   设为 `true` 时主链路恢复自动切回 active（拨号侧通过 Hello 把 failback 策略同步给对端，保证两端 active 选择一致）。
 - **两链路都断**：路由摘除后明确返回 `no_route`（父侧无子会话）/`unreachable`；每条链路独立指数退避（1s→5s + jitter），无重连风暴。
 - **多入口**：同一入口节点支持多条 `ingress`（不同 `listen`）；下游节点可主动 dial 多个入口/入口前置 LB，配置校验仍拒绝重复 listen。
-- **日志与指标**：切换事件输出结构化日志 `relay session failover`（字段 `role`=`uplink`/`child`、`peer`、`reason`=`active_closed`/`failback`/`primary_ready`、`from_priority`/`to_priority`、`from_addr`/`to_addr`、`failovers_total`）；备会话建立输出 `relay session standby`；指标新增 `relay.failovers_total` 与 `relay.active_uplink_priority`。
+- **日志与指标**：初始主链路收敛输出 `relay session primary selected`（`reason=primary_ready`，不计入 failovers_total）；故障接管/failback 输出 `relay session failover`（字段 `role`=`uplink`/`child`、`peer`、`reason`=`active_closed`/`failback`、`from_priority`/`to_priority`、`from_addr`/`to_addr`、`failovers_total`）；备会话建立输出 `relay session standby`；指标 `relay.failovers_total` 只统计故障接管/回切次数（初始收敛不计），`relay.active_uplink_priority` 仅 HA 开启且存在 active 父链路时上报 priority，否则为 -1。
 
 ## 访问控制与 OPEN 审计（默认关）
 

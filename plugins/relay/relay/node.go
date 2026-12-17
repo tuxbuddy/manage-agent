@@ -821,7 +821,10 @@ func (n *Node) registerHASession(ps *peerSession) *peerSession {
 	}
 	n.mu.Unlock()
 	if prev != nil && next != nil && prev != next {
-		n.failovers.Add(1)
+		// 初始主链路收敛（primary_ready）不计入 failovers_total，只记录 active 选择日志。
+		if reason != "primary_ready" {
+			n.failovers.Add(1)
+		}
 		n.logSessionSwitch(ps, prev, next, reason)
 	}
 	if !active {
@@ -926,7 +929,11 @@ func (n *Node) logSessionSwitch(ps, from, to *peerSession, reason string) {
 		"to_priority", to.priority, "to_addr", to.addr,
 		"failovers_total", n.failovers.Load(),
 	}
-	if reason == "failback" || reason == "primary_ready" {
+	if reason == "primary_ready" {
+		n.log.Info("relay session primary selected", attrs...)
+		return
+	}
+	if reason == "failback" {
 		n.log.Info("relay session failover", attrs...)
 		return
 	}
@@ -1011,6 +1018,56 @@ func (n *Node) rejectStream(stream *yamux.Stream) {
 	_ = stream.SetWriteDeadline(time.Now().Add(n.openTimeout()))
 	_ = writeFrame(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: ErrCodeDenied,
 		Message: "data streams may only be opened from parent to child"})
+}
+
+// matchChild 是非 HA 默认路径的零分配路由查询：返回最长前缀匹配的 active 子会话。
+func (n *Node) matchChild(target string) *peerSession {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var best *peerSession
+	for id, ps := range n.children {
+		if ps == nil || ps.sess.IsClosed() {
+			delete(n.children, id)
+			continue
+		}
+		if !IsPrefix(id, target) {
+			continue
+		}
+		if best == nil || len(id) > len(best.nodeID) {
+			best = ps
+		}
+	}
+	return best
+}
+
+// openChildStream 打开下一跳 stream：默认非 HA 路径直接匹配 active 子会话（无候选切片分配）；
+// HA 开启时按 active + priority 备链路候选顺序回退。返回 (stream, found)，found=false 表示无路由。
+func (n *Node) openChildStream(target string, timeout time.Duration) (*yamux.Stream, bool) {
+	if !n.cfg.HA.Enabled {
+		child := n.matchChild(target)
+		if child == nil {
+			return nil, false
+		}
+		stream, err := openStreamTimeout(child.sess, timeout)
+		if err != nil {
+			return nil, true
+		}
+		return stream, true
+	}
+	candidates := n.matchChildCandidates(target)
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	for _, child := range candidates {
+		if child == nil || child.sess.IsClosed() {
+			continue
+		}
+		stream, err := openStreamTimeout(child.sess, timeout)
+		if err == nil {
+			return stream, true
+		}
+	}
+	return nil, true
 }
 
 // matchChildCandidates 返回匹配目标前缀的子节点候选会话：active 在前，HA 备链路按 priority
@@ -1114,38 +1171,27 @@ func (n *Node) handleStream(stream *yamux.Stream, fromPeer string) {
 		}
 		return
 	}
-	candidates := n.matchChildCandidates(req.Target)
-	if len(candidates) == 0 {
-		reject(ErrCodeNoRoute, fmt.Sprintf("no route to %s", req.Target))
-		return
-	}
-	if code := n.forwardStream(stream, candidates, req); code != OpenResultOK {
+	if code := n.forwardStream(stream, req); code != OpenResultOK {
 		n.recordOpenResult(code)
 	}
 }
 
-func (n *Node) forwardStream(stream *yamux.Stream, candidates []*peerSession, req OpenRequest) string {
+func (n *Node) forwardStream(stream *yamux.Stream, req OpenRequest) string {
 	reject := func(code, message string) string {
 		n.logOpenRejected(code, req, message)
 		_ = n.writeResponse(stream, OpenResponse{V: ProtocolVersion, OK: false, Error: code, Message: message})
 		return code
 	}
-	var childStream *yamux.Stream
-	for _, child := range candidates {
-		if child == nil || child.sess.IsClosed() {
-			continue
-		}
-		var err error
-		childStream, err = openStreamTimeout(child.sess, n.openTimeout())
-		if err == nil {
-			break
-		}
+	openTimeout := n.openTimeout()
+	childStream, found := n.openChildStream(req.Target, openTimeout)
+	if !found {
+		return reject(ErrCodeNoRoute, fmt.Sprintf("no route to %s", req.Target))
 	}
 	if childStream == nil {
 		return reject(ErrCodeUnreachable, "next hop tunnel closed")
 	}
 	defer childStream.Close()
-	_ = childStream.SetDeadline(time.Now().Add(n.openTimeout()))
+	_ = childStream.SetDeadline(time.Now().Add(openTimeout))
 	req.Hops--
 	if err := writeFrame(childStream, req); err != nil {
 		return reject(ErrCodeUnreachable, "write next hop failed")
@@ -1325,21 +1371,10 @@ func (n *Node) DialWithOptions(ctx context.Context, target, service string, opts
 		n.recordOpenResult(OpenResultOK)
 		return n.wrapAuditConn(n.countConn(conn), auditEvent, start), nil
 	}
-	candidates := n.matchChildCandidates(target)
-	if len(candidates) == 0 {
-		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target), baseReq)
-	}
 	openTimeout := n.openTimeout()
-	var stream *yamux.Stream
-	for _, child := range candidates {
-		if child == nil || child.sess.IsClosed() {
-			continue
-		}
-		var err error
-		stream, err = openStreamTimeout(child.sess, openTimeout)
-		if err == nil {
-			break
-		}
+	stream, found := n.openChildStream(target, openTimeout)
+	if !found {
+		return recordFailure(ErrCodeNoRoute, fmt.Sprintf("no route to %s", target), baseReq)
 	}
 	if stream == nil {
 		return recordFailure(ErrCodeUnreachable, "next hop tunnel closed", baseReq)
@@ -1510,17 +1545,30 @@ func openStreamTimeout(sess *yamux.Session, timeout time.Duration) (*yamux.Strea
 
 // pipe 双向拷贝并在单向结束后半关闭写端（yamux Stream 的 Close 即本地半关闭，
 // TCPConn 通过 CloseWrite 半关闭），两端都结束后关闭连接释放资源。
+// pipeBufPool 复用双向 copy 的 32KB 缓冲：每条 stream 原 io.Copy 各自分配 2x32KB，
+// 1k 并发流会产生约 64MB 瞬时分配；池化后显著降低 GC 压力且不改转发语义。
+var pipeBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
 func pipe(a, b io.ReadWriteCloser) {
+	bufA := pipeBufPool.Get().(*[]byte)
+	bufB := pipeBufPool.Get().(*[]byte)
+	defer pipeBufPool.Put(bufA)
+	defer pipeBufPool.Put(bufB)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(a, b)
+		_, _ = io.CopyBuffer(a, b, *bufA)
 		closeWrite(a)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(b, a)
+		_, _ = io.CopyBuffer(b, a, *bufB)
 		closeWrite(b)
 	}()
 	wg.Wait()
@@ -1633,7 +1681,7 @@ func (n *Node) Stats() Stats {
 	hasParent := n.parent != nil
 	activePriority := -1
 	activeAddr := ""
-	if n.parent != nil {
+	if n.parent != nil && n.cfg.HA.Enabled {
 		activePriority = n.parent.priority
 		activeAddr = n.parent.addr
 	}

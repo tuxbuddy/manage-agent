@@ -87,18 +87,28 @@ func (l *rateLimiter) wait(ctx context.Context, n int) (bool, error) {
 	}
 }
 
-// activityTracker 记录 pipe 双向最近一次读写活动时间（UnixNano）。
+// activityTracker 记录 pipe 双向最近一次读写活动时间（UnixNano），并通过非阻塞
+// 通知通道唤醒空闲看门狗重置计时器（避免周期 ticker 常驻唤醒）。
 type activityTracker struct {
-	last atomic.Int64
+	last     atomic.Int64
+	activity chan struct{}
 }
 
 func newActivityTracker() *activityTracker {
-	t := &activityTracker{}
+	t := &activityTracker{activity: make(chan struct{}, 1)}
 	t.touch()
 	return t
 }
 
-func (t *activityTracker) touch() { t.last.Store(time.Now().UnixNano()) }
+func (t *activityTracker) touch() {
+	t.last.Store(time.Now().UnixNano())
+	if t.activity != nil {
+		select {
+		case t.activity <- struct{}{}:
+		default:
+		}
+	}
+}
 
 // pipeConn 包装 pipe 端点的读写：节点级令牌桶只在 Read 路径扣令牌（每个转发字节一次），
 // 同时刷新空闲活动时间；写路径只刷新活动时间。保留 CloseWrite 半关闭语义。
@@ -164,7 +174,11 @@ func (n *Node) pipe(a, b io.ReadWriteCloser) {
 		pipe(a, b)
 		return
 	}
-	tracker := newActivityTracker()
+	var tracker *activityTracker
+	if n.idleTimeout > 0 {
+		tracker = newActivityTracker()
+	}
+	// 仅带宽限速时 tracker 保持 nil：不产生每块读写的原子/通道开销。
 	pa := &pipeConn{rwc: a, node: n, limiter: n.rateLimiter, tracker: tracker}
 	pb := &pipeConn{rwc: b, node: n, limiter: n.rateLimiter, tracker: tracker}
 	if n.idleTimeout <= 0 {
@@ -177,23 +191,25 @@ func (n *Node) pipe(a, b io.ReadWriteCloser) {
 	close(done)
 }
 
-// watchPipeIdle 监测单向 pipe 的最近活动时间；超过 idleTimeout 后关闭两端释放 stream/本地连接。
+// watchPipeIdle 事件驱动监测 pipe 最近活动时间：有读写时重置计时器，超过 idleTimeout
+// 后关闭两端释放 stream/本地连接；无周期 ticker，空闲期间只保留单个计时器。
 func (n *Node) watchPipeIdle(a, b io.Closer, tracker *activityTracker, done <-chan struct{}) {
 	timeout := n.idleTimeout
-	interval := timeout / 4
-	if interval < 10*time.Millisecond {
-		interval = 10 * time.Millisecond
-	}
-	if interval > 250*time.Millisecond {
-		interval = 250 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for {
 		select {
 		case <-done:
 			return
-		case <-ticker.C:
+		case <-tracker.activity:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
 			select {
 			case <-done:
 				return
@@ -202,6 +218,7 @@ func (n *Node) watchPipeIdle(a, b io.Closer, tracker *activityTracker, done <-ch
 			last := time.Unix(0, tracker.last.Load())
 			age := time.Since(last)
 			if age < timeout {
+				timer.Reset(timeout - age)
 				continue
 			}
 			n.idleTimeouts.Add(1)
