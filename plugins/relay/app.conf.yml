@@ -6,8 +6,8 @@ node_id: /dc1/zone-b/relay-b
 listen: 0.0.0.0:9443
 # 主动出站链路：本节点 dial 上游（默认，穿 NAT）；dial: peer 表示由对端 dial 本节点。
 links:
-  - peer_id: /dc1/ingress
-    addr: ingress.example.com:9443
+  - peer_id: /dc1/zone-b
+    addr: zone-b.example.com:9443
     dial: self
     priority: 0    # 同一父 peer_id 多链路时越小越优先（需 ha.enabled=true）
 # 双上游主备（manage-agent#104）：默认关；开启后允许同一父 peer_id 多条链路。

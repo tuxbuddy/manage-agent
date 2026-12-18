@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -290,6 +291,13 @@ func (c *Config) Validate() error {
 		if err := ValidatePrefix(link.PeerID); err != nil {
 			return fmt.Errorf("links[%d].peer_id: %w", i, err)
 		}
+		peerID := strings.TrimSpace(link.PeerID)
+		if peerID == c.NodeID {
+			return fmt.Errorf("links[%d].peer_id must differ from node_id", i)
+		}
+		if !isPrefix(peerID, c.NodeID) && !isPrefix(c.NodeID, peerID) {
+			return fmt.Errorf("links[%d].peer_id %q must be an ancestor or descendant of node_id %q", i, peerID, c.NodeID)
+		}
 		if link.Priority < 0 {
 			return fmt.Errorf("links[%d].priority must be >= 0", i)
 		}
@@ -310,7 +318,6 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("links[%d].dial must be self or peer", i)
 		}
-		peerID := strings.TrimSpace(link.PeerID)
 		if prev, ok := seenLinks[peerID]; ok {
 			if !c.HA.Enabled {
 				return fmt.Errorf("links[%d]: duplicate peer_id %q (requires ha.enabled=true)", i, peerID)
@@ -468,6 +475,11 @@ func validateE2E(c *Config) error {
 	return nil
 }
 
+// isPrefix 报告 parent 是否为 child 的祖先前缀（含相等）。
+func isPrefix(parent, child string) bool {
+	return parent == child || isStrictAncestor(parent, child)
+}
+
 // isStrictAncestor 报告 parent 是否为 child 的严格祖先前缀。
 func isStrictAncestor(parent, child string) bool {
 	if parent == "" || parent == child {
@@ -523,6 +535,10 @@ func validateHostPort(addr string) error {
 	}
 	if port == "" {
 		return fmt.Errorf("port is required in %q", addr)
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 0 || portNum > 65535 {
+		return fmt.Errorf("invalid port %q in %q", port, addr)
 	}
 	_ = host
 	return nil

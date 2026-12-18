@@ -17,7 +17,7 @@ relay:
   node_id: /dc1/zone-b/relay-b
   listen: 127.0.0.1:9443
   links:
-    - peer_id: /dc1/ingress
+    - peer_id: /dc1/zone-b
       addr: 127.0.0.1:9444
   expose:
     - name: http
@@ -260,10 +260,14 @@ func TestValidateRejects(t *testing.T) {
 		{"trailing slash", "enabled: true\nnode_id: /a/b/\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n", "node_id"},
 		{"missing addr", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n", "addr is required"},
 		{"bad dial", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\n    dial: sideways\n", "dial must be"},
+		{"self peer", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a/b\n    addr: 127.0.0.1:1\n", "must differ from node_id"},
+		{"unrelated peer", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /other/x\n    addr: 127.0.0.1:1\n", "ancestor or descendant"},
 		{"partial tls", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:1\ntls:\n  ca_file: " + ca + "\n", "all be set"},
 		{"no capability", "enabled: true\nnode_id: /a/b\n", "no links, ingress or expose"},
 		{"dup expose", "enabled: true\nnode_id: /a/b\nexpose:\n  - name: http\n    addr: 127.0.0.1:1\n  - name: http\n    addr: 127.0.0.1:2\n", "duplicate service"},
 		{"bad expose addr", "enabled: true\nnode_id: /a/b\nexpose:\n  - name: http\n    addr: 127.0.0.1\n", "addr"},
+		{"non-numeric port", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:abc\n", "invalid port"},
+		{"port out of range", "enabled: true\nnode_id: /a/b\nlinks:\n  - peer_id: /a\n    addr: 127.0.0.1:70000\n", "invalid port"},
 		{"bad ingress target", "enabled: true\nnode_id: /a/b\ningress:\n  - listen: 127.0.0.1:1\n    target: bad\n    service: http\n", "target"},
 	}
 	for _, tc := range cases {
