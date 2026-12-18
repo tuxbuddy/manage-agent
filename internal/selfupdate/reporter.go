@@ -2,7 +2,6 @@ package selfupdate
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oekit/pkg/httpjson"
 
 	"github.com/oekit/logx"
 )
@@ -203,26 +204,26 @@ func (r *Reporter) postEvents(ctx context.Context, agentID uint64, token string,
 		return err
 	}
 	url := fmt.Sprintf("%s/api/v1/agents/%d/self-update-events", r.BaseURL, agentID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("X-Agent-Token", token)
-	}
 	client := r.Client
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	resp, err := client.Do(req)
+	resp, err := httpjson.DoRaw(ctx, client, httpjson.Request{
+		Method: http.MethodPost,
+		URL:    url,
+		Body:   payload,
+		Header: func(h http.Header) {
+			h.Set("Content-Type", "application/json")
+			if token != "" {
+				h.Set("X-Agent-Token", token)
+			}
+		},
+	}, 512)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("report events: status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("report events: status %d: %s", resp.StatusCode, strings.TrimSpace(string(resp.Body)))
 	}
 	return nil
 }

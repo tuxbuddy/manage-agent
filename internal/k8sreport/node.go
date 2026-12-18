@@ -15,12 +15,13 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/oekit/pkg/httpjson"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
@@ -63,41 +64,36 @@ func fetchNode(ctx context.Context, api config.K8sNodeAPIConfig,
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
 	// 凭据只在节点侧读取：token 读出即用即弃，绝不随负载回传。
+	var bearer string
 	if tokenFile := strings.TrimSpace(api.TokenFile); tokenFile != "" {
 		token, err := os.ReadFile(tokenFile)
 		if err != nil {
 			return nil, fmt.Errorf("read token file: %w", err)
 		}
-		if trimmed := strings.TrimSpace(string(token)); trimmed != "" {
-			req.Header.Set("Authorization", "Bearer "+trimmed)
-		}
+		bearer = strings.TrimSpace(string(token))
 	}
 	client, err := nodeHTTPClient(api)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := httpjson.DoRaw(ctx, client, httpjson.Request{
+		Method: http.MethodGet,
+		URL:    endpoint,
+		Header: func(h http.Header) {
+			if bearer != "" {
+				h.Set("Authorization", "Bearer "+bearer)
+			}
+		},
+	}, maxNodeResponse)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		_ = resp.Body.Close()
-	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("node api status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxNodeResponse))
-	if err != nil {
-		return nil, err
-	}
 	var object nodeAPIResponse
-	if err := json.Unmarshal(body, &object); err != nil {
+	if err := json.Unmarshal(resp.Body, &object); err != nil {
 		return nil, fmt.Errorf("decode node object: %w", err)
 	}
 	record := &NodeRecord{

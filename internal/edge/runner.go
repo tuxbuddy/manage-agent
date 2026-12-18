@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/procx"
 	"github.com/oekit/pkg/stringx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -276,7 +277,7 @@ func (r *Runner) execute(ctx context.Context, plan config.LocalPlanConfig, now t
 
 // runReadOnlyCommand 执行已通过只读闸门的命令，截断输出到 planOutputMax。
 func runReadOnlyCommand(ctx context.Context, cmdline string) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdline)
+	cmd := procx.Command(ctx, "sh", "-c", cmdline)
 	out, err := cmd.CombinedOutput()
 	text, truncated := stringx.TruncBytes(string(out), planOutputMax)
 	return text, truncated, err
