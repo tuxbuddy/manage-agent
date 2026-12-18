@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/oekit/pkg/encoding"
 	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"gopkg.in/yaml.v3"
 )
@@ -278,8 +277,7 @@ func CanonicalVersion(cfg *Config) string {
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])[:16]
+	return encoding.Sha256Hex(raw)[:16]
 }
 
 // ChangedFields 返回新旧配置之间发生变化的字段路径（按 yaml 标签展开，

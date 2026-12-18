@@ -3,10 +3,10 @@ package httpreport
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/oekit/concurrency/ratelimit"
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
@@ -368,9 +368,10 @@ func (r *PluginReporter) replayLoop(ctx context.Context) {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var bucket *tokenBucket
+	var bucket *ratelimit.TokenBucket
 	if r.replayRate > 0 {
-		bucket = newTokenBucket(r.replayRate)
+		// 容量 = rate（突发上限 1 秒的量），每秒补充 rate 个令牌。
+		bucket = ratelimit.NewTokenBucketFloat(float64(r.replayRate), r.replayRate)
 	}
 	for {
 		select {
@@ -399,56 +400,6 @@ func (r *PluginReporter) replayLoop(ctx context.Context) {
 			}
 		}
 	}
-}
-
-// tokenBucket 是补发限速的简单令牌桶（#43）：容量 = rate（突发上限
-// 1 秒的量），每秒补充 rate 个令牌。now 可注入用于测试。
-type tokenBucket struct {
-	mu     sync.Mutex
-	rate   float64 // 每秒补充令牌数
-	burst  float64 // 桶容量
-	tokens float64
-	last   time.Time
-	now    func() time.Time
-}
-
-// newTokenBucket 构造每秒 rate 条的令牌桶（burst = rate，即最多积攒
-// 1 秒的突发额度）。
-func newTokenBucket(rate int) *tokenBucket {
-	if rate <= 0 {
-		rate = 1
-	}
-	r := float64(rate)
-	return &tokenBucket{
-		rate:   r,
-		burst:  r,
-		tokens: r, // 起始满桶：恢复瞬间允许 1 秒量的突发，其余限速
-		last:   time.Now(),
-		now:    time.Now,
-	}
-}
-
-// Allow 取一个令牌；桶空返回 false。
-func (b *tokenBucket) Allow() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := b.now()
-	if b.last.IsZero() {
-		b.last = now
-	}
-	elapsed := now.Sub(b.last).Seconds()
-	if elapsed > 0 {
-		b.tokens += elapsed * b.rate
-		if b.tokens > b.burst {
-			b.tokens = b.burst
-		}
-		b.last = now
-	}
-	if b.tokens >= 1 {
-		b.tokens--
-		return true
-	}
-	return false
 }
 
 // replayOne 补发一条最旧的积压载荷；成功（含删除 spool 文件）返回 true，

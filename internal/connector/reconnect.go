@@ -1,7 +1,8 @@
 package connector
 
 import (
-	"math/rand"
+	"github.com/oekit/pkg/timex"
+
 	"time"
 
 	"github.com/oekit/logx"
@@ -71,8 +72,10 @@ func (r *Reconnector) ReconnectLoop(quit <-chan struct{}) bool {
 }
 
 func applyJitter(d time.Duration, jitter float64) time.Duration {
-	delta := float64(d) * jitter
-	min := float64(d) - delta
-	max := float64(d) + delta
-	return time.Duration(min + rand.Float64()*(max-min))
+	if jitter <= 0 || d <= 0 {
+		return d
+	}
+	base := time.Duration(float64(d) * (1 - jitter))
+	span := int64(float64(d) * 2 * jitter)
+	return timex.AddJitter(base, span)
 }

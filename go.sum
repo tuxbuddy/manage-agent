@@ -18,6 +18,8 @@ github.com/mattn/go-sqlite3 v1.14.55 h1:U2ipyCnQu8LPVzG8ukhA10DbSje3G/Dr9NOV4oGd
 github.com/mattn/go-sqlite3 v1.14.55/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
+github.com/oekit/concurrency v0.51.0 h1:vwUtCrobOE482iIRe7rJD8HfpHVAPNrQZREkUmvlfU0=
+github.com/oekit/concurrency v0.51.0/go.mod h1:BEOIgbO6mPEruWFZuBTnwegUAf81maMILfwQMbG7SSM=
 github.com/oekit/core v0.23.1 h1:7HmAdB/YxP1hm9ba1KcdIla8YHyK5c571ujDjziTh/I=
 github.com/oekit/core v0.23.1/go.mod h1:nD/dfEkGpfOIqnFyTSGkfcQD2nZalUdME77gnvg4kWk=
 github.com/oekit/logx v0.15.1 h1:Z/VySW7bvXfi4QEHnIaiUUcChzcq2t2F8RIaHJPLu2U=
@@ -67,3 +69,7 @@ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 k8s.io/cri-api v0.37.4 h1:tXpqkZ0aWd4p4amCBiep84ajPgir4S84x29YVGBgsSU=
 k8s.io/cri-api v0.37.4/go.mod h1:ifZQP03MixyqqcBgMSikM+XpK60ci/0tkPbWbYRBrWI=
+github.com/oekit/pkg v0.83.0 h1:Up3VoQeYoGwPW7ql3jGoyyV0MDKBT2aYqXvCQcj0KKk=
+github.com/oekit/pkg v0.83.0/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
+golang.org/x/time v0.14.0 h1:MRx4UaLrDotUKUdCIqzPC48t1Y9hANFKIRpNx+Te8PI=
+golang.org/x/time v0.14.0/go.mod h1:eL/Oa2bBBK0TkX57Fyni+NgnyQQN4LitPmob2Hjnqw4=

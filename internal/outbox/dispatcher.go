@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"sort"
 	"sync/atomic"
 	"time"
 
+	"github.com/oekit/concurrency/retry"
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/timex"
 )
 
 const (
@@ -34,15 +35,9 @@ func Backoff(attempt int, base, max time.Duration) time.Duration {
 	if max <= 0 {
 		max = backoffMax
 	}
-	d := base
-	for i := 1; i < attempt && d < max; i++ {
-		d *= 2
-	}
-	if d > max {
-		d = max
-	}
-	factor := 0.8 + 0.4*rand.Float64()
-	return time.Duration(float64(d) * factor)
+	d := retry.SaturatedBackoff(base, max, attempt)
+	// ±20% 抖动 = [0.8d, 1.2d)：基线 0.8d 加 [0, 0.4d) 的饱和抖动。
+	return timex.AddJitter(d*8/10, int64(d*4/10))
 }
 
 // Dispatcher 周期性补发 pending 条目。生产环境每个 agent 一个实例，

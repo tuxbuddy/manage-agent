@@ -1,6 +1,8 @@
 package reconcile
 
 import (
+	"github.com/oekit/concurrency/retry"
+
 	"context"
 	"errors"
 	"fmt"
@@ -278,10 +280,7 @@ func (r *Reconciler) backfillDesired(result *ReconcileResult, cause string) {
 	// 退避裁决：同一版本被拒后按指数退避；版本变化（控制面修复）立即重试。
 	r.mu.Lock()
 	if rec.Version == r.rejectedVersion && rec.Version != "" {
-		wait := retryBackoffBase << min(r.rejectedAttempts, 6)
-		if wait > retryBackoffMax {
-			wait = retryBackoffMax
-		}
+		wait := retry.SaturatedBackoff(2*retryBackoffBase, retryBackoffMax, r.rejectedAttempts)
 		if time.Since(r.rejectedAt) < wait {
 			result.Skipped = fmt.Sprintf("retrying rejected desired %s with backoff (attempt %d)", rec.Version, r.rejectedAttempts)
 			r.mu.Unlock()

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oekit/concurrency/ratelimit"
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -93,9 +94,9 @@ func TestReachabilityHook_UnsetSafe(t *testing.T) {
 // TestTokenBucket_Rate 验证令牌桶限速语义（#43 验收：补发限速）：
 // 满桶先放行 burst 条，随后按 rate/s 补充，桶空拒绝。
 func TestTokenBucket_Rate(t *testing.T) {
-	b := newTokenBucket(10) // 10/s，burst=10
 	fake := time.Now()
-	b.now = func() time.Time { return fake }
+	b := ratelimit.NewTokenBucketFloat(10, 10, // 10/s，burst=10
+		ratelimit.WithTokenClock(func() time.Time { return fake }))
 
 	allowed := 0
 	for i := 0; i < 15; i++ {

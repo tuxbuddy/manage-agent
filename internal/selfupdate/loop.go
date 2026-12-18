@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/timex"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
@@ -189,7 +189,7 @@ func (l *Loop) jitter() time.Duration {
 	if l.cfg.Jitter <= 0 {
 		return 0
 	}
-	return time.Duration(rand.Int63n(int64(l.cfg.Jitter)))
+	return timex.AddJitter(0, int64(l.cfg.Jitter))
 }
 
 // RunOnce 执行一轮自更新。

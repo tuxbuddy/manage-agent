@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"github.com/oekit/pkg/procfs"
+
 	"os"
 	"runtime"
 	"strconv"
@@ -64,28 +66,11 @@ func procMemUsedBytes() (uint64, bool) {
 // procCPUPercent 按 /proc/self/stat 的 utime+stime 差分计算进程 CPU 使用率
 // （相对单核：100 = 占满一个核）。首次调用只建基线，不输出值。
 func procCPUPercent() (float64, bool) {
-	data, err := os.ReadFile("/proc/self/stat")
+	st, err := procfs.ReadProcStat(os.Getpid())
 	if err != nil {
 		return 0, false
 	}
-	// comm 字段可能含空格与括号：从最后一个 ')' 之后切，取 utime(14)/stime(15)。
-	text := string(data)
-	idx := strings.LastIndex(text, ")")
-	if idx < 0 {
-		return 0, false
-	}
-	fields := strings.Fields(text[idx+1:])
-	// 切掉 comm 后，原第 3 个字段（state）起算；utime 是整体第 14 个字段，
-	// 即切片下标 14-3=11，stime 为 12。
-	if len(fields) < 13 {
-		return 0, false
-	}
-	utime, err1 := strconv.ParseUint(fields[11], 10, 64)
-	stime, err2 := strconv.ParseUint(fields[12], 10, 64)
-	if err1 != nil || err2 != nil {
-		return 0, false
-	}
-	total := utime + stime
+	total := st.UTime + st.STime
 	now := time.Now()
 
 	procMu.Lock()

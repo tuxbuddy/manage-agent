@@ -24,6 +24,8 @@ package httpreport
 // 同一「显式降级」口径，控制面 GET /api/v1/diagnosis-tasks/:id 可查。
 
 import (
+	"github.com/oekit/pkg/procfs"
+
 	"encoding/json"
 	"fmt"
 	"os"
@@ -159,27 +161,11 @@ func pidAlive(pid int) bool {
 // procStartTime 读 /proc/<pid>/stat 第 22 字段（进程启动时钟节拍）。非
 // Linux / 不可读（hidepid 等）返回 0，调用方退化为仅 pid 判定。
 func procStartTime(pid int) uint64 {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	st, err := procfs.ReadProcStat(pid)
 	if err != nil {
 		return 0
 	}
-	// comm 字段可含空格与括号：从最后一个 ')' 之后切字段，其后第一个
-	// 字段是第 3 字段（state），starttime 是第 22 字段 ⇒ 下标 19。
-	text := string(data)
-	end := strings.LastIndex(text, ")")
-	if end < 0 || end+1 >= len(text) {
-		return 0
-	}
-	fields := strings.Fields(text[end+1:])
-	const starttimeFieldIndex = 22 - 3
-	if len(fields) <= starttimeFieldIndex {
-		return 0
-	}
-	var started uint64
-	if _, err := fmt.Sscanf(fields[starttimeFieldIndex], "%d", &started); err != nil {
-		return 0
-	}
-	return started
+	return st.StartTime
 }
 
 // capabilityReject required_capability 前置校验：返回空串 = 通过；否则返回

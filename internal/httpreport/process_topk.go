@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oekit/pkg/procfs"
+
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
@@ -284,53 +286,22 @@ func parseProcStatus(raw string) (fdSize, threads int64, err error) {
 	return fdSize, threads, nil
 }
 
-// parseProcStat 解析 /proc/<pid>/stat。
+// parseProcStat 解析 /proc/<pid>/stat（规则内核委托 oekit/pkg/procfs）。
 //
-// comm 可能含空格与括号 ⇒ 以最后一个 ')' 切分；字段序号按 proc(5)：
-// pid=1 comm=2 state=3 … utime=14 stime=15 starttime=22 rss=24。
+// comm 可能含空格与括号 ⇒ 内核按最后一个 ')' 切分；字段序号按 proc(5)。
 // rss 单位是页（4 KiB）。
 func parseProcStat(raw string) (procEntry, error) {
-	open := strings.IndexByte(raw, '(')
-	closeIdx := strings.LastIndexByte(raw, ')')
-	if open < 0 || closeIdx < 0 || closeIdx < open {
-		return procEntry{}, fmt.Errorf("malformed proc stat")
-	}
-	pidFields := strings.Fields(raw[:open])
-	if len(pidFields) == 0 {
-		return procEntry{}, fmt.Errorf("proc stat without pid")
-	}
-	pid, err := strconv.ParseUint(pidFields[0], 10, 64)
+	st, err := procfs.ParseProcStat(raw)
 	if err != nil {
-		return procEntry{}, fmt.Errorf("bad pid: %w", err)
-	}
-	comm := raw[open+1 : closeIdx]
-	fields := strings.Fields(raw[closeIdx+1:])
-	// fields[0] = state（第 3 字段）⇒ utime=11 stime=12 starttime=19 rss=21。
-	if len(fields) < 22 {
-		return procEntry{}, fmt.Errorf("short proc stat: %d fields", len(fields))
-	}
-	utime, err := strconv.ParseUint(fields[11], 10, 64)
-	if err != nil {
-		return procEntry{}, fmt.Errorf("bad utime: %w", err)
-	}
-	stime, err := strconv.ParseUint(fields[12], 10, 64)
-	if err != nil {
-		return procEntry{}, fmt.Errorf("bad stime: %w", err)
-	}
-	starttime, err := strconv.ParseUint(fields[19], 10, 64)
-	if err != nil {
-		return procEntry{}, fmt.Errorf("bad starttime: %w", err)
-	}
-	rssPages, err := strconv.ParseInt(fields[21], 10, 64)
-	if err != nil {
-		return procEntry{}, fmt.Errorf("bad rss: %w", err)
+		return procEntry{}, err
 	}
 	return procEntry{
-		pid: pid, comm: comm,
+		pid:  uint64(st.PID),
+		comm: st.Comm,
 		// proc_key 只作节点侧 CPU 差分键（不进上报契约——控制面维度白名单
 		// 是 pid/comm/container）：pid 复用后是另一个进程，不能沿用旧基准。
-		procKey:    fmt.Sprintf("%d:%d", pid, starttime),
-		cpuJiffies: utime + stime,
-		rssKB:      rssPages * procPageSizeKB,
+		procKey:    fmt.Sprintf("%d:%d", st.PID, st.StartTime),
+		cpuJiffies: st.UTime + st.STime,
+		rssKB:      st.RSS * procPageSizeKB,
 	}, nil
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/stringx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
@@ -277,12 +278,8 @@ func (r *Runner) execute(ctx context.Context, plan config.LocalPlanConfig, now t
 func runReadOnlyCommand(ctx context.Context, cmdline string) (string, bool, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdline)
 	out, err := cmd.CombinedOutput()
-	truncated := false
-	if len(out) > planOutputMax {
-		out = out[:planOutputMax]
-		truncated = true
-	}
-	return string(out), truncated, err
+	text, truncated := stringx.TruncBytes(string(out), planOutputMax)
+	return text, truncated, err
 }
 
 // builtinCollect 是无 command 时的内置只读采集（按 kind 分派）。

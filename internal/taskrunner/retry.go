@@ -3,8 +3,9 @@ package taskrunner
 import (
 	"context"
 	"errors"
-	"math/rand"
 	"time"
+
+	"github.com/oekit/concurrency/retry"
 )
 
 // BackoffPolicy 描述一次指数退避的参数。所有字段 zero-value 都有合理
@@ -12,8 +13,8 @@ import (
 //
 // 设计注记：
 //   - MaxAttempts 含首次尝试（=1 表示不重试）。
-//   - Jitter 在 [0, step_delay/2) 内均匀分布，缓解重试风暴。
-//   - 使用 context 取消时立刻返回 ctx.Err()，不再 sleep。
+//   - 退避序列/封顶/ctx 取消/抖动由 oekit/concurrency/retry 单点实现。
+//   - Jitter 在 [0, step_delay/2) 内均匀扰动（半窗），缓解重试风暴。
 type BackoffPolicy struct {
 	// MaxAttempts 最大尝试次数（含首次）。<=0 按默认 3 次。
 	MaxAttempts int
@@ -21,28 +22,23 @@ type BackoffPolicy struct {
 	InitialDelay time.Duration
 	// MaxDelay 单次 step 的上限。<=0 按 30s。
 	MaxDelay time.Duration
-	// Multiplier 指数系数。<=1 按 2.0。
-	Multiplier float64
-	// Jitter 是否在每个 step 注入随机扰动。默认 true（零值为 false
-	// 但 withDefaults 会翻成 true，调用方显式关闭需走 NoJitter=true）。
+	// NoJitter 关闭随机抖动（零值 = 开启抖动）。
 	NoJitter bool
 }
 
 // 默认值供 filepull / report 两类重试使用：
-//   - filepull：3 次、0.2s/0.4s/0.8s
+//   - filepoll：3 次、0.2s/0.4s/0.8s
 //   - report： 5 次、0.5s/1s/2s/4s/8s（cap 30s）
 var (
 	defaultFilepullBackoff = BackoffPolicy{
 		MaxAttempts:  3,
 		InitialDelay: 200 * time.Millisecond,
 		MaxDelay:     2 * time.Second,
-		Multiplier:   2.0,
 	}
 	defaultReportBackoff = BackoffPolicy{
 		MaxAttempts:  5,
 		InitialDelay: 500 * time.Millisecond,
 		MaxDelay:     30 * time.Second,
-		Multiplier:   2.0,
 	}
 )
 
@@ -57,10 +53,28 @@ func (p BackoffPolicy) withDefaults() BackoffPolicy {
 	if p.MaxDelay <= 0 {
 		p.MaxDelay = 30 * time.Second
 	}
-	if p.Multiplier <= 1.0 {
-		p.Multiplier = 2.0
-	}
 	return p
+}
+
+// retryConfig 把 BackoffPolicy 映射为 oekit/concurrency/retry 的配置。
+//
+// 半窗抖动 [d/2, d) 的等价映射：retry 的 JitterRatio 是单边向上
+// [d, d*(1+ratio))，故把基数与上限都折半并取 ratio=1：
+// 实际等待 = [d/2, d) 且封顶仍为 MaxDelay。
+func (p BackoffPolicy) retryConfig() retry.Config {
+	cfg := retry.Config{
+		Attempts:    p.MaxAttempts,
+		Delay:       p.InitialDelay,
+		MaxDelay:    p.MaxDelay,
+		Exponential: true,
+		Retryable:   func(err error) bool { return !IsNonRetryable(err) },
+	}
+	if !p.NoJitter {
+		cfg.Delay = p.InitialDelay / 2
+		cfg.MaxDelay = p.MaxDelay / 2
+		cfg.JitterRatio = 1.0
+	}
+	return cfg
 }
 
 // retryableFunc 是可重试操作的签名。返回 nil 视为成功；返回 error
@@ -99,72 +113,16 @@ func IsNonRetryable(err error) bool {
 // ctx 取消 / deadline 到期会抢占 sleep 并立刻返回 ctx.Err()。
 // op 返回 NonRetryable 包装的 error 会跳过剩余重试。
 //
-// 注意：本函数不做并发 fan-out，只做同一 goroutine 上的串行重试。
-var retrySleepFunc = time.Sleep // 测试钩子，覆盖即可加速
-
+// 重试循环/退避/抖动统一委托 oekit/concurrency/retry.Do，仅保留
+// BackoffPolicy 的字段形状以兼容既有调用点。
 func retryWithBackoff(ctx context.Context, p BackoffPolicy, op retryableFunc) error {
 	if op == nil {
 		return errors.New("retryWithBackoff: nil op")
 	}
-	pp := p.withDefaults()
-	var lastErr error
-	delay := pp.InitialDelay
-	for attempt := 1; attempt <= pp.MaxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				return lastErr
-			}
-			return err
-		}
-		err := op(ctx, attempt)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if IsNonRetryable(err) {
-			return err
-		}
-		if attempt == pp.MaxAttempts {
-			break
-		}
-
-		// sleep 可被 ctx 打断；超时信息优先于重试 sleep。
-		d := delay
-		if !pp.NoJitter {
-			d = jittered(d)
-		}
-		timer := time.NewTimer(d)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-
-		delay = nextDelay(delay, pp)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return lastErr
-}
-
-// nextDelay 按 multiplier 递增，cap 到 MaxDelay。
-func nextDelay(prev time.Duration, p BackoffPolicy) time.Duration {
-	next := time.Duration(float64(prev) * p.Multiplier)
-	if next > p.MaxDelay {
-		return p.MaxDelay
-	}
-	return next
-}
-
-// jittered 在 [d/2, d) 内均匀扰动。选 half-window 而非 full 避免相邻
-// attempt 太贴近导致"同步雪崩"。
-func jittered(d time.Duration) time.Duration {
-	if d <= 0 {
-		return 0
-	}
-	// half 作为基线（最小 sleep），再加 0..half 的随机偏移，总区间
-	// 覆盖 [d/2, d)。
-	half := d / 2
-	//nolint:gosec // 退避抖动不需要密码学随机。
-	off := time.Duration(rand.Int63n(int64(half) + 1))
-	return half + off
+	return retry.Do(ctx, p.withDefaults().retryConfig(), func(attempt int) error {
+		return op(ctx, attempt)
+	})
 }

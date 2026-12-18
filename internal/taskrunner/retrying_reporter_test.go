@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // flakyReporter 在前 n 次调用时返回 transientErr，之后返回 nil。
@@ -34,10 +33,6 @@ func (a *alwaysFail) ReportTaskStatus(context.Context, string, uint64, Report) e
 
 // TestRetryingReporter_EventualSuccess 前 2 次失败、第 3 次成功 → nil。
 func TestRetryingReporter_EventualSuccess(t *testing.T) {
-	orig := retrySleepFunc
-	retrySleepFunc = func(time.Duration) {}
-	defer func() { retrySleepFunc = orig }()
-
 	fr := &flakyReporter{failFirst: 2, transientErr: errors.New("transient")}
 	rr := &RetryingReporter{
 		Inner:  fr,
@@ -56,10 +51,6 @@ func TestRetryingReporter_EventualSuccess(t *testing.T) {
 // TestRetryingReporter_SpoolOnExhaustion 重试全失败且配了 spool →
 // 落盘成功后返回 nil。
 func TestRetryingReporter_SpoolOnExhaustion(t *testing.T) {
-	orig := retrySleepFunc
-	retrySleepFunc = func(time.Duration) {}
-	defer func() { retrySleepFunc = orig }()
-
 	af := &alwaysFail{}
 	spool, err := NewReportSpool(t.TempDir(), nil)
 	if err != nil {
@@ -88,10 +79,6 @@ func TestRetryingReporter_SpoolOnExhaustion(t *testing.T) {
 
 // TestRetryingReporter_NoSpoolReturnsError 没配 spool 时重试耗尽 → error。
 func TestRetryingReporter_NoSpoolReturnsError(t *testing.T) {
-	orig := retrySleepFunc
-	retrySleepFunc = func(time.Duration) {}
-	defer func() { retrySleepFunc = orig }()
-
 	rr := &RetryingReporter{
 		Inner:  &alwaysFail{},
 		Policy: BackoffPolicy{MaxAttempts: 2, InitialDelay: 1, NoJitter: true},

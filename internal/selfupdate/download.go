@@ -2,10 +2,9 @@ package selfupdate
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/oekit/pkg/encoding"
 	"io"
 	"net/http"
 	"os"
@@ -144,11 +143,11 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	_, digest, err := encoding.Sha256Tee(f, io.Discard)
+	if err != nil {
 		return "", fmt.Errorf("hash %s: %w", path, err)
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return digest, nil
 }
 
 // ErrNoSpaceLeft 是磁盘空间不足的哨兵错误（便于上层分类）。

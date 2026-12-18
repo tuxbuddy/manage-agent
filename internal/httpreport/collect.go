@@ -1,10 +1,9 @@
 package httpreport
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/oekit/pkg/encoding"
 	"net"
 	"os"
 	"runtime"
@@ -50,8 +49,7 @@ func CollectIdentity(agentVersion string) (Identity, error) {
 
 // stableHostID 在缺少 machine-id 时派生稳定的节点标识。
 func stableHostID(hostname, mac string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(hostname) + "|" + strings.ToLower(strings.TrimSpace(mac))))
-	return hex.EncodeToString(sum[:16])
+	return encoding.Sha256Hex([]byte(strings.TrimSpace(hostname) + "|" + strings.ToLower(strings.TrimSpace(mac))))[:32]
 }
 
 // parseOSRelease 解析 /etc/os-release，返回展示名、family 与版本号。

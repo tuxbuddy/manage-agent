@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/stringx"
 
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -141,8 +142,8 @@ func (b *limitedBuffer) String() string {
 }
 
 func truncateOutput(value string, limit int) string {
-	if len(value) <= limit {
-		return value
+	if out, truncated := stringx.TruncBytes(value, limit); truncated {
+		return out + "\n...[truncated]"
 	}
-	return value[:limit] + "\n...[truncated]"
+	return value
 }

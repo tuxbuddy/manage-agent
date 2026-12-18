@@ -2,14 +2,13 @@ package selfupdate
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/oekit/pkg/encoding"
 	"os"
 	"strings"
 	"sync"
@@ -23,8 +22,7 @@ func KeyIDFor(pub ed25519.PublicKey) string {
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(der)
-	return hex.EncodeToString(sum[:])[:16]
+	return encoding.Sha256Hex(der)[:16]
 }
 
 // Keyring 是受信任的签名公钥集合。

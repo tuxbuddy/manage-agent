@@ -11,11 +11,6 @@ import (
 // TestRetry_SuccessOnSecondAttempt 首次失败 + 第二次成功时应返回 nil，
 // 并且 attempt 计数正确（从 1 开始）。
 func TestRetry_SuccessOnSecondAttempt(t *testing.T) {
-	// 关掉 sleep 加速测试。
-	orig := retrySleepFunc
-	retrySleepFunc = func(time.Duration) {}
-	defer func() { retrySleepFunc = orig }()
-
 	var seen []int
 	err := retryWithBackoff(context.Background(),
 		BackoffPolicy{MaxAttempts: 3, InitialDelay: 1, MaxDelay: 1, NoJitter: true},
@@ -37,10 +32,6 @@ func TestRetry_SuccessOnSecondAttempt(t *testing.T) {
 // TestRetry_AllAttemptsFail_ReturnsLastErr 所有重试耗尽应返回最后一次
 // 的 error；attempt 计数=MaxAttempts。
 func TestRetry_AllAttemptsFail_ReturnsLastErr(t *testing.T) {
-	orig := retrySleepFunc
-	retrySleepFunc = func(time.Duration) {}
-	defer func() { retrySleepFunc = orig }()
-
 	var count int
 	lastErr := errors.New("boom3")
 	err := retryWithBackoff(context.Background(),
@@ -102,28 +93,6 @@ func TestRetry_ContextCancelInterruptsSleep(t *testing.T) {
 	}
 	if count > 2 {
 		t.Fatalf("count = %d, want <=2 (sleep should be interrupted)", count)
-	}
-}
-
-// TestBackoff_NextDelayCappedAtMax 验证 nextDelay 按 multiplier 增长并
-// cap 到 MaxDelay。
-func TestBackoff_NextDelayCappedAtMax(t *testing.T) {
-	p := BackoffPolicy{MaxDelay: 2 * time.Second, Multiplier: 3.0}
-	d := 800 * time.Millisecond
-	d = nextDelay(d, p) // 2.4s → cap 到 2s
-	if d != 2*time.Second {
-		t.Fatalf("got %v, want 2s (cap)", d)
-	}
-}
-
-// TestBackoff_JitterWithinHalfWindow jitter 结果应落在 [d/2, d] 区间内。
-func TestBackoff_JitterWithinHalfWindow(t *testing.T) {
-	const d = time.Second
-	for i := 0; i < 128; i++ {
-		j := jittered(d)
-		if j < d/2 || j > d {
-			t.Fatalf("jittered(%v) = %v, out of [d/2, d]", d, j)
-		}
 	}
 }
 

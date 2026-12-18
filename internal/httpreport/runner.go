@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/timex"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
@@ -49,8 +49,8 @@ func jitterInterval(d time.Duration) time.Duration {
 	if d <= 0 {
 		return d
 	}
-	factor := 0.85 + 0.30*rand.Float64()
-	return time.Duration(float64(d) * factor)
+	// ±15% 抖动 = [0.85d, 1.15d)：基线 0.85d 加 [0, 0.30d) 的饱和抖动。
+	return timex.AddJitter(d*85/100, int64(d*30/100))
 }
 
 // identityGuard 并发安全地暴露当前 agent id：重注册发生在心跳/仓库循环里，

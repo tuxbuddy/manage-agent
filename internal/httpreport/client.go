@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oekit/pkg/stringx"
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
@@ -516,8 +517,6 @@ func (c *Client) call(ctx context.Context, method, path string, body any, header
 }
 
 func truncate(value string, max int) string {
-	if len(value) <= max {
-		return value
-	}
-	return value[:max]
+	out, _ := stringx.TruncBytes(value, max)
+	return out
 }

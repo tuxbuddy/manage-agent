@@ -1,8 +1,6 @@
 package upgrade
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/encoding"
 
 	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
@@ -273,11 +272,11 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	_, digest, err := encoding.Sha256Tee(f, io.Discard)
+	if err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return digest, nil
 }
 
 // rollbackNow 用回滚点恢复当前二进制。恢复后核对摘要，确保节点

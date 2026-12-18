@@ -2,8 +2,6 @@ package selfupdate
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oekit/pkg/encoding"
 	"github.com/tuxbuddy/manage-agent/internal/protect"
 )
 
@@ -57,9 +56,8 @@ func NewEvent(e Event) Event {
 
 // EventID 计算事件 id。
 func EventID(e Event) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s", e.ToVersion, e.SHA256, e.Event, e.TS.UTC().Format(time.RFC3339Nano))
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	return encoding.Sha256Hex(fmt.Appendf(nil, "%s|%s|%s|%s",
+		e.ToVersion, e.SHA256, e.Event, e.TS.UTC().Format(time.RFC3339Nano)))[:16]
 }
 
 // Journal 是本地事件流水（JSONL）。
