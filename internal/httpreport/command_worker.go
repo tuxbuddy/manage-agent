@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/oekit/concurrency/retry"
+
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
@@ -220,8 +222,11 @@ func (w *commandWorker) deliver(ctx context.Context, task CommandTask, report Co
 
 // sendReport 单次结果回传，失败按指数退避重试 reportAttempts 次。
 func (w *commandWorker) sendReport(ctx context.Context, actionID uint64, report CommandReport) error {
-	delay := time.Second
-	for attempt := 1; attempt <= reportAttempts; attempt++ {
+	err := retry.Do(ctx, retry.Config{
+		Attempts:    reportAttempts,
+		Delay:       time.Second,
+		Exponential: true,
+	}, func(attempt int) error {
 		reportCtx, cancel := context.WithTimeout(context.Background(), reportTimeout)
 		err := w.client.ReportCommandTask(reportCtx, w.agentID(), actionID, report)
 		cancel()
@@ -232,15 +237,13 @@ func (w *commandWorker) sendReport(ctx context.Context, actionID uint64, report 
 			"action_id", actionID,
 			"attempt", attempt,
 			logx.ErrKey, err)
-		if attempt == reportAttempts {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
-		}
-		delay *= 2
+		return err
+	})
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return fmt.Errorf("report attempts exhausted for action %d", actionID)
 }

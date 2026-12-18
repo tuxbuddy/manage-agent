@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oekit/pkg/httpjson"
+
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/timex"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
@@ -337,27 +339,25 @@ func (l *Loop) cachedManifest() (*Manifest, error) {
 
 // httpGet 发起一次 GET 请求并读取响应体。
 func (l *Loop) httpGet(ctx context.Context, rawURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	resp, err := httpjson.DoRaw(ctx, l.client, httpjson.Request{
+		Method: http.MethodGet,
+		URL:    rawURL,
+		Header: func(h http.Header) {
+			if l.cfg.AuthToken != "" {
+				h.Set("X-Agent-Token", l.cfg.AuthToken)
+			}
+		},
+	}, 8<<20)
 	if err != nil {
 		return nil, err
 	}
-	if l.cfg.AuthToken != "" {
-		req.Header.Set("X-Agent-Token", l.cfg.AuthToken)
-	}
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: unexpected status %d", rawURL, resp.StatusCode)
 	}
-	var buf []byte
-	buf, err = readAllLimited(resp.Body, 8<<20)
-	if err != nil {
-		return nil, err
+	if resp.Truncated {
+		return nil, fmt.Errorf("response exceeds %d bytes", 8<<20)
 	}
-	return buf, nil
+	return resp.Body, nil
 }
 
 // readAllLimited 读取响应体，超过上限即失败（清单不该有几 MB）。

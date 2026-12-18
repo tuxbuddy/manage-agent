@@ -8,8 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"github.com/oekit/pkg/procx"
 )
 
 // defaultExecTimeout 是 RunArtifactAction.TimeoutS <= 0 时的回退值。
@@ -93,46 +94,30 @@ func runShell(ctx context.Context, workDir, argsB64 string, timeout time.Duratio
 	if argsB64 != "" {
 		cmdArgs = append(cmdArgs, argsB64)
 	}
-	cmd := exec.Command(scriptInterpreter(), cmdArgs...)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := procx.Command(runCtx, scriptInterpreter(), cmdArgs...)
 	cmd.Dir = workDir
 	// stdout/stderr 合并到同一 buffer；run.sh 内部的诊断也能被抓到。
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	// 给 cmd 一个独立的 process group，便于超时时一次性 kill 整棵进程树。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	res := &execResult{StartedAt: nowUnix()}
-	if err := cmd.Start(); err != nil {
-		// 启动失败（二进制不存在、权限不足、资源耗尽等）；按 spec
-		// 归入 E_EXEC_NONZERO，exit_code 仍填 127。
-		res.ExitCode = 127
-		res.Output = []byte("exec start failed: " + err.Error())
-		res.EndedAt = nowUnix()
-		return res, nil
-	}
-
-	// 用两个通道合并三种终止路径：正常结束 / timeout / ctx 取消。
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case err := <-done:
-		res.ExitCode = int32(extractExitCode(cmd, err))
-	case <-timer.C:
-		res.TimedOut = true
-		killProcessGroup(cmd)
-		waitWithGrace(done, &res.ExitCode)
-	case <-ctx.Done():
-		res.Canceled = true
-		killProcessGroup(cmd)
-		waitWithGrace(done, &res.ExitCode)
-	}
-	res.EndedAt = nowUnix()
+	err := cmd.Run()
 	res.Output = buf.Bytes()
+	res.EndedAt = nowUnix()
+	switch {
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		// timeout 抵达：procx 已向进程组发 TERM，宽限后 KILL。
+		res.TimedOut = true
+		res.ExitCode = -1
+	case ctx.Err() != nil:
+		res.Canceled = true
+		res.ExitCode = -1
+	default:
+		res.ExitCode = int32(extractExitCode(cmd, err))
+	}
 	return res, nil
 }
 
@@ -140,7 +125,7 @@ func runShell(ctx context.Context, workDir, argsB64 string, timeout time.Duratio
 // 时 err==nil 且 cmd.ProcessState.ExitCode() 有效；非零退出时 err 是
 // *exec.ExitError，依然可取 ExitCode；其他 err（IO 错等）退回 -1。
 func extractExitCode(cmd *exec.Cmd, err error) int {
-	if err == nil {
+	if err == nil && cmd.ProcessState != nil {
 		return cmd.ProcessState.ExitCode()
 	}
 	var exitErr *exec.ExitError
@@ -148,36 +133,4 @@ func extractExitCode(cmd *exec.Cmd, err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
-}
-
-// killProcessGroup 向 cmd 的进程组发 SIGTERM；若在 sigTermGrace 内仍未
-// 自行退出则补一枪 SIGKILL。调用方应在调用后再从 done 通道读一次 Wait
-// 以避免泄漏。
-func killProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	// 使用 -pid 语义：面向整个进程组。Setpgid=true 时 pgid == pid。
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	// 异步 5s 后补 SIGKILL；如果进程已退出这次 Kill 会直接返回 ESRCH，
-	// 忽略即可。
-	time.AfterFunc(sigTermGrace, func() {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	})
-}
-
-// waitWithGrace 从 done 通道读出 cmd.Wait() 的结果，最多等待 2*sigTermGrace。
-// 用于超时/取消路径：即便 SIGKILL 也可能因 defunct 卡住短暂时间。
-func waitWithGrace(done <-chan error, exitCode *int32) {
-	select {
-	case err := <-done:
-		if err != nil {
-			*exitCode = -1
-		} else {
-			*exitCode = 0
-		}
-	case <-time.After(2 * sigTermGrace):
-		*exitCode = -1 // wait 自身超时；标成 -1 提示上层
-	}
 }

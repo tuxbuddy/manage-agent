@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oekit/pkg/httpjson"
+
 	"github.com/oekit/pkg/stringx"
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
@@ -307,31 +309,27 @@ func (c *Client) RelayCertificate(ctx context.Context, agentID, certID uint64) (
 // FetchCRL 拉取公开的 agent CA CRL（/api/v1/agent-ca/crl，返回原始 PEM 而非
 // JSON envelope；中继证书与 agent 客户端证书共用同一 CA/CRL）。
 func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/agent-ca/crl", nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.agentTokenValue() != "" {
-		req.Header.Set("X-Agent-Token", c.agentTokenValue())
-	}
-	resp, err := c.http.Do(req)
+	resp, err := httpjson.DoRaw(ctx, c.http, httpjson.Request{
+		Method: http.MethodGet,
+		URL:    c.baseURL + "/api/v1/agent-ca/crl",
+		Header: func(h http.Header) {
+			if c.agentTokenValue() != "" {
+				h.Set("X-Agent-Token", c.agentTokenValue())
+			}
+		},
+	}, 1<<20)
 	if err != nil {
 		c.recordReach(false)
 		return nil, err
 	}
 	c.recordReach(true)
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
+		return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(resp.Body), 200))
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	if len(bytes.TrimSpace(resp.Body)) == 0 {
 		return nil, errors.New("fetch CRL: empty response")
 	}
-	return raw, nil
+	return resp.Body, nil
 }
 
 // Heartbeat 刷新节点心跳。
@@ -409,36 +407,33 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 	defer func() {
 		metrics.ObserveCP(metrics.CPOp(http.MethodPost, path), time.Since(started), err)
 	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	if c.agentTokenValue() != "" {
-		req.Header.Set("X-Agent-Token", c.agentTokenValue())
-	}
-	resp, err := c.http.Do(req)
+	resp, err := httpjson.DoRaw(ctx, c.http, httpjson.Request{
+		Method: http.MethodPost,
+		URL:    c.baseURL + path,
+		Body:   data,
+		Header: func(h http.Header) {
+			h.Set("Content-Type", "application/octet-stream")
+			if c.agentTokenValue() != "" {
+				h.Set("X-Agent-Token", c.agentTokenValue())
+			}
+		},
+	}, 1<<20)
 	if err != nil {
 		c.recordReach(false)
 		return err
 	}
 	c.recordReach(true)
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
 	var env envelope
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &env); err != nil {
+	if len(resp.Body) > 0 {
+		if err := json.Unmarshal(resp.Body, &env); err != nil {
 			return fmt.Errorf("upload plugin data: unexpected response (HTTP %d): %s",
-				resp.StatusCode, truncate(string(raw), 200))
+				resp.StatusCode, truncate(string(resp.Body), 200))
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
 		message := env.Message
 		if message == "" {
-			message = resp.Status
+			message = fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		return fmt.Errorf("upload plugin data: %s", message)
 	}

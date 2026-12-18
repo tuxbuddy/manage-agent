@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/oekit/concurrency/retry"
+
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
@@ -96,18 +98,13 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 func reportWithRetry(ctx context.Context, client *Client, agentID, targetID uint64,
 	report OpsReport,
 ) error {
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err = client.ReportOps(ctx, agentID, targetID, report); err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * time.Second):
-		}
-	}
-	return err
+	return retry.Do(ctx, retry.Config{
+		Attempts: 3,
+		Delay:    time.Second,
+		Linear:   true,
+	}, func(int) error {
+		return client.ReportOps(ctx, agentID, targetID, report)
+	})
 }
 
 // deliverOpsReport 把一条运维结果投递给控制面（issue #3）。
@@ -287,33 +284,33 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 		// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
 		mergeSDKRegistrations(inventory.Plugins, pluginServer)
 		// 清单上报此前无任何重试，单次网络抖动就丢掉整轮采集（重跑 rpm -qa 成本高）。
-		var err error
-		for attempt := 0; attempt < 3; attempt++ {
-			if err = client.UploadInventory(ctx, id, inventory); err == nil {
+		err := retry.Do(ctx, retry.Config{
+			Attempts: 3,
+			Delay:    time.Second,
+			Linear:   true,
+		}, func(attempt int) error {
+			err := client.UploadInventory(ctx, id, inventory)
+			if err == nil {
 				metrics.InventoryUploadsTotal.WithLabelValues("success").Inc()
 				metrics.InventoryLastSuccess.SetToCurrentTime()
 				metrics.InventoryDuration.Observe(time.Since(started).Seconds())
 				if ctx.Err() == nil {
 					log.Info("inventory uploaded", "packages", len(inventory.Packages))
 				}
-				return
+				return nil
 			}
 			metrics.InventoryUploadsTotal.WithLabelValues("error").Inc()
-			if ctx.Err() != nil {
-				return
+			if ctx.Err() == nil {
+				log.Warn("upload inventory failed",
+					"attempt", attempt, logx.ErrKey, err)
 			}
-			log.Warn("upload inventory failed",
-				"attempt", attempt+1, logx.ErrKey, err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Duration(attempt+1) * time.Second):
-			}
+			return err
+		})
+		if err == nil || ctx.Err() != nil {
+			return
 		}
 		metrics.InventoryDuration.Observe(time.Since(started).Seconds())
-		if ctx.Err() == nil {
-			log.Warn("inventory upload dropped after retries", logx.ErrKey, err)
-		}
+		log.Warn("inventory upload dropped after retries", logx.ErrKey, err)
 	}
 	go collector()
 	ticker := time.NewTicker(jitterInterval(interval))
