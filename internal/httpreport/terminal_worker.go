@@ -19,11 +19,16 @@ package httpreport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
+	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,7 +46,68 @@ const (
 	// terminalPollFailLogEvery 控制面不可达时每 N 次失败打一条 Warn
 	//（缺省 300ms 一轮 → 约 6s 一条，避免断链期间刷屏）。
 	terminalPollFailLogEvery = 20
+
+	// terminalLongPollWait 长轮询让服务端 hold 的时长（wait_ms 参数，#115）。
+	terminalLongPollWait = 20 * time.Second
+	// terminalRateLimitRPS 终端通道客户端限速（≤6 rps，#115）：给同节点
+	// 心跳/指标上报留出 per-agent 10 rps 接入限流的额度。
+	terminalRateLimitRPS = 6
+	// terminalRateLimitBurst 令牌桶突发容量。
+	terminalRateLimitBurst = 6
+	// terminalBackoffInit / terminalBackoffMax 收到 429 后的指数退避起点与上限。
+	terminalBackoffInit = 500 * time.Millisecond
+	terminalBackoffMax  = 30 * time.Second
 )
+
+// terminalRateLimiter 终端通道共享的队列式令牌桶（#115）：超过速率时调用方
+// 排队等待而不是丢弃，为同节点心跳/指标留出接入限流额度。worker 的全部
+// 终端请求都在单个 loop goroutine 上顺序经过这里，排队深度天然有界。
+type terminalRateLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	max    float64
+	rate   float64 // tokens / second
+	last   time.Time
+}
+
+func newTerminalRateLimiter(ratePerSec float64, burst int) *terminalRateLimiter {
+	if ratePerSec <= 0 || burst <= 0 {
+		return nil
+	}
+	return &terminalRateLimiter{
+		tokens: float64(burst),
+		max:    float64(burst),
+		rate:   ratePerSec,
+		last:   time.Now(),
+	}
+}
+
+// wait 阻塞直到拿到一个令牌；ctx 取消时返回 ctx.Err()。
+func (l *terminalRateLimiter) wait(ctx context.Context) error {
+	for {
+		l.mu.Lock()
+		now := time.Now()
+		l.tokens += now.Sub(l.last).Seconds() * l.rate
+		if l.tokens > l.max {
+			l.tokens = l.max
+		}
+		l.last = now
+		if l.tokens >= 1 {
+			l.tokens--
+			l.mu.Unlock()
+			return nil
+		}
+		wait := time.Duration((1 - l.tokens) / l.rate * float64(time.Second))
+		l.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 // truncationMarker 截断标记（控制台直接可见，禁止静默丢输出，#114）。
 func truncationMarker(dropped int) string {
@@ -186,6 +252,25 @@ type terminalWorker struct {
 	agentID  func() uint64
 	interval time.Duration
 	log      logx.Logger
+	// idleInterval 是空闲轮询周期（#115）：上一轮 tick 没有活跃会话时使用；
+	// 0 = 关闭自适应，始终按 interval 轮询（与历史行为一致）。
+	idleInterval time.Duration
+	// longPoll 为 true 时 terminal-work 带 wait_ms 长轮询（#115）；服务端
+	// 未支持时忽略参数立即返回，自动退化为自适应短轮询。
+	longPoll     bool
+	longPollWait time.Duration
+	// limiter 是全部终端请求共享的客户端限速器（≤6 rps，队列不丢弃）。
+	limiter *terminalRateLimiter
+	// backoff 是收到 429 后的指数退避时长（纳秒；带抖动叠加到下一轮等待上），
+	// 一次成功请求即清零。loop goroutine 写、测试/诊断读，用原子量避免竞争。
+	backoff atomic.Int64
+	// lastSessions 记录上一轮 tick 看到的活跃会话数，决定下一轮用快/空闲
+	// 间隔（仅在 loop goroutine 上读写）。
+	lastSessions int
+	// lastPollElapsed 是上一轮 terminal-work 请求的耗时，用于识别长轮询
+	// 是否真的被服务端 hold（退化时按短轮询节奏）。
+	lastPollElapsed time.Duration
+
 	// mu 保护 shells / failedStarts / pollFails 的并发访问：tick/stopAll 在
 	// loop goroutine 上写，runningShells() 供测试/诊断线程安全读取。
 	mu           sync.Mutex
@@ -197,9 +282,19 @@ type terminalWorker struct {
 func newTerminalWorker(client *Client, agentID func() uint64, interval time.Duration, log logx.Logger) *terminalWorker {
 	return &terminalWorker{
 		client: client, agentID: agentID, interval: interval, log: log,
+		longPollWait: terminalLongPollWait,
+		limiter:      newTerminalRateLimiter(terminalRateLimitRPS, terminalRateLimitBurst),
 		shells:       map[uint64]*terminalShell{},
 		failedStarts: map[uint64]bool{},
 	}
+}
+
+// setPollOptions 配置自适应空闲间隔与长轮询（#115），须在 loop 启动前调用。
+// idleInterval <= 0 表示关闭自适应（始终快间隔）。
+func (w *terminalWorker) setPollOptions(idleInterval time.Duration, longPoll bool) {
+	w.idleInterval = idleInterval
+	w.longPoll = longPoll
+	w.longPollWait = terminalLongPollWait
 }
 
 // runningShells 返回当前存活会话 shell 数（线程安全，测试/诊断用）。
@@ -209,18 +304,84 @@ func (w *terminalWorker) runningShells() int {
 	return len(w.shells)
 }
 
+// nextDelay 计算下一轮 tick 前的等待（#115）：
+//   - 基线按「上一轮活跃会话数」在快/空闲间隔之间自适应切换（idleInterval=0
+//     时始终快间隔）；
+//   - 长轮询被服务端真实 hold（耗时接近 wait_ms）时立即续接下一轮；
+//   - 每个 tick 重新随机 ±15% 抖动（与其余循环同口径，避免同相轮询）；
+//   - 429 退避（指数 + 抖动）叠加在基线上。
+func (w *terminalWorker) nextDelay() time.Duration {
+	const jitterFloor = minTerminalPollInterval
+	if w.longPoll && w.lastPollElapsed >= w.longPollWait*3/4 {
+		// 服务端确实 hold 满窗口：空闲请求量已归零，立即续接。
+		return jitterFloor
+	}
+	base := w.interval
+	if w.idleInterval > 0 && w.lastSessions == 0 {
+		base = w.idleInterval
+	}
+	if base < jitterFloor {
+		base = jitterFloor
+	}
+	delay := jitterInterval(base)
+	if backoff := w.backoff.Load(); backoff > 0 {
+		delay += time.Duration(rand.Int63n(backoff + 1))
+	}
+	return delay
+}
+
 func (w *terminalWorker) loop(ctx context.Context) {
-	ticker := time.NewTicker(w.interval)
-	defer ticker.Stop()
 	defer w.stopAll()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		w.tick(ctx)
+		timer := time.NewTimer(w.nextDelay())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			w.tick(ctx)
+		case <-timer.C:
 		}
 	}
+}
+
+// acquire 令牌桶放行（队列不丢弃）；ctx 取消时返回错误。
+func (w *terminalWorker) acquire(ctx context.Context) error {
+	if w.limiter == nil {
+		return nil
+	}
+	return w.limiter.wait(ctx)
+}
+
+// isRateLimited 识别控制面 429：优先读 call 返回的结构化状态码
+// （httpStatusError），兜底匹配错误文本（服务端 envelope message 里也可能
+// 携带状态文本）。
+func isRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.status == http.StatusTooManyRequests
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "429") || strings.Contains(msg, "Too Many Requests")
+}
+
+// markRateLimited 收到 429：指数退避（首次 500ms，×2，上限 30s）。
+func (w *terminalWorker) markRateLimited() {
+	cur := w.backoff.Load()
+	if cur <= 0 {
+		w.backoff.Store(int64(terminalBackoffInit))
+		return
+	}
+	next := time.Duration(cur) * 2
+	if next > terminalBackoffMax {
+		next = terminalBackoffMax
+	}
+	w.backoff.Store(int64(next))
 }
 
 func (w *terminalWorker) stopAll() {
@@ -239,8 +400,20 @@ func (w *terminalWorker) tick(ctx context.Context) {
 	if agentID == 0 {
 		return
 	}
-	work, err := w.client.TerminalWork(ctx, agentID, terminalWorkLimit)
+	waitMs := 0
+	if w.longPoll {
+		waitMs = int(w.longPollWait / time.Millisecond)
+	}
+	if err := w.acquire(ctx); err != nil {
+		return
+	}
+	pollStart := time.Now()
+	work, err := w.client.TerminalWork(ctx, agentID, terminalWorkLimit, waitMs)
+	w.lastPollElapsed = time.Since(pollStart)
 	if err != nil {
+		if isRateLimited(err) {
+			w.markRateLimited()
+		}
 		// 控制面不可达时不要每轮刷屏：首条 + 每 N 条各打一条（#113）。
 		w.mu.Lock()
 		w.pollFails++
@@ -251,6 +424,8 @@ func (w *terminalWorker) tick(ctx context.Context) {
 		}
 		return
 	}
+	w.backoff.Store(0)
+	w.lastSessions = len(work.Sessions)
 	w.mu.Lock()
 	w.pollFails = 0
 	active := make(map[uint64]bool, len(work.Sessions))
@@ -349,9 +524,16 @@ func (w *terminalWorker) tick(ctx context.Context) {
 		report := TerminalOutputReport{
 			SessionID: sh.id, Data: data, Exited: sh.exited, ExitCode: sh.exitCode,
 		}
+		if acqErr := w.acquire(ctx); acqErr != nil {
+			sh.pendingReport = data
+			continue
+		}
 		if err := w.client.ReportTerminalOutput(ctx, agentID, report); err != nil {
 			// 上报失败：数据保留待重试（#114），不再丢弃。
 			sh.pendingReport = data
+			if isRateLimited(err) {
+				w.markRateLimited()
+			}
 			w.log.Warn("terminal output report failed", "session_id", sh.id, logx.ErrKey, err)
 			continue
 		}

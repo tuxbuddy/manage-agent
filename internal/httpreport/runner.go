@@ -360,12 +360,20 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			termInterval = minTerminalPollInterval
 		}
 		termWorker := newTerminalWorker(client, ids.id, termInterval, log)
+		// 自适应空闲间隔与长轮询（#115）：空闲间隔缺省 2000ms，显式 0 关闭
+		// 自适应（行为与历史一致）；长轮询缺省关闭。
+		termWorker.setPollOptions(time.Duration(cfg.TerminalIdlePollIntervalMs)*time.Millisecond, cfg.TerminalLongPoll)
+		// enable_terminal 实际生效状态随心跳上报（terminal_enabled，#115）。
+		client.SetTerminalEnabled(true)
 		loops.Add(1)
 		go func() {
 			defer loops.Done()
 			termWorker.loop(runCtx)
 		}()
-		log.Info("remote terminal enabled", "poll_interval", termInterval)
+		log.Info("remote terminal enabled",
+			"poll_interval", termInterval,
+			"idle_poll_interval", time.Duration(cfg.TerminalIdlePollIntervalMs)*time.Millisecond,
+			"long_poll", cfg.TerminalLongPoll)
 	}
 
 	// 仓库下发应用独立成环：ApplyRepository 会写文件并执行 shell 命令，

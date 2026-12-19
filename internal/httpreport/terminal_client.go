@@ -28,10 +28,17 @@ type TerminalOutputReport struct {
 }
 
 // TerminalWork 拉取本节点的活跃终端会话与未投递输入（输入领取即标记已投递）。
-func (c *Client) TerminalWork(ctx context.Context, agentID uint64, limit int) (*TerminalWork, error) {
+// waitMs > 0 时带 wait_ms 长轮询参数（#115），并改走超时更长的专用客户端；
+// 服务端未开启长轮询时会忽略该参数立即返回（行为退化为短轮询）。
+func (c *Client) TerminalWork(ctx context.Context, agentID uint64, limit, waitMs int) (*TerminalWork, error) {
 	path := fmt.Sprintf("/api/v1/agents/%d/terminal-work?limit=%d", agentID, limit)
+	cl := c.http
+	if waitMs > 0 {
+		path += fmt.Sprintf("&wait_ms=%d", waitMs)
+		cl = c.longPoll
+	}
 	var out TerminalWork
-	if err := c.call(ctx, http.MethodGet, path, nil, nil, &out); err != nil {
+	if err := c.callWithClient(cl, ctx, http.MethodGet, path, nil, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

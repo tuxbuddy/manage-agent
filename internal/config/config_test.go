@@ -96,6 +96,41 @@ func TestAgentDefaultConfig_FingerprintZero(t *testing.T) {
 	}
 }
 
+// TestAgentDefaultConfig_TerminalPoll 验证 #115 的终端轮询缺省：
+// 空闲轮询缺省 2000ms（空闲请求量降到 1/6.7）；长轮询缺省关闭；
+// 显式置 terminal_idle_poll_interval_ms: 0 关闭自适应（沿用快间隔）。
+func TestAgentDefaultConfig_TerminalPoll(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.ControlPlane.TerminalIdlePollIntervalMs != 2000 {
+		t.Errorf("default TerminalIdlePollIntervalMs = %d, want 2000",
+			cfg.ControlPlane.TerminalIdlePollIntervalMs)
+	}
+	if cfg.ControlPlane.TerminalLongPoll {
+		t.Error("default TerminalLongPoll = true, want false")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := `
+control_plane:
+  terminal_idle_poll_interval_ms: 0
+  terminal_long_poll: true
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.ControlPlane.TerminalIdlePollIntervalMs != 0 {
+		t.Errorf("TerminalIdlePollIntervalMs = %d, want 0 (adaptive off)",
+			loaded.ControlPlane.TerminalIdlePollIntervalMs)
+	}
+	if !loaded.ControlPlane.TerminalLongPoll {
+		t.Error("TerminalLongPoll = false, want true")
+	}
+}
+
 // TestAgentLoadConfig_Taskrunner 验证 YAML 中 `taskrunner.*` 字段能被
 // 正确反序列化到 Config.Taskrunner，main.go 据此装配 WorkDirCleaner。
 func TestAgentLoadConfig_Taskrunner(t *testing.T) {

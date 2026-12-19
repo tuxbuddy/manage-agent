@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oekit/pkg/httpjson"
@@ -28,6 +29,10 @@ import (
 
 const requestTimeout = 30 * time.Second
 
+// terminalLongPollTimeout 终端长轮询专用客户端超时（#115）：服务端 hold
+// wait_ms=20000，共享 30s 客户端超时太紧，长轮询单独放宽到 ~35s。
+const terminalLongPollTimeout = 35 * time.Second
+
 // Client 是 manage-service 的 HTTP 客户端。
 type Client struct {
 	baseURL string
@@ -37,10 +42,17 @@ type Client struct {
 	transfer  *http.Client
 	transport *switchingTransport
 
+	// longPoll 与 http 共享连接池/传输层，仅超时更长（#115 终端长轮询）。
+	longPoll *http.Client
+
 	// tokenMu 保护 agentToken：重注册会更新令牌，而心跳/指标/命令等
 	// goroutine 并发读它，直接读写 string 头是数据竞争。
 	tokenMu    sync.RWMutex
 	agentToken string
+
+	// terminalEnabled 是 enable_terminal 的实际生效状态（#115），随心跳
+	// 上报（terminal_enabled 字段，manage-service#96 消费）。
+	terminalEnabled atomic.Bool
 
 	// reach 是控制面可达性回调（#43 离线探测）。
 	reach reachability
@@ -83,9 +95,15 @@ func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
 		baseURL:    baseURL,
 		http:       &http.Client{Timeout: requestTimeout, Transport: transport},
 		transfer:   &http.Client{Transport: transport},
+		longPoll:   &http.Client{Timeout: terminalLongPollTimeout, Transport: transport},
 		transport:  transport,
 		agentToken: strings.TrimSpace(cfg.AgentToken),
 	}, nil
+}
+
+// SetTerminalEnabled 更新 enable_terminal 的实际生效状态（随心跳上报）。
+func (c *Client) SetTerminalEnabled(enabled bool) {
+	c.terminalEnabled.Store(enabled)
 }
 
 // switchingTransport 是稳定外壳 + 可原子替换的底层 *http.Transport。
@@ -346,7 +364,10 @@ func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
 // 服务端绑定（仅 agent_id/agent_version）向前兼容，控制面后续按需消费。
 func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion string) error {
 	path := fmt.Sprintf("/api/v1/agents/%d/heartbeat", agentID)
-	body := map[string]any{"agent_version": agentVersion}
+	body := map[string]any{
+		"agent_version":    agentVersion,
+		"terminal_enabled": c.terminalEnabled.Load(), // #115，manage-service#96 消费
+	}
 	for k, v := range heartbeat.Fields() {
 		body[k] = v
 	}
@@ -453,8 +474,29 @@ type envelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// httpStatusError 包装非 2xx/业务错误的响应，携带 HTTP 状态码供调用方
+// 细分处理（#115：终端通道按 429 做指数退避）。错误文本与历史格式一致，
+// isAuthError 等按字符串匹配的调用方不受影响。
+type httpStatusError struct {
+	status int
+	err    error
+}
+
+func (e *httpStatusError) Error() string { return e.err.Error() }
+
+// StatusCode 返回响应的 HTTP 状态码。
+func (e *httpStatusError) StatusCode() int { return e.status }
+
 func (c *Client) call(ctx context.Context, method, path string, body any, headers map[string]string,
 	out any,
+) (err error) {
+	return c.callWithClient(c.http, ctx, method, path, body, headers, out)
+}
+
+// callWithClient 是 call 的多客户端变体：终端长轮询走超时更长的专用客户端
+// （#115），其余参数与行为和 call 完全一致。
+func (c *Client) callWithClient(cl *http.Client, ctx context.Context, method, path string, body any,
+	headers map[string]string, out any,
 ) (err error) {
 	// 控制面通道的唯一公共出口：请求次数与耗时在这里单点观测，
 	// op 由 CPOp 归类为有界枚举（新增端点需在 CPOp 登记）。
@@ -483,7 +525,10 @@ func (c *Client) call(ctx context.Context, method, path string, body any, header
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
-	resp, err := c.http.Do(req)
+	if cl == nil {
+		cl = c.http
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		// 传输层失败 = 控制面不可达（#43 离线探测的失败侧信号）。
 		c.recordReach(false)
@@ -508,7 +553,8 @@ func (c *Client) call(ctx context.Context, method, path string, body any, header
 		if message == "" {
 			message = resp.Status
 		}
-		return fmt.Errorf("%s %s: %s", method, path, message)
+		return &httpStatusError{status: resp.StatusCode,
+			err: fmt.Errorf("%s %s: %s", method, path, message)}
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {

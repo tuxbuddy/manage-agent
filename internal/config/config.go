@@ -295,6 +295,15 @@ type ControlPlaneConfig struct {
 	EnableTerminal bool `yaml:"enable_terminal" json:"enable_terminal,omitempty"`
 	// TerminalPollIntervalMs 终端输入/输出轮询周期（毫秒）；缺省 300，最小 100。
 	TerminalPollIntervalMs int `yaml:"terminal_poll_interval_ms" json:"terminal_poll_interval_ms,omitempty"`
+	// TerminalIdlePollIntervalMs 上一轮没有活跃会话时的空闲轮询周期（毫秒），
+	// #115：固定 300ms 空闲轮询拖垮控制面接入面。缺省 2000（空闲请求量降到
+	// 1/6.7）；出现新会话立刻切回 terminal_poll_interval_ms。显式置 0 = 沿用
+	// terminal_poll_interval_ms（关闭自适应，行为与历史一致）。
+	TerminalIdlePollIntervalMs int `yaml:"terminal_idle_poll_interval_ms" json:"terminal_idle_poll_interval_ms,omitempty"`
+	// TerminalLongPoll 为 true 时 terminal-work 带 wait_ms=20000 长轮询（需
+	// 服务端 TERMINAL_LONG_POLL_ENABLED 同步打开，否则服务端忽略该参数、
+	// 行为退化为短轮询 + 自适应间隔）。缺省 false。
+	TerminalLongPoll bool `yaml:"terminal_long_poll" json:"terminal_long_poll,omitempty"`
 	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
 	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
@@ -533,8 +542,11 @@ func DefaultConfig() *Config {
 			CommandWorkers:         2,
 			CommandMaxOutputBytes:  256 << 10,
 			TerminalPollIntervalMs: 300,
-			OpsPollIntervalSec:     10,
-			OpsApplyRoot:           "/",
+			// 空闲轮询周期缺省 2000ms（#115 决策点 D1 采纳建议值）：空闲快轮询
+			// 没有业务价值，直接改默认值并把空闲请求量降到 1/6.7。
+			TerminalIdlePollIntervalMs: 2000,
+			OpsPollIntervalSec:         10,
+			OpsApplyRoot:               "/",
 			// 结果 Outbox 默认开启：结果先落盘再回传，断线/重启后补发。
 			Outbox:               OutboxConfig{Enable: true},
 			MetricsIntervalSec:   60,
