@@ -390,6 +390,10 @@ type ControlPlaneConfig struct {
 	InventoryIntervalSec int `yaml:"inventory_interval_sec" json:"inventory_interval_sec,omitempty"`
 	// ArtifactDir 物料下载临时目录；缺省 <data_dir>/artifacts。
 	ArtifactDir string `yaml:"artifact_dir" json:"artifact_dir,omitempty"`
+	// KeepArtifactWorkdir 为 true 时 run_artifact 工作目录执行后保留，
+	// 交给 WorkDirCleaner 按 TTL 回收（排障用）；缺省 false = 执行后立即
+	// 清理（#117：HTTP 模式工作目录此前从不清理，磁盘无界增长）。
+	KeepArtifactWorkdir bool `yaml:"keep_artifact_workdir" json:"keep_artifact_workdir,omitempty"`
 }
 
 // SelfUpdateConfig 配置独立自助升级通道（清单 schema: agent-release-manifest/v1）。

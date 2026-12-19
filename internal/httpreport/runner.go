@@ -27,6 +27,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
 	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 
 const (
@@ -218,6 +219,10 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	// 命令任务与心跳分离：执行长命令时不阻塞心跳；worker 数量有界。
 	// 控制面签发中继证书的 CRL 定时刷新（本机未启用控制面中继证书时零请求）。
 	go runRelayCRLRefreshLoop(runCtx, client, dataDir, log)
+	// 任务/制品工作目录清理器（#117）：TCP 分支在 main.go 启动，HTTP 分支
+	// 此前从不启动——run_artifact 的 artifacts 工作目录成为清理盲区。
+	// keep_artifact_workdir=true 时目录执行后保留，正是由这里按 TTL 兜底回收。
+	startHTTPWorkDirCleaners(runCtx, appCfg, cfg, dataDir, log)
 
 	// 结果 Outbox（issue #3）：命令/运维结果先落盘再回传，回传失败不丢，
 	// 重启/断线恢复后由补发循环按 (task_id, attempt, fencing) 幂等补投。
@@ -682,6 +687,32 @@ func repositoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 		case <-ticker.C:
 			apply()
 		}
+	}
+}
+
+// startHTTPWorkDirCleaners 在 HTTP 模式启动任务/制品工作目录清理器（#117）：
+// 扫描根覆盖 <data_dir>/tasks 与 artifacts 目录（run_artifact 工作目录的
+// 父目录），TTL/周期沿用 taskrunner 配置（缺省 24h / ttl÷4 且 ≥60s）。
+func startHTTPWorkDirCleaners(ctx context.Context, appCfg *config.Config, cp config.ControlPlaneConfig,
+	dataDir string, log logx.Logger,
+) {
+	var taskCfg config.TaskrunnerConfig
+	if appCfg != nil {
+		taskCfg = appCfg.Taskrunner
+	}
+	ttl := time.Duration(taskCfg.WorkDirTTLSec) * time.Second
+	interval := time.Duration(taskCfg.WorkDirCleanupIntervalSec) * time.Second
+	roots := []string{
+		filepath.Join(dataDir, "tasks"),
+		artifactDirectory(cp, dataDir),
+	}
+	for _, root := range roots {
+		cleaner := taskrunner.NewWorkDirCleaner(root, ttl, interval, log)
+		cleaner.Start(ctx)
+		log.Info("taskrunner workdir cleaner started",
+			"root", root,
+			"ttl_sec", taskCfg.WorkDirTTLSec,
+			"interval_sec", taskCfg.WorkDirCleanupIntervalSec)
 	}
 }
 

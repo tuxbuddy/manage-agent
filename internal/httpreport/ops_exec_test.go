@@ -19,6 +19,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
+	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 
 func taskFor(action string, payload any) OpsTask {
@@ -97,6 +98,76 @@ func TestRunArtifactExecutesAndVerifiesSHA(t *testing.T) {
 		}), nil, 0, logx.Nop(), nil, nil)
 	if report.Status != "failed" {
 		t.Fatalf("bad sha accepted: %+v", report)
+	}
+}
+
+// TestRunArtifactWorkdirCleanedAfterRun 验收 #117：缺省（keep_artifact_workdir
+// 缺省 false）执行成功与失败（SHA 校验失败）后工作目录均不存在；
+// keep_artifact_workdir=true 时目录保留，交给 WorkDirCleaner 按 TTL 回收。
+func TestRunArtifactWorkdirCleanedAfterRun(t *testing.T) {
+	script := []byte("#!/bin/sh\necho hello-artifact\n")
+	sum := sha256.Sum256(script)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(script)
+	}))
+	defer server.Close()
+
+	// 成功后目录不存在。
+	dataDir := t.TempDir()
+	cfg := config.ControlPlaneConfig{}
+	report, _ := executeOpsTask(context.Background(), cfg, dataDir,
+		taskFor("run_artifact", runArtifactPayload{
+			URL: server.URL + "/run.sh", SHA256: hex.EncodeToString(sum[:]), Filename: "run.sh",
+			Interpreter: "sh", TimeoutSec: 10,
+		}), nil, 0, logx.Nop(), nil, nil)
+	if report.Status != "success" {
+		t.Fatalf("run report = %+v", report)
+	}
+	workDir := filepath.Join(artifactDirectory(cfg, dataDir), "task-1")
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		t.Fatalf("workdir should be removed after success, err=%v", err)
+	}
+
+	// 失败（下载了但 SHA 不符）后目录同样不存在——半成品一并清掉。
+	dataDir = t.TempDir()
+	cfg = config.ControlPlaneConfig{}
+	report, _ = executeOpsTask(context.Background(), cfg, dataDir,
+		taskFor("run_artifact", runArtifactPayload{
+			URL: server.URL + "/run.sh", SHA256: "deadbeef", Filename: "run.sh",
+		}), nil, 0, logx.Nop(), nil, nil)
+	if report.Status != "failed" {
+		t.Fatalf("bad sha accepted: %+v", report)
+	}
+	workDir = filepath.Join(artifactDirectory(cfg, dataDir), "task-1")
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		t.Fatalf("workdir should be removed after failed verification, err=%v", err)
+	}
+
+	// keep_artifact_workdir=true：目录保留（排障），由清理器按 TTL 兜底。
+	dataDir = t.TempDir()
+	cfg = config.ControlPlaneConfig{KeepArtifactWorkdir: true}
+	report, _ = executeOpsTask(context.Background(), cfg, dataDir,
+		taskFor("run_artifact", runArtifactPayload{
+			URL: server.URL + "/run.sh", SHA256: hex.EncodeToString(sum[:]), Filename: "run.sh",
+			Interpreter: "sh", TimeoutSec: 10,
+		}), nil, 0, logx.Nop(), nil, nil)
+	if report.Status != "success" {
+		t.Fatalf("keep run report = %+v", report)
+	}
+	workDir = filepath.Join(artifactDirectory(cfg, dataDir), "task-1")
+	if _, err := os.Stat(workDir); err != nil {
+		t.Fatalf("workdir should be kept with keep_artifact_workdir=true: %v", err)
+	}
+
+	// 清理器把保留目录按 TTL 回收：TTL=0 → 缺省 24h，这里用已过期 mtime
+	// 验证扫描根覆盖 artifacts 目录。
+	cleaner := taskrunner.NewWorkDirCleaner(artifactDirectory(cfg, dataDir), time.Nanosecond, time.Second, logx.Nop())
+	removed, err := cleaner.SweepOnce()
+	if err != nil || removed == 0 {
+		t.Fatalf("cleaner should sweep kept workdir, removed=%d err=%v", removed, err)
+	}
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		t.Fatalf("kept workdir should be removed by cleaner, err=%v", err)
 	}
 }
 

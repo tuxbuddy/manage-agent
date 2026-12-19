@@ -800,6 +800,17 @@ func executeRunArtifact(ctx context.Context, cfg config.ControlPlaneConfig, data
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return failed("create work dir: " + err.Error())
 	}
+	// 工作目录回收（#117）：缺省（ops.keep_artifact_workdir=false）在返回前
+	// RemoveAll——成功与失败（含下载中途失败、校验失败、策略拒绝）一律清理，
+	// 半成品文件同样清掉；置 true 时目录保留，交给 WorkDirCleaner 按 TTL
+	// 回收（排障用）。
+	if !cfg.KeepArtifactWorkdir {
+		defer func() {
+			if err := os.RemoveAll(workDir); err != nil {
+				log.Warn("run_artifact workdir cleanup failed", "dir", workDir, logx.ErrKey, err)
+			}
+		}()
+	}
 	target := filepath.Join(workDir, filename)
 	if err := downloadTaskArtifact(ctx, client, agentID, payload.ArtifactID, payload.URL, target); err != nil {
 		return failed("download artifact: " + err.Error())
