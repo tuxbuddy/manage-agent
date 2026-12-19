@@ -183,6 +183,10 @@ func TestBandwidthLimitOnRelayAndEndpointPaths(t *testing.T) {
 	bytesBackend := func(t *testing.T) string {
 		t.Helper()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, "/bytes/") {
+				_, _ = w.Write([]byte("ready"))
+				return
+			}
 			n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/bytes/"))
 			w.Header().Set("Content-Length", strconv.Itoa(n))
 			_, _ = w.Write(bytes.Repeat([]byte("y"), n))
@@ -227,6 +231,16 @@ func TestBandwidthLimitOnRelayAndEndpointPaths(t *testing.T) {
 			startNode(t, cfgC)
 			waitFor(t, 5*time.Second, "3-hop flow chain ready", func() bool {
 				return a.node.Stats().Children == 1
+			})
+			// 仅 Children==1 只说明 B 接入 A；必须等 A→B→C 全链路 HTTP 就绪，
+			// 否则首个请求会落在 C 尚未连上 B 的窗口里被 reset（流控用例偶发失败根因）。
+			waitFor(t, 5*time.Second, "3-hop flow chain HTTP ready", func() bool {
+				resp, err := http.Get("http://" + ingress + "/ready")
+				if err != nil {
+					return false
+				}
+				_ = resp.Body.Close()
+				return resp.StatusCode == http.StatusOK
 			})
 			start := time.Now()
 			client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
