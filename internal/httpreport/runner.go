@@ -349,6 +349,25 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			"poll_interval", commandInterval)
 	}
 
+	// 远程终端（会话式 shell）：独立门控（execute_commands + enable_terminal 双开），
+	// 轮询 terminal-work 维持持久 shell 进程，输出/退出经 terminal-output 回传。
+	if cfg.ExecuteCommands && cfg.EnableTerminal {
+		termInterval := time.Duration(cfg.TerminalPollIntervalMs) * time.Millisecond
+		if termInterval <= 0 {
+			termInterval = defaultTerminalPollInterval
+		}
+		if termInterval < minTerminalPollInterval {
+			termInterval = minTerminalPollInterval
+		}
+		termWorker := newTerminalWorker(client, ids.id, termInterval, log)
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			termWorker.loop(runCtx)
+		}()
+		log.Info("remote terminal enabled", "poll_interval", termInterval)
+	}
+
 	// 仓库下发应用独立成环：ApplyRepository 会写文件并执行 shell 命令，
 	// 放主循环会阻塞心跳与退出响应（此前单轮最长可拖住约 60s）。
 	loops.Add(1)
