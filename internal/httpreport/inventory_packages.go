@@ -46,8 +46,7 @@ func collectRPMViaHost() ([]InventoryPackage, bool) {
 			return nil, false
 		}
 	}
-	cmd := exec.Command("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
-	out, err := cmd.Output()
+	out, err := inventoryExecOutput("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
 	if err != nil {
 		return nil, false
 	}
@@ -80,7 +79,7 @@ func collectPatches() []InventoryPatch {
 		if _, err := exec.LookPath("rpm"); err != nil {
 			return nil
 		}
-		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n").Output()
+		out, err := inventoryExecOutput("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n")
 		if err != nil {
 			return nil
 		}
@@ -94,8 +93,7 @@ func collectPatches() []InventoryPatch {
 			return nil
 		}
 	}
-	cmd := exec.Command("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n")
-	out, err := cmd.Output()
+	out, err := inventoryExecOutput("chroot", root, bin, "-qa", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}\n")
 	if err != nil {
 		return nil
 	}

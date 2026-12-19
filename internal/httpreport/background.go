@@ -306,6 +306,29 @@ func uploadInventory(ctx context.Context, client *Client, agentID func() uint64,
 	return false
 }
 
+// inventoryUploadRetryInit 是上传失败后的首个重试等待（#108：冷启动/自愈
+// 重注册窗口内注册可能还没完成，短退避而不是等下一个 6h 常规周期）。
+const inventoryUploadRetryInit = 30 * time.Second
+
+// inventoryUploadRetryMax 是上传重试的指数退避上限（#118）。
+const inventoryUploadRetryMax = 10 * time.Minute
+
+// sleepAfter 等待 d（≤0 立即返回）；ctx 取消返回 false。
+func sleepAfter(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// runInventoryLoop 周期采集并上传清单。
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 	pluginServer *dc.Server,
@@ -314,37 +337,66 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 	if interval < 5*time.Minute {
 		interval = 6 * time.Hour
 	}
-	collector := func() bool {
-		if agentID() == 0 {
-			return false
-		}
-		started := time.Now()
-		inventory := CollectInventory(dataDir, plugins)
-		// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
-		// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
-		mergeSDKRegistrations(inventory.Plugins, pluginServer)
-		return uploadInventory(ctx, client, agentID, inventory, started, log)
+	go runInventoryCollectorLoop(ctx, client, agentID, interval, inventoryUploadRetryInit, log,
+		func() Inventory {
+			inventory := CollectInventory(dataDir, plugins)
+			// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
+			// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
+			mergeSDKRegistrations(inventory.Plugins, pluginServer)
+			return inventory
+		})
+}
+
+// runInventoryCollectorLoop 采集与上传解耦的清单循环（#118）：上传失败只
+// 重试上传（采集结果留在内存，指数退避 + 抖动，上限 10 分钟），不再每
+// 30 秒整轮重采集（rpm -qa ×2 的空转）；上传成功或常规采集间隔到期后才
+// 重新采集。agentID()==0 时按短退避等待身份就绪（#108 口径）。
+func runInventoryCollectorLoop(ctx context.Context, client *Client, agentID func() uint64,
+	interval, retryInit time.Duration, log logx.Logger, collect func() Inventory,
+) {
+	if interval <= 0 {
+		interval = 6 * time.Hour
 	}
-	// 冷启动/自愈重注册窗口内注册可能还没完成（agentID()==0 或旧 token 401），
-	// 失败后短退避重试而不是等到下一个 6h 常规周期（#108）。
-	const retryAfterFailure = 30 * time.Second
-	go func() {
-		wait := time.Duration(0)
-		for {
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			}
-			if collector() {
-				wait = jitterInterval(interval)
-			} else {
-				wait = jitterInterval(retryAfterFailure)
-			}
+	if retryInit <= 0 {
+		retryInit = inventoryUploadRetryInit
+	}
+	backoff := retryInit
+	var pending *Inventory    // 已采集待上传的清单；nil = 需要重新采集
+	var collectedAt time.Time // 本轮采集开始时间（时长指标口径：采集→上传）
+	var nextCollect time.Time
+	for {
+		if ctx.Err() != nil {
+			return
 		}
-	}()
+		if agentID() == 0 {
+			// 身份未就绪（冷启动/重注册窗口）：短退避等待，不采集。
+			if !sleepAfter(ctx, jitterInterval(retryInit)) {
+				return
+			}
+			continue
+		}
+		if pending == nil || time.Now().After(nextCollect) {
+			collectedAt = time.Now()
+			inventory := collect()
+			pending = &inventory
+			nextCollect = collectedAt.Add(jitterInterval(interval))
+		}
+		if uploadInventory(ctx, client, agentID, *pending, collectedAt, log) {
+			pending = nil
+			backoff = retryInit
+			// 上传成功：睡到常规采集到期点，下一轮落回常规周期。
+			if !sleepAfter(ctx, time.Until(nextCollect)) {
+				return
+			}
+			continue
+		}
+		// 仅重试上传：退避按指数拉长（+抖动），封顶 10 分钟。
+		if !sleepAfter(ctx, jitterInterval(backoff)) {
+			return
+		}
+		backoff *= 2
+		if backoff > inventoryUploadRetryMax {
+			backoff = inventoryUploadRetryMax
+		}
+	}
 }

@@ -2,17 +2,37 @@ package httpreport
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
 	"github.com/tuxbuddy/manage-agent/plugins/sdk"
 )
 
 const maxInventoryPackages = 20000
+
+// inventoryExecTimeout 是单条清单采集命令的超时（#118）：rpm -qa 在慢盘或
+// 数据库损坏的主机上可以挂很久，超时按「该项 unsupported」降级而不是拖死
+// 整轮采集。
+const inventoryExecTimeout = 60 * time.Second
+
+// inventoryExecOutput 在固定超时下执行清单采集命令；超时/失败都返回 error，
+// 由调用方按既有口径把该项降级为空（unsupported），不影响其余项。
+func inventoryExecOutput(name string, args ...string) ([]byte, error) {
+	return inventoryExecOutputWithTimeout(inventoryExecTimeout, name, args...)
+}
+
+// inventoryExecOutputWithTimeout 是可注入超时的变体（测试用）。
+func inventoryExecOutputWithTimeout(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
 
 // CollectInventory 采集节点软件包/补丁/插件/系统参数清单；Linux 有效。
 // plugins 非空时使用插件管理器的完整快照（配置 + 运行状态）；否则退化为扫描插件目录文件名。
@@ -86,7 +106,7 @@ func readKernel() string {
 	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		return strings.TrimSpace(string(data))
 	}
-	out, err := exec.Command("uname", "-r").Output()
+	out, err := inventoryExecOutput("uname", "-r")
 	if err != nil {
 		return ""
 	}
@@ -102,14 +122,14 @@ func collectPackages() ([]InventoryPackage, bool) {
 		}
 	}
 	if pathExists("/usr/bin/rpm") || pathExists("/bin/rpm") {
-		out, err := exec.Command("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n").Output()
+		out, err := inventoryExecOutput("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
 		if err != nil {
 			return nil, false
 		}
 		return parsePackageLines(string(out), "rpm", true), true
 	}
 	if pathExists("/usr/bin/dpkg-query") || pathExists("/bin/dpkg-query") {
-		out, err := exec.Command("dpkg-query", "-W", "-f=${Package}|${Version}|${Architecture}\n").Output()
+		out, err := inventoryExecOutput("dpkg-query", "-W", "-f=${Package}|${Version}|${Architecture}\n")
 		if err != nil {
 			return nil, false
 		}

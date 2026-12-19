@@ -159,7 +159,7 @@ func readLastLogin() map[string]string {
 		if _, err := exec.LookPath(cmd); err != nil {
 			continue
 		}
-		raw, err := exec.Command(cmd).Output()
+		raw, err := inventoryExecOutput(cmd)
 		if err != nil {
 			continue
 		}
@@ -275,7 +275,7 @@ func collectPCI() []InventoryPCIDevice {
 	if _, err := exec.LookPath("lspci"); err != nil {
 		return collectPCIFromSysfs()
 	}
-	out, err := exec.Command("lspci").Output()
+	out, err := inventoryExecOutput("lspci")
 	if err != nil {
 		return nil
 	}
