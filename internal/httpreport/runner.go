@@ -119,13 +119,19 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		ids.set(state.AgentID)
 	}
 
+	// runCtx 尽早建立（#120）：注册、心跳与各后台环都取它的子 context，
+	// quit → cancelRun 后在途的注册/心跳请求立即中止，退出不再被
+	// 单个 30s 超时的同步调用拖住。
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
 	// 运行期重注册用 TryLock 去重：心跳与仓库循环同时收到 401 时只触发一次。
 	var reRegMu sync.Mutex
-	setRegister := func() error {
+	setRegister := func(ctx context.Context) error {
 		if strings.TrimSpace(cfg.RegisterToken) == "" {
 			return fmt.Errorf("control_plane.%s for first registration", errRegisterTokenAbsent)
 		}
-		result, err := client.Register(context.Background(), identity, cfg.RegisterToken)
+		result, err := client.Register(ctx, identity, cfg.RegisterToken)
 		if err != nil {
 			return err
 		}
@@ -143,12 +149,12 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			"hostname", identity.Hostname)
 		return nil
 	}
-	ensureRegistered := func(cause string) {
+	ensureRegistered := func(ctx context.Context, cause string) {
 		if !reRegMu.TryLock() {
 			return
 		}
 		defer reRegMu.Unlock()
-		if err := setRegister(); err != nil {
+		if err := setRegister(ctx); err != nil {
 			log.Error("re-register after "+cause+" failed", logx.ErrKey, err)
 		}
 	}
@@ -181,7 +187,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 				return
 			}
 			defer reRegMu.Unlock()
-			if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
+			register := func() error { return setRegister(runCtx) }
+			if stopped, err := registerWithBackoff(quit, register, log); stopped {
 				log.Info("background register stopped before completion")
 			} else if err != nil {
 				log.Error("background register gave up; continuing with existing identity",
@@ -191,7 +198,8 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	default:
 		// 服务短暂不可用不再直接退出（此前 systemd 会立刻拉起，形成紧重启风暴），
 		// 指数退避重试直至成功或收到退出信号。
-		if stopped, err := registerWithBackoff(quit, setRegister, log); stopped {
+		register := func() error { return setRegister(runCtx) }
+		if stopped, err := registerWithBackoff(quit, register, log); stopped {
 			log.Info("HTTP reporter stopped before registration finished")
 			return nil
 		} else if err != nil {
@@ -208,8 +216,6 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	}
 
 	// 命令任务与心跳分离：执行长命令时不阻塞心跳；worker 数量有界。
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	defer cancelRun()
 	// 控制面签发中继证书的 CRL 定时刷新（本机未启用控制面中继证书时零请求）。
 	go runRelayCRLRefreshLoop(runCtx, client, dataDir, log)
 
@@ -381,7 +387,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	loops.Add(1)
 	go func() {
 		defer loops.Done()
-		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered("auth failure") }, cfg, interval, log)
+		repositoryLoop(runCtx, client, ids.id, func() { ensureRegistered(runCtx, "auth failure") }, cfg, interval, log)
 	}()
 
 	pluginServer, pluginReporter := startPluginSocket(runCtx, cfg, appCfg, client, ids.id, dataDir, log)
@@ -488,39 +494,51 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			"node_api_configured", appCfg.K8s.NodeAPI.Server != "")
 	}
 
+	// 心跳独立 goroutine（#120）：ctx 取自 runCtx，quit → cancelRun 立即中止
+	// 在途心跳与 auth-failure 重注册，不再让 SIGTERM 排在最长 30s 的同步
+	// 心跳之后。
+	hbCtx, hbCancel := context.WithCancel(runCtx)
+	defer hbCancel()
 	heartbeat := func() {
-		if err := client.Heartbeat(context.Background(), ids.id(), version); err != nil {
+		if err := client.Heartbeat(hbCtx, ids.id(), version); err != nil {
+			if hbCtx.Err() != nil {
+				return // 停机中：不再刷日志、不再触发重注册
+			}
 			log.Warn("HTTP heartbeat failed", logx.ErrKey, err)
 			if isAuthError(err) {
-				ensureRegistered("auth failure")
+				ensureRegistered(hbCtx, "auth failure")
 			}
 		}
 	}
-
-	heartbeat()
-	ticker := time.NewTicker(jitterInterval(interval))
-	defer ticker.Stop()
-	for {
-		select {
-		case <-quit:
-			cancelRun()
-			stopped := make(chan struct{})
-			go func() {
-				commandWorkers.Wait()
-				loops.Wait()
-				close(stopped)
-			}()
+	go func() {
+		heartbeat()
+		ticker := time.NewTicker(jitterInterval(interval))
+		defer ticker.Stop()
+		for {
 			select {
-			case <-stopped:
-			case <-time.After(reportTimeout):
-				log.Warn("http reporter loops did not stop in time")
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				heartbeat()
 			}
-			log.Info("HTTP reporter stopped")
-			return nil
-		case <-ticker.C:
-			heartbeat()
 		}
+	}()
+
+	<-quit
+	cancelRun()
+	stopped := make(chan struct{})
+	go func() {
+		commandWorkers.Wait()
+		loops.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(reportTimeout):
+		log.Warn("http reporter loops did not stop in time")
 	}
+	log.Info("HTTP reporter stopped")
+	return nil
 }
 
 // registerLogSampled 决定第 attempt 次注册失败是否打 ERROR 日志（issue #67）：
