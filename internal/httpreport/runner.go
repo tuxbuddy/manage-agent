@@ -361,6 +361,12 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	if pluginServer != nil {
 		defer pluginServer.Stop()
 	}
+	// 插件数据 socket 就绪后再启动插件管理器（#109）：run_on_boot 插件首跑
+	// 需要立即推送，socket 尚未启动时拨号失败会直接退出（要到下一个 cron
+	// 周期才重跑）。
+	if starter, ok := plugins.(interface{ Start() }); ok {
+		starter.Start()
+	}
 	// 常驻插件事件流（#81）：开关开启时把遥测管道 sink 接线到插件管理器
 	// （plugin.Manager 通过可选接口暴露；测试替身不实现则跳过）。关闭时
 	// 不构造 sink、不启动批量化 goroutine。

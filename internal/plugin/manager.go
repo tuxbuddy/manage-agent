@@ -118,7 +118,7 @@ type Manager struct {
 
 // NewPluginManager 扫描 config.PluginsConfDir 下的插件配置文件（yaml），
 // 逐个反序列化并校验，成功且启用的插件会被加入 Plugins。
-// 若已启用插件配置中 run_on_boot 为 true，会在这里就拉起一次；
+// 若已启用插件配置中 run_on_boot 为 true，首跑推迟到 Start() 时拉起（#109）；
 // 禁用（enable=false）的插件仅登记到 AllPlugins 供查询与手动执行，不做任何自动启动；
 // 同名插件重复会返回错误。
 func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) {
@@ -172,19 +172,11 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 			continue
 		}
 
-		if plugin.RunOnBoot {
-			if plugin.IsDaemon() {
-				// daemon 的 run_on_boot 由守护循环在 Start() 时拉起
-				// （supervisor 接管后续崩溃恢复与停机），这里不直接拉起。
-				log.Info("Loaded daemon plugin", "plugin", plugin.Name, "run_on_boot", true)
-			} else {
-				rp, err := pluginManager.RunPlugin(plugin)
-				if err != nil {
-					log.Error("Failed to run plugin on boot", "plugin", plugin.Name, logx.ErrKey, err)
-					continue
-				}
-				pluginManager.RunningPlugins[plugin.Name] = rp
-			}
+		// run_on_boot 首跑不在构造期执行：HTTP 模式下插件数据 socket 要等
+		// 注册完成后才由 httpreport.Run 启动，构造期拉起会让插件首跑拨号
+		// 失败（#109）。统一推迟到 Start() 执行（由调用方在 socket 就绪后调用）。
+		if plugin.RunOnBoot && plugin.IsDaemon() {
+			log.Info("Loaded daemon plugin", "plugin", plugin.Name, "run_on_boot", true)
 		}
 
 		log.Info("Loaded plugin", "plugin", plugin.Name, "cron", plugin.Cron, "enable", plugin.Enable, "run_on_boot", plugin.RunOnBoot, "mode", plugin.Mode)
@@ -221,6 +213,20 @@ func (m *Manager) Start() {
 		if err := m.schedulePlugin(plugin); err != nil {
 			m.log.Error("Failed to schedule plugin", "plugin", plugin.Name, logx.ErrKey, err)
 		}
+	}
+	// cron 类型 run_on_boot 首跑：推迟到 Start()（HTTP 模式下由 httpreport.Run
+	// 在插件数据 socket 就绪后调用），避免首跑拨号 socket 失败退出（#109）。
+	for _, plugin := range m.Plugins {
+		if !plugin.Enable || plugin.IsDaemon() || !plugin.RunOnBoot {
+			continue
+		}
+		rp, err := m.RunPlugin(plugin)
+		if err != nil {
+			m.log.Error("Failed to run plugin on boot", "plugin", plugin.Name, logx.ErrKey, err)
+			continue
+		}
+		m.RunningPlugins[plugin.Name] = rp
+		m.log.Info("Running plugin on boot", "plugin", plugin.Name)
 	}
 	m.Lock.Unlock()
 
@@ -697,7 +703,7 @@ func (m *Manager) Snapshot() []Status {
 		// 状态优先级：运行中 > 已禁用（运维声明的期望态，优先于历史退出码）
 		// > daemon 守护态（backoff/crashloop/idle）> failed（仅对启用中且
 		// 不受守护的插件，用最近一次非零退出码判定）。
-		if rp, ok := m.RunningPlugins[name]; ok {
+		if rp, ok := m.RunningPlugins[name]; ok && rp != nil && !rp.exited() {
 			status.Running = true
 			status.PID = rp.Pid
 			t := rp.StartTime

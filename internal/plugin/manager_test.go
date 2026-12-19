@@ -661,6 +661,8 @@ func TestManagerDisablePersistsAcrossReloadWithRunOnBoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first NewPluginManager: %v", err)
 	}
+	mgr1.Start()
+	defer mgr1.Stop()
 	waitMarkerLines(t, marker, 1)
 	mgr1.CleanupRunningPlugins()
 
@@ -672,6 +674,8 @@ func TestManagerDisablePersistsAcrossReloadWithRunOnBoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second NewPluginManager: %v", err)
 	}
+	mgr2.Start()
+	defer mgr2.Stop()
 	time.Sleep(200 * time.Millisecond)
 	if got := countMarkerLines(t, marker); got != 1 {
 		t.Fatalf("marker lines after reload = %d, want 1 (disabled plugin must not auto-start)", got)

@@ -219,7 +219,8 @@ func run() error {
 			log.Info("plugin manager not started", logx.ErrKey, pmErr)
 		} else {
 			pluginManager = pm
-			pluginManager.Start()
+			// Start 由 httpreport.Run 在插件数据 socket 就绪后调用（#109），
+			// 避免 run_on_boot 插件首跑早于 socket 启动而失败退出。
 			defer pluginManager.Stop()
 			metrics.SetPluginSource(func() []metrics.PluginSnapshot {
 				return pluginSnapshots(pluginManager.Snapshot())
