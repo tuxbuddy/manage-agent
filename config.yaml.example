@@ -100,7 +100,7 @@ persistence:
   # 显式上报 degraded。
   telemetry_spool:
     max_mb: 0                    # 0 = 沿用 control_plane.telemetry_spool_max_mb（缺省 256MB）
-    max_entries: 0               # 0 = 不限条数（仅按字节配额）
+    max_entries: 50000           # 条数上限（缺省 50000）；显式 0 = 不限条数（仅按字节配额）
     retain_sec: 0                # 0 = 不按时间淘汰
     replay_rate_per_sec: 20      # 恢复后补发限速（条/秒，issue #43）；防长断线恢复瞬间打爆控制面
   watermark_percent: 80          # 水位告警阈值（%）
@@ -162,6 +162,12 @@ control_plane:
   repo_apply_root: "/"
   state_file: ""
   execute_commands: false
+  # 远程终端（会话式 shell，#115）：双门控之一（另一门是 execute_commands）。
+  # 非 PTY：不支持全屏程序；会话按进程组清杀、输入租约确认。
+  enable_terminal: false
+  terminal_poll_interval_ms: 300          # 活跃会话时的轮询间隔（最小 100）
+  terminal_idle_poll_interval_ms: 2000    # 无会话时的空闲轮询间隔；显式 0 = 跟随上一项（旧行为）
+  terminal_long_poll: false               # 服务端 TERMINAL_LONG_POLL_ENABLED 开启时一并开启
   command_poll_interval_sec: 5
   command_workers: 2
   command_work_dir: ""
@@ -204,6 +210,9 @@ control_plane:
   upgrade_require_signature: false   # true = 未配置公钥时也拒绝无签名任务（fail closed）
   allow_restart: false
   allow_package_install: false
+  # run_artifact 工作目录保留（#117）：false = 执行后立即清理（缺省）；
+  # true = 保留 <data_dir>/artifacts/task-* 交由 workdir cleaner 按 TTL 回收（排障用）。
+  keep_artifact_workdir: false
   allow_plugin_management: false
   # 插件数据 Unix socket（与插件 SDK 默认路径一致）；HTTP 模式下由 agent 监听
   plugin_socket: "/opt/manage-agent/var/chan.sock"
