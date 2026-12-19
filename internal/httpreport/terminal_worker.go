@@ -111,7 +111,10 @@ type terminalWorker struct {
 	agentID  func() uint64
 	interval time.Duration
 	log      logx.Logger
-	shells   map[uint64]*terminalShell
+	// mu 保护 shells 映射的并发访问：tick/stopAll 在 loop goroutine 上写，
+	// runningShells() 供测试/诊断线程安全读取。
+	mu     sync.Mutex
+	shells map[uint64]*terminalShell
 }
 
 func newTerminalWorker(client *Client, agentID func() uint64, interval time.Duration, log logx.Logger) *terminalWorker {
@@ -119,6 +122,13 @@ func newTerminalWorker(client *Client, agentID func() uint64, interval time.Dura
 		client: client, agentID: agentID, interval: interval, log: log,
 		shells: map[uint64]*terminalShell{},
 	}
+}
+
+// runningShells 返回当前存活会话 shell 数（线程安全，测试/诊断用）。
+func (w *terminalWorker) runningShells() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.shells)
 }
 
 func (w *terminalWorker) loop(ctx context.Context) {
@@ -136,6 +146,8 @@ func (w *terminalWorker) loop(ctx context.Context) {
 }
 
 func (w *terminalWorker) stopAll() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	for id, sh := range w.shells {
 		sh.stop()
 		delete(w.shells, id)
@@ -159,14 +171,14 @@ func (w *terminalWorker) tick(ctx context.Context) {
 	for _, id := range work.Sessions {
 		active[id] = true
 	}
-	// 会话不再活跃 → 结束本地 shell。
+	w.mu.Lock()
+	// 会话不再活跃 → 结束本地 shell；新活跃会话 → 启动 shell。
 	for id, sh := range w.shells {
 		if !active[id] {
 			sh.stop()
 			delete(w.shells, id)
 		}
 	}
-	// 新活跃会话 → 启动 shell。
 	for id := range active {
 		if _, ok := w.shells[id]; ok {
 			continue
@@ -179,20 +191,31 @@ func (w *terminalWorker) tick(ctx context.Context) {
 		w.shells[id] = sh
 		w.log.Info("terminal shell started", "session_id", id)
 	}
-	// 投递输入。
+	w.mu.Unlock()
+	// 投递输入：查表持锁、stdin 写放锁外（避免持锁做 IO）。
 	for _, in := range work.Inputs {
+		w.mu.Lock()
 		sh := w.shells[in.SessionID]
+		w.mu.Unlock()
 		if sh == nil {
 			continue
 		}
 		if _, writeErr := io.WriteString(sh.stdin, in.Data); writeErr != nil {
 			w.log.Warn("terminal input write failed", "session_id", in.SessionID, logx.ErrKey, writeErr)
+			w.mu.Lock()
 			sh.stop()
 			delete(w.shells, in.SessionID)
+			w.mu.Unlock()
 		}
 	}
-	// 回传输出与退出状态。
-	for id, sh := range w.shells {
+	// 回传输出与退出状态：快照持锁、上报放锁外。
+	w.mu.Lock()
+	snapshot := make([]*terminalShell, 0, len(w.shells))
+	for _, sh := range w.shells {
+		snapshot = append(snapshot, sh)
+	}
+	w.mu.Unlock()
+	for _, sh := range snapshot {
 		if !sh.exited {
 			select {
 			case exitErr := <-sh.done:
@@ -212,15 +235,19 @@ func (w *terminalWorker) tick(ctx context.Context) {
 			continue
 		}
 		report := TerminalOutputReport{
-			SessionID: id, Data: data, Exited: sh.exited, ExitCode: sh.exitCode,
+			SessionID: sh.id, Data: data, Exited: sh.exited, ExitCode: sh.exitCode,
 		}
 		if err := w.client.ReportTerminalOutput(ctx, agentID, report); err != nil {
-			w.log.Warn("terminal output report failed", "session_id", id, logx.ErrKey, err)
+			w.log.Warn("terminal output report failed", "session_id", sh.id, logx.ErrKey, err)
 			continue
 		}
 		if sh.exited {
-			delete(w.shells, id)
-			w.log.Info("terminal shell exited", "session_id", id, "exit_code", sh.exitCode)
+			w.mu.Lock()
+			if w.shells[sh.id] == sh {
+				delete(w.shells, sh.id)
+			}
+			w.mu.Unlock()
+			w.log.Info("terminal shell exited", "session_id", sh.id, "exit_code", sh.exitCode)
 		}
 	}
 }

@@ -86,22 +86,14 @@ func TestTerminalWorkerRunsShellAndReportsOutput(t *testing.T) {
 	mu.Unlock()
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		workerShellsMuCheck(worker)
-		if countWorkerShells(worker) == 0 {
+		if worker.runningShells() == 0 {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	if n := countWorkerShells(worker); n != 0 {
+	if n := worker.runningShells(); n != 0 {
 		t.Fatalf("shell should be stopped after session closed, got %d", n)
 	}
 	cancel()
 	<-done
 }
-
-func countWorkerShells(w *terminalWorker) int {
-	// 测试单 goroutine 写、测试 goroutine 读：仅用于断言最终收敛，容忍竞态读。
-	return len(w.shells)
-}
-
-func workerShellsMuCheck(_ *terminalWorker) {}
