@@ -1,5 +1,5 @@
 // terminal_worker_extra_test.go 远程终端 worker 的进程组与输出可靠性回归
-//（#113 / #114）：会话关闭清杀整棵进程树、exit + 后台任务及时收敛、
+// （#113 / #114）：会话关闭清杀整棵进程树、exit + 后台任务及时收敛、
 // 超缓冲输出带显式截断标记、回传失败的数据重试不丢。
 package httpreport
 
@@ -198,7 +198,7 @@ func TestTerminalOutputTruncationMarker(t *testing.T) {
 }
 
 // TestTerminalReportFailureRequeues 回传失败的数据必须保留重试，不允许丢弃
-//（#114：上报成功才丢弃）。
+// （#114：上报成功才丢弃）。
 func TestTerminalReportFailureRequeues(t *testing.T) {
 	cp := &terminalTestCP{active: true, failNext: 1, inputs: []map[string]any{
 		{"id": 1, "session_id": 7, "data": "echo TERMINAL-RETRY-MARKER\n"},
