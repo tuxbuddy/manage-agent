@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -284,5 +285,43 @@ func TestRefreshRelayCRL(t *testing.T) {
 	}
 	if info, err := os.Stat(crlPath); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("crl mode after second refresh = %o err=%v", info.Mode().Perm(), err)
+	}
+}
+
+// 控制面错误体的 trace_id 每次请求不同，FetchCRL 返回的错误必须只含稳定的
+// HTTP 状态与业务 message，否则刷新循环的错误去重会失效、每 30s 刷 WARN。
+func TestFetchCRLErrorIgnoresTraceID(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent-ca/crl" {
+			http.NotFound(w, r)
+			return
+		}
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 1001, "data": nil,
+			"message":  "agent certificate authority is not configured",
+			"trace_id": fmt.Sprintf("trace-%d", n),
+		})
+	}))
+	defer server.Close()
+	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	_, err1 := client.FetchCRL(context.Background())
+	_, err2 := client.FetchCRL(context.Background())
+	if err1 == nil || err2 == nil {
+		t.Fatalf("FetchCRL errors = %v, %v; want non-nil", err1, err2)
+	}
+	if err1.Error() != err2.Error() {
+		t.Fatalf("error text changed across trace_id: %q vs %q", err1.Error(), err2.Error())
+	}
+	if strings.Contains(err1.Error(), "trace-") {
+		t.Fatalf("error leaks volatile trace_id: %q", err1.Error())
+	}
+	if !strings.Contains(err1.Error(), "HTTP 400") || !strings.Contains(err1.Error(), "agent certificate authority is not configured") {
+		t.Fatalf("error lost status/message context: %q", err1.Error())
 	}
 }

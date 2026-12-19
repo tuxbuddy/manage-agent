@@ -324,6 +324,13 @@ func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
 	}
 	c.recordReach(true)
 	if resp.StatusCode != http.StatusOK {
+		// 错误体是控制面 JSON envelope，含每次请求都会变化的 trace_id；
+		// 只保留稳定的 code/message，调用方（CRL 刷新循环）才能按错误内容
+		// 去重告警，不会因 trace_id 变化每 30s 刷屏。
+		var env envelope
+		if len(resp.Body) > 0 && json.Unmarshal(resp.Body, &env) == nil && env.Message != "" {
+			return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, env.Message)
+		}
 		return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(resp.Body), 200))
 	}
 	if len(bytes.TrimSpace(resp.Body)) == 0 {
