@@ -25,6 +25,10 @@ type TerminalOutputReport struct {
 	Data      string `json:"data"`
 	Exited    bool   `json:"exited"`
 	ExitCode  int    `json:"exit_code"`
+	// AckInputIDs 本会话已成功写入 stdin 的输入 id（issue #96 投递确认）：
+	// 服务端置 acked_at 后永不再投；未确认的输入在租约过期后重投——
+	// 命令至多重执行一次，不静默丢失。
+	AckInputIDs []uint64 `json:"ack_input_ids,omitempty"`
 }
 
 // TerminalWork 拉取本节点的活跃终端会话与未投递输入（输入领取即标记已投递）。

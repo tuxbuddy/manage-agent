@@ -277,6 +277,9 @@ type terminalWorker struct {
 	shells       map[uint64]*terminalShell
 	failedStarts map[uint64]bool
 	pollFails    int
+	// pendingAcks 按会话累计已成功写入 stdin 的输入 id（#96 投递确认）：
+	// 随该会话下一轮回传携带；会话结束仍有未确认时补发一次纯 ack 回传。
+	pendingAcks map[uint64][]uint64
 }
 
 func newTerminalWorker(client *Client, agentID func() uint64, interval time.Duration, log logx.Logger) *terminalWorker {
@@ -286,6 +289,7 @@ func newTerminalWorker(client *Client, agentID func() uint64, interval time.Dura
 		limiter:      newTerminalRateLimiter(terminalRateLimitRPS, terminalRateLimitBurst),
 		shells:       map[uint64]*terminalShell{},
 		failedStarts: map[uint64]bool{},
+		pendingAcks:  map[uint64][]uint64{},
 	}
 }
 
@@ -302,6 +306,16 @@ func (w *terminalWorker) runningShells() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.shells)
+}
+
+// returnAcks 把未成功投递的输入确认退回待发队列（保序前插，下一轮优先携带）。
+func (w *terminalWorker) returnAcks(sessionID uint64, acks []uint64) {
+	if len(acks) == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pendingAcks[sessionID] = append(acks, w.pendingAcks[sessionID]...)
 }
 
 // nextDelay 计算下一轮 tick 前的等待（#115）：
@@ -453,9 +467,29 @@ func (w *terminalWorker) tick(ctx context.Context) {
 	}
 	w.mu.Unlock()
 
-	// 会话已关闭：异步按进程组清杀（不阻塞其它会话的输出上报）。
+	// 会话已关闭：异步按进程组清杀（不阻塞其它会话的输出上报）；
+	// 会话内未确认的输入 ack 补发一次纯 ack 回传（服务端按 agent 鉴权、
+	// 幂等；会话已关时返回 NotFound 则放弃——输入已随会话关闭失效）。
 	for _, sh := range toStop {
 		go sh.stop()
+	}
+	for _, sh := range toStop {
+		w.mu.Lock()
+		acks := w.pendingAcks[sh.id]
+		delete(w.pendingAcks, sh.id)
+		w.mu.Unlock()
+		if len(acks) == 0 {
+			continue
+		}
+		if acqErr := w.acquire(ctx); acqErr != nil {
+			w.log.Warn("terminal ack flush skipped (rate limited)", "session_id", sh.id)
+			continue
+		}
+		if err := w.client.ReportTerminalOutput(ctx, agentID, TerminalOutputReport{
+			SessionID: sh.id, AckInputIDs: acks,
+		}); err != nil {
+			w.log.Warn("terminal ack flush failed", "session_id", sh.id, logx.ErrKey, err)
+		}
 	}
 
 	for _, id := range toStart {
@@ -494,6 +528,14 @@ func (w *terminalWorker) tick(ctx context.Context) {
 			}
 			w.mu.Unlock()
 			go sh.stop()
+			continue
+		}
+		// 写入成功即记录投递确认（#96）：未确认 = 租约过期重投（命令至多
+		// 重复执行一次，不静默丢失）。
+		if in.ID != 0 {
+			w.mu.Lock()
+			w.pendingAcks[in.SessionID] = append(w.pendingAcks[in.SessionID], in.ID)
+			w.mu.Unlock()
 		}
 	}
 
@@ -524,13 +566,22 @@ func (w *terminalWorker) tick(ctx context.Context) {
 		report := TerminalOutputReport{
 			SessionID: sh.id, Data: data, Exited: sh.exited, ExitCode: sh.exitCode,
 		}
+		w.mu.Lock()
+		if acks := w.pendingAcks[sh.id]; len(acks) > 0 {
+			report.AckInputIDs = acks
+			delete(w.pendingAcks, sh.id)
+		}
+		w.mu.Unlock()
 		if acqErr := w.acquire(ctx); acqErr != nil {
 			sh.pendingReport = data
+			w.returnAcks(sh.id, report.AckInputIDs)
 			continue
 		}
 		if err := w.client.ReportTerminalOutput(ctx, agentID, report); err != nil {
-			// 上报失败：数据保留待重试（#114），不再丢弃。
+			// 上报失败：数据保留待重试（#114），不再丢弃；ack 一并退回
+			// （下一轮随重试数据携带）。
 			sh.pendingReport = data
+			w.returnAcks(sh.id, report.AckInputIDs)
 			if isRateLimited(err) {
 				w.markRateLimited()
 			}

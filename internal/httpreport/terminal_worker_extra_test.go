@@ -25,6 +25,7 @@ type terminalTestCP struct {
 	inputs    []map[string]any
 	sentInput bool
 	outputs   []TerminalOutputReport
+	acks      []uint64
 	failNext  int
 }
 
@@ -54,6 +55,7 @@ func (cp *terminalTestCP) handler() http.Handler {
 			return
 		}
 		cp.outputs = append(cp.outputs, rep)
+		cp.acks = append(cp.acks, rep.AckInputIDs...)
 		cp.mu.Unlock()
 		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"ok":true}}`))
 	})
@@ -259,5 +261,29 @@ func TestTerminalShellStartFailureClosesSession(t *testing.T) {
 	}
 	if run.worker.runningShells() != 0 {
 		t.Fatal("failed shell must not be tracked")
+	}
+}
+
+// TestTerminalInputAcksDeliveredAndRequeued 投递确认（#96）：写入成功后
+// ack 随回传到达服务端；回传失败时 ack 退回，随重试最终送达。
+func TestTerminalInputAcksDeliveredAndRequeued(t *testing.T) {
+	cp := &terminalTestCP{active: true, failNext: 1, inputs: []map[string]any{
+		{"id": 42, "session_id": 7, "data": "echo ack-probe\n"},
+	}}
+	startTerminalTest(t, cp, 30*time.Millisecond)
+	ok := terminalWait(t, 5*time.Second, func() bool {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		for _, id := range cp.acks {
+			if id == 42 {
+				return true
+			}
+		}
+		return false
+	})
+	if !ok {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		t.Fatalf("ack for input 42 never delivered; acks=%v outputs=%d", cp.acks, len(cp.outputs))
 	}
 }
