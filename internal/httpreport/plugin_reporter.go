@@ -3,6 +3,7 @@ package httpreport
 import (
 	"context"
 	"errors"
+	"math/rand"
 	"sync/atomic"
 	"time"
 
@@ -365,6 +366,16 @@ func (r *PluginReporter) replayLoop(ctx context.Context) {
 	interval := r.replayInterval
 	if interval <= 0 {
 		interval = telemetryReplayInterval
+	}
+	// 首个重放 tick 随机延迟 [0, interval)（#119）：令牌桶初始是满的，
+	// 机群同时恢复/重启时每台节点头一个 tick 都会发满额（如 20 条）POST，
+	// 随机延迟错开相位，避免机群级同步突发。
+	first := time.NewTimer(time.Duration(rand.Int63n(int64(interval)) + 1))
+	select {
+	case <-ctx.Done():
+		first.Stop()
+		return
+	case <-first.C:
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

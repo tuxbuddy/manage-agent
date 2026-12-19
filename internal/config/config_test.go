@@ -198,6 +198,10 @@ func TestDefaultConfig_Persistence(t *testing.T) {
 	if p.TelemetrySpool.MaxMB != 0 {
 		t.Errorf("TelemetrySpool.MaxMB = %d, want 0 (回落 legacy)", p.TelemetrySpool.MaxMB)
 	}
+	// #119：条数上限缺省 50000（此前 0 = 不限），显式写 0 保持不限。
+	if p.TelemetrySpool.MaxEntries != 50000 {
+		t.Errorf("TelemetrySpool.MaxEntries = %d, want 50000", p.TelemetrySpool.MaxEntries)
+	}
 	if p.WatermarkPercent != 80 {
 		t.Errorf("WatermarkPercent = %d, want 80", p.WatermarkPercent)
 	}

@@ -599,8 +599,10 @@ func DefaultConfig() *Config {
 			},
 			TelemetrySpool: TelemetrySpoolConfig{
 				// MaxMB=0 → 回落 control_plane.telemetry_spool_max_mb → 256MB。
-				MaxMB:            0,
-				MaxEntries:       0,
+				MaxMB: 0,
+				// MaxEntries 缺省 50000（#119）：此前 0 = 不限条数，只靠 256MB
+				// 字节上限兜底；显式写 0 仍表示不限（历史行为保持）。
+				MaxEntries:       50000,
 				RetainSec:        0,
 				ReplayRatePerSec: 20, // #43 恢复补发限速，防突发
 			},

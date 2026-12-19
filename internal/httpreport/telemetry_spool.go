@@ -65,6 +65,12 @@ type telemetrySpool struct {
 	warned        bool
 	initOnce      sync.Once
 	initErr       error
+
+	// listCache 各层级的排序列表缓存（#119）：积压大时逐条 pop 触发
+	// O(N) 目录扫描，排空退化成 O(N²)。缓存 push 时追加（时间戳前缀
+	// 单调递增，尾部追加即保序）、remove 时内存摘除，只有未命中才做
+	// ReadDir+sort 的 IO。
+	listCache map[telemetryTier][]string
 }
 
 // newTelemetrySpool 打开（或创建）spool 目录；MaxBytes<=0 取默认 256MB。
@@ -171,8 +177,55 @@ func (s *telemetrySpool) push(tier telemetryTier, data []byte, taskID uint64) er
 	}
 	s.bytes += int64(len(data))
 	s.entries++
+	s.appendCacheLocked(tier, target)
 	s.updateWatermarkLocked()
 	return nil
+}
+
+// listTierLocked 返回该层级 spool 文件的排序列表（缓存优先，未命中才扫目录）。
+func (s *telemetrySpool) listTierLocked(tier telemetryTier) ([]string, error) {
+	if s.listCache == nil {
+		s.listCache = make(map[telemetryTier][]string, 2)
+	}
+	if cached, ok := s.listCache[tier]; ok {
+		return cached, nil
+	}
+	files, err := listSpoolFiles(s.tierDir(tier))
+	if err != nil {
+		return nil, err
+	}
+	s.listCache[tier] = files
+	return files, nil
+}
+
+// appendCacheLocked push 成功后把新文件追加进缓存尾部（时间戳前缀单调，
+// 追加即保序）；缓存尚未建立时不做事，下次访问整体重建。
+func (s *telemetrySpool) appendCacheLocked(tier telemetryTier, path string) {
+	if s.listCache == nil {
+		return
+	}
+	if cached, ok := s.listCache[tier]; ok {
+		s.listCache[tier] = append(cached, path)
+	}
+}
+
+// dropFromCacheLocked 把已删除的文件从缓存里摘除（纯内存操作，分配新
+// 切片避免与调用方正在遍历的旧列表混叠）；缓存尚未建立时不做事。
+func (s *telemetrySpool) dropFromCacheLocked(tier telemetryTier, path string) {
+	if s.listCache == nil {
+		return
+	}
+	cached, ok := s.listCache[tier]
+	if !ok {
+		return
+	}
+	out := make([]string, 0, len(cached))
+	for _, p := range cached {
+		if p != path {
+			out = append(out, p)
+		}
+	}
+	s.listCache[tier] = out
 }
 
 // exceedsLocked 判断加入 need 字节 / needEntries 个文件后是否超过任一上限。
@@ -188,6 +241,8 @@ func (s *telemetrySpool) exceedsLocked(need int64, needEntries int64) bool {
 
 // sweepExpiredLocked 清除两个层级中超过保留期的文件（文件名前缀即
 // unix 纳秒时间戳），按层级计入 evicted。
+// 保留期是显式开启的低频路径，每次都重新扫目录：文件名里的时间戳前缀
+// 决定去留，必须以磁盘实况为准；发现的缓存失配（文件已消失）同步摘除。
 func (s *telemetrySpool) sweepExpiredLocked(now time.Time) {
 	cutoff := now.Add(-s.retain).UnixNano()
 	for _, tier := range []telemetryTier{tierEvents, tierArtifacts} {
@@ -211,6 +266,7 @@ func (s *telemetrySpool) sweepExpiredLocked(now time.Time) {
 			s.bytes -= info.Size()
 			s.evicted++
 			s.evictedByTier[string(tier)]++
+			s.dropFromCacheLocked(tier, path)
 			if s.entries < 0 {
 				s.entries = 0
 			}
@@ -225,7 +281,7 @@ func (s *telemetrySpool) sweepExpiredLocked(now time.Time) {
 // 回收：事件积压不挤掉制品，反之亦然；配额共享、回收隔离）。
 // 条数上限同理按当前层级回收。
 func (s *telemetrySpool) evictLocked(tier telemetryTier, need int64, needEntries int64) error {
-	entries, err := listSpoolFiles(s.tierDir(tier))
+	entries, err := s.listTierLocked(tier)
 	if err != nil {
 		return err
 	}
@@ -235,6 +291,8 @@ func (s *telemetrySpool) evictLocked(tier telemetryTier, need int64, needEntries
 		}
 		info, err := os.Stat(path)
 		if err != nil {
+			// 缓存里的文件已消失（外部清理/更名）：同步缓存后跳过。
+			s.dropFromCacheLocked(tier, path)
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -244,6 +302,7 @@ func (s *telemetrySpool) evictLocked(tier telemetryTier, need int64, needEntries
 		s.entries--
 		s.evicted++
 		s.evictedByTier[string(tier)]++
+		s.dropFromCacheLocked(tier, path)
 		if s.bytes < 0 {
 			s.bytes = 0
 		}
@@ -305,6 +364,8 @@ func (s *telemetrySpool) snapshot() (usedBytes, usedEntries, evicted int64, evic
 
 // pop 取出该层级最旧的一条载荷（路径 + 字节）；调用方上传成功后必须
 // remove。没有可补发的载荷时返回 ("", nil, nil)。
+// 列表走缓存（#119）：push 追加 / remove 摘除，未命中才扫目录，
+// 排空积压从 O(N²) 回到线性。
 func (s *telemetrySpool) pop(tier telemetryTier) (string, []byte, error) {
 	if s == nil {
 		return "", nil, nil
@@ -314,22 +375,23 @@ func (s *telemetrySpool) pop(tier telemetryTier) (string, []byte, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entries, err := listSpoolFiles(s.tierDir(tier))
+	entries, err := s.listTierLocked(tier)
 	if err != nil {
 		return "", nil, err
 	}
-	if len(entries) == 0 {
-		return "", nil, nil
-	}
-	data, err := os.ReadFile(entries[0])
-	if err != nil {
-		if os.IsNotExist(err) {
-			// 并发清理竞态：视为空，下一轮再取。
-			return "", nil, nil
+	for _, path := range entries {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// 并发清理竞态：同步缓存后跳过该条，继续取下一批。
+				s.dropFromCacheLocked(tier, path)
+				continue
+			}
+			return "", nil, err
 		}
-		return "", nil, err
+		return path, data, nil
 	}
-	return entries[0], data, nil
+	return "", nil, nil
 }
 
 // remove 删除已成功补发的 spool 文件并回收配额。
@@ -361,25 +423,19 @@ func (s *telemetrySpool) remove(path string) error {
 }
 
 // backlog 返回 spool 的积压条数与字节数（自监控指标）。
+// 直接返回锁下计数器（#119）：该函数每个 Prometheus 抓取周期被调多次、
+// 每次心跳/指标 tick 也各调一次，逐文件 ReadDir+stat 的大积压实现会把
+// 心跳一起拖住。首次调用触发一次性的初始化扫描，之后零 IO。
 func (s *telemetrySpool) backlog() (items int64, bytes int64) {
 	if s == nil {
 		return 0, 0
 	}
-	var count int64
-	var total int64
-	for _, tier := range []telemetryTier{tierEvents, tierArtifacts} {
-		entries, err := listSpoolFiles(s.tierDir(tier))
-		if err != nil {
-			continue
-		}
-		count += int64(len(entries))
-		for _, p := range entries {
-			if info, err := os.Stat(p); err == nil {
-				total += info.Size()
-			}
-		}
+	if err := s.ensureInit(); err != nil {
+		return 0, 0
 	}
-	return count, total
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries, s.bytes
 }
 
 // listSpoolFiles 按文件名升序（即 FIFO）列出该层级目录下的 spool 文件。
