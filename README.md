@@ -29,6 +29,12 @@
 - **命令任务**：`GET /api/v1/agents/:id/command-tasks` 拉取并租用命令，执行后
   `POST .../command-tasks/:action_id/result` 回传退出码与输出。命令执行默认**关闭**，
   需要 `execute_commands: true`；执行在独立 worker 池中进行，不阻塞心跳，超时按进程组清理。
+- **远程终端**：`GET /api/v1/agents/:id/terminal-work` 拉取活跃会话与未投递输入，
+  `POST .../terminal-output` 回传输出片段与 shell 退出状态。默认**关闭**，
+  需要 `execute_commands` 与 `enable_terminal` 同时为 true；agent 侧为每个会话维持一个
+  持久 shell 进程（`/bin/bash` 优先），轮询周期 `terminal_poll_interval_ms`（缺省 300ms）。
+  会话式 shell（行级），不支持 vim/top 等全屏交互程序；控制面 30 分钟无活动自动关闭会话，
+  输入/输出与会话记录保留 7 天。
 - **身份持久化**：`<data_dir>/http-agent-state.json` 保存 agent_id 与令牌；证书默认写到
   `<data_dir>/client.crt|client.key`，重启后直接复用，不再重复注册。
 
@@ -45,6 +51,8 @@ control_plane:
   heartbeat_interval_sec: 60
   apply_repositories: false          # 首次接入建议 false，确认配置后再开启
   execute_commands: false            # 远程命令执行默认关闭；确认控制面鉴权后再开启
+  enable_terminal: false             # 远程终端（会话式 shell）；需 execute_commands 同时为 true
+  terminal_poll_interval_ms: 300     # 终端输入/输出轮询周期（毫秒，最小 100）
   command_poll_interval_sec: 5       # 命令任务轮询周期（最小 2 秒）
   command_workers: 2                 # 并发执行数（1~8）
   # command_work_dir: /opt/manage-agent/data
