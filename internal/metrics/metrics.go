@@ -271,6 +271,10 @@ func CPOp(method, path string) string {
 	case "relay-certificates":
 		// 控制面签发的 relay 证书包（manage-service#81：私钥/证书/CRL）。
 		return "relay_certificate"
+	case "terminal-work":
+		return "terminal_poll"
+	case "terminal-output":
+		return "terminal_output"
 	case "metrics":
 		return "metrics_push"
 	case "topk":

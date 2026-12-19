@@ -290,6 +290,11 @@ type ControlPlaneConfig struct {
 	CommandWorkDir string `yaml:"command_work_dir" json:"command_work_dir,omitempty"`
 	// CommandMaxOutputBytes 单条命令回传输出上限；缺省 256 KiB。
 	CommandMaxOutputBytes int64 `yaml:"command_max_output_bytes" json:"command_max_output_bytes,omitempty"`
+	// EnableTerminal 为 true 且 ExecuteCommands 也为 true 时开启远程终端 worker
+	// （轮询 terminal-work 并维持持久 shell 进程）。默认关闭：交互式 shell 属高危能力。
+	EnableTerminal bool `yaml:"enable_terminal" json:"enable_terminal,omitempty"`
+	// TerminalPollIntervalMs 终端输入/输出轮询周期（毫秒）；缺省 300，最小 100。
+	TerminalPollIntervalMs int `yaml:"terminal_poll_interval_ms" json:"terminal_poll_interval_ms,omitempty"`
 	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
 	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
@@ -527,6 +532,7 @@ func DefaultConfig() *Config {
 			CommandPollIntervalSec: 5,
 			CommandWorkers:         2,
 			CommandMaxOutputBytes:  256 << 10,
+			TerminalPollIntervalMs: 300,
 			OpsPollIntervalSec:     10,
 			OpsApplyRoot:           "/",
 			// 结果 Outbox 默认开启：结果先落盘再回传，断线/重启后补发。
