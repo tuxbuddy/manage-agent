@@ -85,6 +85,8 @@ type Loop struct {
 	swapper  *Swapper
 	fs       FileSystem
 	settings *Settings
+	// idleCheckInterval 是 disabled 空转检查周期；0 = 缺省 5 分钟（测试注入用）。
+	idleCheckInterval time.Duration
 }
 
 // NewLoop 构造自更新轮询器。
@@ -147,13 +149,59 @@ func newHTTPClient(cfg LoopConfig) *http.Client {
 	return &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
 }
 
+// disabledIdleCheckInterval 是 disabled 状态下的空转检查周期（#121）：配置
+// 热推送把 self_update.enabled 从 false 翻成 true 后，轮询循环必须能自行
+// 进入正常节奏——旧实现在启动时 disabled 直接 return，热启用永远不生效。
+// Loop.idleCheckInterval 字段可注入，测试里压短。
+const disabledIdleCheckInterval = 5 * time.Minute
+
 // Run 周期执行自更新轮询；失败时指数退避（1m → 30m 封顶）。
+// 启动时 disabled 不再直接退出（#121）：转入低频空转检查，热启用后进入
+// 正常轮询。整个状态机跑在单个 goroutine 里，enabled 任意次翻转
+// （false→true→false→true）都不会产生重复循环。
 func (l *Loop) Run(ctx context.Context) {
-	if !l.effective().Enabled {
+	if l.effective().Enabled {
+		l.pollLoop(ctx)
 		return
 	}
+	l.idleLoop(ctx)
+}
+
+// idleLoop disabled 状态的空转检查：每 idleCheckInterval 看一次总开关，
+// 打开即转入正常轮询；ctx 取消退出。
+func (l *Loop) idleLoop(ctx context.Context) {
+	interval := l.idleCheckInterval
+	if interval <= 0 {
+		interval = disabledIdleCheckInterval
+	}
+	l.log.Info("self-update disabled; waiting for hot enable", "check_interval", interval)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if l.effective().Enabled {
+				l.pollLoop(ctx)
+				return
+			}
+		}
+	}
+}
+
+// pollLoop 正常轮询循环。热关闭（enabled 翻回 false）时不再按轮询周期空转，
+// 转回 idleLoop 低频检查。
+func (l *Loop) pollLoop(ctx context.Context) {
 	backoff := time.Minute
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if !l.effective().Enabled {
+			l.idleLoop(ctx)
+			return
+		}
 		err := l.RunOnce(ctx)
 		wait := l.effective().PollInterval
 		if err != nil {
