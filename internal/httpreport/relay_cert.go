@@ -110,6 +110,7 @@ func writeFileAtomic0600(path string, data []byte) error {
 
 // refreshRelayCRL 若本机已启用控制面中继证书（存在 crl.pem），从
 // /api/v1/agent-ca/crl 拉取最新 CRL 并原子更新；未启用时零请求。
+// 条件请求 304（#122）视为未变化：不写盘、不打扰 relay 重载。
 func refreshRelayCRL(ctx context.Context, client *Client, dataDir string) error {
 	path := filepath.Join(dataDir, "relay", "tls", "crl.pem")
 	if _, err := os.Stat(path); err != nil {
@@ -118,9 +119,12 @@ func refreshRelayCRL(ctx context.Context, client *Client, dataDir string) error 
 		}
 		return err
 	}
-	fresh, err := client.FetchCRL(ctx)
+	fresh, notModified, err := client.FetchCRLIfModified(ctx)
 	if err != nil {
 		return err
+	}
+	if notModified {
+		return nil
 	}
 	current, _ := os.ReadFile(path)
 	if bytes.Equal(current, fresh) {
@@ -130,29 +134,26 @@ func refreshRelayCRL(ctx context.Context, client *Client, dataDir string) error 
 }
 
 // runRelayCRLRefreshLoop 周期刷新中继 CRL 文件；relay 插件按 mtime 惰性重载，
-// 吊销后的新握手在下一次刷新后即拒绝。
+// 吊销后的新握手在下一次刷新后即拒绝。周期带 ±15% 抖动（#122：固定 30s
+// 全量下载改为条件请求 + 相位错开，控制面不可达时不会同相重试）。
 func runRelayCRLRefreshLoop(ctx context.Context, client *Client, dataDir string, log logx.Logger) {
-	ticker := time.NewTicker(relayCRLRefreshInterval)
-	defer ticker.Stop()
 	lastErr := ""
 	lastWarnAt := time.Time{}
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := refreshRelayCRL(ctx, client, dataDir); err != nil {
-				// 同一个错误（例如控制面 agent CA 未配置）不按 30s 刷屏：
-				// 仅在错误内容变化或距上次告警超过 10 分钟时再 Warn。
-				msg := err.Error()
-				if msg != lastErr || time.Since(lastWarnAt) >= 10*time.Minute {
-					log.Warn("refresh relay CRL failed", logx.ErrKey, err)
-					lastErr = msg
-					lastWarnAt = time.Now()
-				}
-			} else {
-				lastErr = ""
+		if err := refreshRelayCRL(ctx, client, dataDir); err != nil {
+			// 同一个错误（例如控制面 agent CA 未配置）不按 30s 刷屏：
+			// 仅在错误内容变化或距上次告警超过 10 分钟时再 Warn。
+			msg := err.Error()
+			if msg != lastErr || time.Since(lastWarnAt) >= 10*time.Minute {
+				log.Warn("refresh relay CRL failed", logx.ErrKey, err)
+				lastErr = msg
+				lastWarnAt = time.Now()
 			}
+		} else {
+			lastErr = ""
+		}
+		if !sleepAfter(ctx, jitterInterval(relayCRLRefreshInterval)) {
+			return
 		}
 	}
 }

@@ -3,6 +3,7 @@ package httpreport
 import (
 	"bytes"
 	"compress/zlib"
+	"encoding/binary"
 	"io"
 
 	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
@@ -69,8 +70,27 @@ func classifyTelemetry(data []byte) telemetryTier {
 	}
 }
 
+// telemetryTierForDataType 把已知 DataType 映射到层级（与 classifyTelemetry
+// 同口径）：供打包时已知类型的调用方（bpf stream 批次，#122）带外传入，
+// 免掉「自己压缩 → 再解压分类」的重复开销。
+func telemetryTierForDataType(dt agent.DataType) telemetryTier {
+	switch dt {
+	case agent.DataType_TMLogsType, agent.DataType_OTLPLogsType,
+		dataTypeBPFHistogram, dataTypeBPFKernelEvent, dataTypeRelayOpenEvent:
+		return tierEvents
+	case agent.DataType_TMByteType, agent.DataType_TMTsByteType:
+		return tierArtifacts
+	default:
+		return tierMetrics
+	}
+}
+
 // decodePluginDataType 解出载荷的 DataType；任何失败返回 0（Unspecified）。
+// 先走前缀快扫（#122），失败再整包解压+反序列化兜底。
 func decodePluginDataType(data []byte) agent.DataType {
+	if dt, ok := decodePluginDataTypeFast(data); ok {
+		return dt
+	}
 	zr, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return 0
@@ -85,4 +105,69 @@ func decodePluginDataType(data []byte) agent.DataType {
 		return 0
 	}
 	return pd.GetDataType()
+}
+
+// telemetryTypeScanWindow 是 DataType 快扫解压的前缀长度：PluginData 里
+// data_type 是 field 10，排在 name/version/attr/ip 等小头部之后、data
+// （field 11）大载荷之前，16KB 前缀足够覆盖头部。
+const telemetryTypeScanWindow = 16 << 10
+
+// decodePluginDataTypeFast 只解压 zlib 流的前缀并顺序扫 protobuf tag 到
+// data_type（field 10，varint），不做整包解压与反序列化（#122：分类每条
+// 载荷都跑，300 条小指标此前 55.7µs/229KB 垃圾）。扫描失败/截断返回
+// (0, false)，调用方回落整包解析，行为与历史一致。
+func decodePluginDataTypeFast(data []byte) (agent.DataType, bool) {
+	zr, err := zlib.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return 0, false
+	}
+	window := make([]byte, telemetryTypeScanWindow)
+	n, _ := io.ReadFull(zr, window) // 不足 16KB 的载荷读满即 ErrUnexpectedEOF，用已读部分
+	_ = zr.Close()
+	return scanPluginDataTypeTag(window[:n])
+}
+
+// scanPluginDataTypeTag 在已解压的 protobuf 字节里顺序扫 tag：跳过其它
+// 字段，命中 field 10 的 varint 返回其值。数据不足以跳过某个 length-delim
+// 字段时返回 (0, false)。
+func scanPluginDataTypeTag(raw []byte) (agent.DataType, bool) {
+	i := 0
+	for i < len(raw) {
+		tag, n := binary.Uvarint(raw[i:])
+		if n <= 0 {
+			return 0, false
+		}
+		i += n
+		fieldNum, wireType := tag>>3, tag&0x7
+		if fieldNum == 10 && wireType == 0 {
+			// proto varint 不是 zigzag：枚举值按无符号变长解码
+			//（负数枚举会被编码成 10 字节 varint，Uvarint 后强转 int32）。
+			v, n := binary.Uvarint(raw[i:])
+			if n <= 0 {
+				return 0, false
+			}
+			return agent.DataType(int32(v)), true
+		}
+		switch wireType {
+		case 0: // varint
+			_, n := binary.Uvarint(raw[i:])
+			if n <= 0 {
+				return 0, false
+			}
+			i += n
+		case 1: // 64-bit fixed
+			i += 8
+		case 5: // 32-bit fixed
+			i += 4
+		case 2: // length-delim
+			l, n := binary.Uvarint(raw[i:])
+			if n <= 0 || l > uint64(len(raw)-i-n) {
+				return 0, false
+			}
+			i += n + int(l)
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }

@@ -306,3 +306,75 @@ func TestPushMetricsData_NoServer(t *testing.T) {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
+
+// BenchmarkBuildMetricFrames 单帧 2000 条小指标的打包耗时（#122）：此前
+// 每追加一条就整帧重新 marshal（O(N²)，实测 8.17ms / 41.8MB 分配），
+// 改为增量预算后应近似线性（<1ms 量级）。
+func BenchmarkBuildMetricFrames(b *testing.B) {
+	items := make([]*agent.MetricsData, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		val := float64(i)
+		items = append(items, &agent.MetricsData{
+			TsNs: uint64(1000 + i),
+			Groups: []*agent.MetricGroup{
+				{Metrics: []*agent.Metric{
+					{Name: "probe.metric", NumValue: &val},
+				}},
+			},
+		})
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := buildMetricFrames("bench-plg", "v1", nil, items); err != nil {
+			b.Fatalf("buildMetricFrames: %v", err)
+		}
+	}
+}
+
+// TestBuildMetricFramesIncrementalBudget（#122）：增量预算打包后每帧仍是
+// 合法的 PluginData（解压后条目总数完整、可正常反序列化），分帧行为与
+// 整帧 marshal 口径一致（单帧 ≤ MaxDataLen）。
+func TestBuildMetricFramesIncrementalBudget(t *testing.T) {
+	items := make([]*agent.MetricsData, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		val := float64(i)
+		items = append(items, &agent.MetricsData{
+			TsNs: uint64(1000 + i),
+			Groups: []*agent.MetricGroup{
+				{Metrics: []*agent.Metric{
+					{Name: "probe.metric", NumValue: &val},
+				}},
+			},
+		})
+	}
+	frames, err := buildMetricFrames("inc-plg", "v1", nil, items)
+	if err != nil {
+		t.Fatalf("buildMetricFrames: %v", err)
+	}
+	if len(frames) == 0 {
+		t.Fatal("no frames produced")
+	}
+	total := 0
+	for i, frame := range frames {
+		zr, err := zlib.NewReader(bytes.NewReader(frame))
+		if err != nil {
+			t.Fatalf("frame %d: open zlib: %v", i, err)
+		}
+		raw, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			t.Fatalf("frame %d: read zlib: %v", i, err)
+		}
+		var pd agent.PluginData
+		if err := proto.Unmarshal(raw, &pd); err != nil {
+			t.Fatalf("frame %d: unmarshal: %v", i, err)
+		}
+		if len(raw) > MaxDataLen {
+			t.Fatalf("frame %d marshaled size %d exceeds MaxDataLen %d", i, len(raw), MaxDataLen)
+		}
+		total += len(pd.Data)
+	}
+	if total != len(items) {
+		t.Fatalf("entries across frames = %d, want %d", total, len(items))
+	}
+}

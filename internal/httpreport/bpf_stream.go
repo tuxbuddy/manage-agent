@@ -414,9 +414,21 @@ func (s *BPFStreamSink) emitBatch(batch streamBatch) {
 			"plugin", batch.pluginName, "data_type", int(batch.dataType), logx.ErrKey, err)
 		return
 	}
-	if err := s.reporter.Report(payload, 0); err != nil {
+	// 层级带外传入（#122）：data_type 打包时已知，避免 Report 再把
+	// 自己刚压好的批次解压解析一遍。旧 TCP 模式的 sink 不支持时回落
+	// Report（其内部分类与这里的映射同口径，只是多一次解压）。
+	tiered, ok := s.reporter.(interface {
+		ReportAsTier(data []byte, taskID uint64, tier telemetryTier) error
+	})
+	var reportErr error
+	if ok {
+		reportErr = tiered.ReportAsTier(payload, 0, telemetryTierForDataType(batch.dataType))
+	} else {
+		reportErr = s.reporter.Report(payload, 0)
+	}
+	if reportErr != nil {
 		s.log.Warn("report bpf stream batch failed",
-			"plugin", batch.pluginName, "data_type", int(batch.dataType), logx.ErrKey, err)
+			"plugin", batch.pluginName, "data_type", int(batch.dataType), logx.ErrKey, reportErr)
 	}
 }
 

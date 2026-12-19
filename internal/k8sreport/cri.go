@@ -13,6 +13,7 @@ package k8sreport
 import (
 	"context"
 	"os"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -46,18 +47,44 @@ func DetectSocket(stat func(string) (os.FileInfo, error)) string {
 	return ""
 }
 
-// listContainers 列举 pod sandbox 与容器并做关联：container → sandbox →
-// pod（namespace / 名字 / uid 来自 sandbox 元数据与标签）。连接惰性建立，
-// 真实错误由 RPC 暴露。
-func listContainers(ctx context.Context, socket string) ([]ContainerRecord, error) {
+// criClient 按 socket 复用惰性 CRI 连接（#122）：非容器节点每轮采集重建
+// grpc.NewClient 是纯浪费；连接进程级复用（grpc.ClientConn 自带断线重连，
+// 运行时重启后自动恢复）。socket 变化（如测试注入）时关闭旧连接。
+var (
+	criMu         sync.Mutex
+	criConn       *grpc.ClientConn
+	criConnSocket string
+)
+
+func criClient(socket string) (runtimeapi.RuntimeServiceClient, error) {
+	criMu.Lock()
+	defer criMu.Unlock()
+	if criConn != nil && criConnSocket == socket {
+		return runtimeapi.NewRuntimeServiceClient(criConn), nil
+	}
+	if criConn != nil {
+		_ = criConn.Close()
+		criConn = nil
+	}
 	conn, err := grpc.NewClient("unix://"+socket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
-	client := runtimeapi.NewRuntimeServiceClient(conn)
+	criConn = conn
+	criConnSocket = socket
+	return runtimeapi.NewRuntimeServiceClient(conn), nil
+}
+
+// listContainers 列举 pod sandbox 与容器并做关联：container → sandbox →
+// pod（namespace / 名字 / uid 来自 sandbox 元数据与标签）。连接惰性建立
+// 且按 socket 复用，真实错误由 RPC 暴露。
+func listContainers(ctx context.Context, socket string) ([]ContainerRecord, error) {
+	client, err := criClient(socket)
+	if err != nil {
+		return nil, err
+	}
 
 	sandboxResp, err := client.ListPodSandbox(ctx, &runtimeapi.ListPodSandboxRequest{})
 	if err != nil {

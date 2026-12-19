@@ -54,6 +54,12 @@ type Client struct {
 	// 上报（terminal_enabled 字段，manage-service#96 消费）。
 	terminalEnabled atomic.Bool
 
+	// crlETag / crlLastModified 是 CRL 条件请求验证器（#122：CRL 很少变化，
+	// 此前每 30s 固定全量下载最大 1MB 且无抖动）。仅 CRL 刷新 goroutine
+	// 读写，无需加锁。
+	crlETag         string
+	crlLastModified string
+
 	// reach 是控制面可达性回调（#43 离线探测）。
 	reach reachability
 }
@@ -327,6 +333,15 @@ func (c *Client) RelayCertificate(ctx context.Context, agentID, certID uint64) (
 // FetchCRL 拉取公开的 agent CA CRL（/api/v1/agent-ca/crl，返回原始 PEM 而非
 // JSON envelope；中继证书与 agent 客户端证书共用同一 CA/CRL）。
 func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
+	body, _, err := c.FetchCRLIfModified(ctx)
+	return body, err
+}
+
+// FetchCRLIfModified 是带条件请求头的 CRL 拉取：304 时返回
+// (nil, true, nil)——内容未变化，无需写盘、无需触发 relay 重载。
+// 200 时记录 ETag / Last-Modified 供下一轮使用；控制面不支持条件请求时
+// 行为与无条件 GET 一致。
+func (c *Client) FetchCRLIfModified(ctx context.Context) ([]byte, bool, error) {
 	resp, err := httpjson.DoRaw(ctx, c.http, httpjson.Request{
 		Method: http.MethodGet,
 		URL:    c.baseURL + "/api/v1/agent-ca/crl",
@@ -334,27 +349,43 @@ func (c *Client) FetchCRL(ctx context.Context) ([]byte, error) {
 			if c.agentTokenValue() != "" {
 				h.Set("X-Agent-Token", c.agentTokenValue())
 			}
+			if c.crlETag != "" {
+				h.Set("If-None-Match", c.crlETag)
+			}
+			if c.crlLastModified != "" {
+				h.Set("If-Modified-Since", c.crlLastModified)
+			}
 		},
 	}, 1<<20)
 	if err != nil {
 		c.recordReach(false)
-		return nil, err
+		return nil, false, err
 	}
 	c.recordReach(true)
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		// 错误体是控制面 JSON envelope，含每次请求都会变化的 trace_id；
 		// 只保留稳定的 code/message，调用方（CRL 刷新循环）才能按错误内容
 		// 去重告警，不会因 trace_id 变化每 30s 刷屏。
 		var env envelope
 		if len(resp.Body) > 0 && json.Unmarshal(resp.Body, &env) == nil && env.Message != "" {
-			return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, env.Message)
+			return nil, false, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, env.Message)
 		}
-		return nil, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(resp.Body), 200))
+		return nil, false, fmt.Errorf("fetch CRL: HTTP %d: %s", resp.StatusCode, truncate(string(resp.Body), 200))
 	}
 	if len(bytes.TrimSpace(resp.Body)) == 0 {
-		return nil, errors.New("fetch CRL: empty response")
+		return nil, false, errors.New("fetch CRL: empty response")
 	}
-	return resp.Body, nil
+	// 记录验证器（服务端给哪个用哪个；都没有时条件请求退化为全量）。
+	if v := resp.Header.Get("ETag"); v != "" {
+		c.crlETag = v
+	}
+	if v := resp.Header.Get("Last-Modified"); v != "" {
+		c.crlLastModified = v
+	}
+	return resp.Body, false, nil
 }
 
 // Heartbeat 刷新节点心跳。

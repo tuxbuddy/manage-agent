@@ -19,6 +19,11 @@ type Config struct {
 var globalLogger logx.Logger
 
 // Init 初始化日志记录器并返回它。
+//
+// log.output 指向文件时（#122）：文件按追加方式打开且 agent 不内置轮转——
+// 日志量与运行时长成正比，板端等于持续写 flash。生产部署必须配合外部
+// 轮转（logrotate 配 copytruncate，或 systemd 场景直接用 stdout + journald
+// 限幅）；需要落盘时优先 stdout + journald 而不是裸文件。
 func Init(cfg Config) logx.Logger {
 	level := logx.ParseLogLevelOr(cfg.Level, logx.LevelInfo)
 	if cfg.Output == "" || cfg.Output == "stdout" {

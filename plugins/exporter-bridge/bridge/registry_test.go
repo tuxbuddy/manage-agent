@@ -3,6 +3,7 @@ package bridge
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestSeriesRegistryConflict(t *testing.T) {
@@ -52,5 +53,39 @@ func TestSeriesSignatureStable(t *testing.T) {
 	}
 	if SeriesSignature("m", nil) != "m" {
 		t.Errorf("no-label signature = name itself")
+	}
+}
+
+// TestSeriesRegistrySweepIdle（#122）：长期未再认领的签名被淘汰，
+// 之后同名签名可被其他 exporter 认领；活跃签名不受影响。
+func TestSeriesRegistrySweepIdle(t *testing.T) {
+	reg := NewSeriesRegistry()
+	if err := reg.Claim("a", "active", nil); err != nil {
+		t.Fatalf("Claim active: %v", err)
+	}
+	if err := reg.Claim("a", "jittered", map[string]string{"path": "/x"}); err != nil {
+		t.Fatalf("Claim jittered: %v", err)
+	}
+	// 时间倒拨：jittered 签名 2 个周期没被认领，active 刚刚认领。
+	reg.mu.Lock()
+	sig := SeriesSignature("jittered", map[string]string{"path": "/x"})
+	old := reg.lastSeen[sig]
+	reg.lastSeen[sig] = old.Add(-2 * time.Minute)
+	reg.mu.Unlock()
+
+	if removed := reg.SweepIdle(time.Minute); removed != 1 {
+		t.Fatalf("SweepIdle removed = %d, want 1", removed)
+	}
+	// active 仍在：同 owner 幂等命中。
+	if err := reg.Claim("a", "active", nil); err != nil {
+		t.Fatalf("active claimed: %v", err)
+	}
+	// jittered 已出表：b 可接管。
+	if err := reg.Claim("b", "jittered", map[string]string{"path": "/x"}); err != nil {
+		t.Fatalf("jittered should be reclaimable after sweep: %v", err)
+	}
+	// idle<=0：不淘汰（防御）。
+	if n := reg.SweepIdle(0); n != 0 {
+		t.Fatalf("SweepIdle(0) = %d, want 0", n)
 	}
 }

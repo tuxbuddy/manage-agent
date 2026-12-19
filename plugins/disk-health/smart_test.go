@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -159,5 +161,48 @@ func TestSmartCollectorSuccess(t *testing.T) {
 	}
 	if data.Pending != 7 || data.Source != "smartctl-ata" {
 		t.Fatalf("数据错误: %+v", data)
+	}
+}
+
+// exitCodeErr 构造携带真实退出码的 *exec.ExitError（smartctl 位掩码判定用）。
+func exitCodeErr(t *testing.T, code int) error {
+	t.Helper()
+	if code == 0 {
+		return nil
+	}
+	return exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+}
+
+// TestSmartCollectorStandbySkip（#122）：`smartctl -n standby` 遇休眠盘以
+// 退出码 bit 6（=64）退出、无属性输出 → 按「跳过」返回 (nil, "")，
+// 不产生 degraded reason。
+func TestSmartCollectorStandbySkip(t *testing.T) {
+	c := smartCollectorFixture("/usr/sbin/smartctl", "", func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		hasStandby := false
+		for _, a := range args {
+			if a == "-n" {
+				hasStandby = true
+			}
+		}
+		if !hasStandby {
+			t.Fatal("smartctl 必须带 -n standby，避免唤醒休眠盘")
+		}
+		return []byte("Device is in STANDBY mode, skipping...\n"), exitCodeErr(t, 64)
+	})
+	data, reason := c.collect(context.Background(), "sda")
+	if data != nil || reason != "" {
+		t.Fatalf("休眠盘应跳过（nil, 空reason）: %+v %q", data, reason)
+	}
+}
+
+// TestSmartCollectorDeviceOpenStillFailure（#122）：退出码 bit 1（=2，设备
+// 打开失败，如 USB 桥不识别）不是低功耗跳过，必须如实上报 degraded reason。
+func TestSmartCollectorDeviceOpenStillFailure(t *testing.T) {
+	c := smartCollectorFixture("/usr/sbin/smartctl", "", func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte("Unknown USB bridge\n"), exitCodeErr(t, 2)
+	})
+	data, reason := c.collect(context.Background(), "sda")
+	if data != nil || !strings.Contains(reason, "usb bridge") {
+		t.Fatalf("设备打开失败仍是失败: %+v %q", data, reason)
 	}
 }

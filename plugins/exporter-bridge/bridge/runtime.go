@@ -61,6 +61,10 @@ const (
 	StatusRunning     = "running"
 )
 
+// seriesIdleEvictionRounds 是签名 idle 淘汰的抓取周期数（#122）：
+// 连续这么多个周期没被认领的签名从冲突注册表里淘汰。
+const seriesIdleEvictionRounds = 10
+
 // exporterRun 是一个启用实例的运行时载体。
 type exporterRun struct {
 	cfg       *Exporter
@@ -313,6 +317,10 @@ func (r *Runtime) waitSourceReady(run *exporterRun) bool {
 func (r *Runtime) round(run *exporterRun) {
 	r.sem <- struct{}{}
 	defer func() { <-r.sem }()
+
+	// 签名淘汰（#122）：连续多个抓取周期未被再认领的签名出表，
+	// 标签值抖动的 exporter 不再让冲突注册表无界增长。
+	r.reg.SweepIdle(seriesIdleEvictionRounds * run.interval)
 
 	start := time.Now()
 	body, err := Fetch(r.ctx, r.client, run.scrapeURL, r.g.MaxBodyBytes)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/oekit/logx"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/plugins/sdk"
@@ -29,6 +31,7 @@ const (
 	DataLenSize = 4
 	// MaxMessageLen 单次推送允许的最大数据长度（200KB）。
 	MaxMessageLen = 200 * 1024
+
 	// DefaultPluginTaskID 是通过 Unix socket 推送的插件数据上报时使用的默认 task ID。
 	//
 	// 历史实现：所有插件数据都固定以该 task ID 上报（原为硬编码魔数 10001）。
@@ -38,6 +41,24 @@ const (
 	// handshakeWriteTimeout 是握手应答的写超时；插件卡死不能拖住 handleConn。
 	handshakeWriteTimeout = 3 * time.Second
 )
+
+// readDeadlineConfig 承载两类读超时（#122）：
+//   - handshake：握手/首帧读超时，连上不发的连接不再永久占住
+//     goroutine + fd（首帧之后由 idle 接管）；
+//   - idle：空闲连接断开阈值，SDK 正常按采集周期持续发帧，不会命中。
+//
+// 用原子量而非包级裸变量：测试需要注入短超时，在途 handleConn 并发读
+// 裸变量会构成数据竞争。
+type readDeadlineConfig struct {
+	handshake time.Duration
+	idle      time.Duration
+}
+
+var readDeadlines atomic.Value // readDeadlineConfig
+
+func init() {
+	readDeadlines.Store(readDeadlineConfig{handshake: 10 * time.Second, idle: 10 * time.Minute})
+}
 
 // Server 是接收本机插件推送数据的 Unix 域套接字服务器。
 // 服务器仅处理本机插件进程的连接，接收到的二进制负载会原样转交给 Reporter。
@@ -184,11 +205,24 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		default:
 		}
 
+		// 读超时（#122）：首帧前用较紧的握手超时，之后每帧重置空闲阈值——
+		// 挂住的插件连接不再永久占住 goroutine + fd。超时错误按 info 记一条
+		// 后断开（常态是插件卡死/网络半开，不是服务端错误）。
+		deadlineCfg := readDeadlines.Load().(readDeadlineConfig)
+		deadline := time.Now().Add(deadlineCfg.idle)
+		if firstFrame {
+			deadline = time.Now().Add(deadlineCfg.handshake)
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			s.log.Error("Failed to set read deadline", logx.ErrKey, err)
+			return
+		}
+
 		// 先读插件名
 		pluginName := make([]byte, PluginNameLen)
 		if _, err := io.ReadFull(conn, pluginName); err != nil {
 			if err != io.EOF {
-				s.log.Error("Failed to read plugin name", logx.ErrKey, err)
+				readFailed(s, conn, "plugin name", err)
 			}
 			return
 		}
@@ -197,7 +231,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		dataLen := make([]byte, DataLenSize)
 		if _, err := io.ReadFull(conn, dataLen); err != nil {
 			if err != io.EOF {
-				s.log.Error("Failed to read data length", logx.ErrKey, err)
+				readFailed(s, conn, "data length", err)
 			}
 			return
 		}
@@ -212,7 +246,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		// 收到的数据是二进制串，直接上报
 		body := make([]byte, msgLen)
 		if _, err := io.ReadFull(conn, body); err != nil {
-			s.log.Error("Failed to read message body", "length", msgLen, logx.ErrKey, err)
+			readFailed(s, conn, "message body", err)
 			return
 		}
 
@@ -234,8 +268,8 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			s.recordRegistration(sdk.Registration{Plugin: name, At: time.Now()})
 		}
 
-		// 打印插件名和数据长度
-		s.log.Info("Received message",
+		// 每条插件消息一行此前是 info（#122），高频插件下日志无界；降到 Debug。
+		s.log.Debug("Received message",
 			"plugin", name,
 			"data_len", msgLen)
 		// 上报数据
@@ -350,4 +384,15 @@ func (s *Server) SDKRegistrations() []sdk.Registration {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Plugin < out[j].Plugin })
 	return out
+}
+
+// readFailed 统一处理读失败：读超时（空闲断开，#122）按 info 记录，
+// 其余按 error——插件卡死/半开连接是常态，不该按服务端错误刷 ERROR。
+func readFailed(s *Server, conn net.Conn, what string, err error) {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		s.log.Info("Plugin connection idle timeout, closing",
+			"remote", conn.RemoteAddr().String(), "stage", what)
+		return
+	}
+	s.log.Error("Failed to read "+what, "remote", conn.RemoteAddr().String(), logx.ErrKey, err)
 }

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,4 +546,68 @@ func (h *spoolCaptureHandler) has(substr string) bool {
 func newSpoolCaptureLogger() (*spoolCaptureHandler, logx.Logger) {
 	h := &spoolCaptureHandler{}
 	return h, logx.NewSlogLogger("spool-test", logx.WithHandler(h), logx.WithLevel(logx.LevelWarn))
+}
+
+// TestDecodePluginDataTypeFast（#122）：前缀快扫与整包解析对全量枚举
+// 取值一致；头部较大（>16KB attr）时回落整包，结果同样正确。
+func TestDecodePluginDataTypeFast(t *testing.T) {
+	cases := []agent.DataType{
+		agent.DataType_TMMetricsType,
+		agent.DataType_TMTracesType,
+		agent.DataType_TMLogsType,
+		agent.DataType_TMByteType,
+		agent.DataType_TMTsByteType,
+		agent.DataType_OTLPLogsType,
+		dataTypeBPFHistogram,
+		dataTypeBPFKernelEvent,
+		dataTypeRelayOpenEvent,
+	}
+	for _, dt := range cases {
+		pd := &agent.PluginData{
+			Name:     "plg",
+			Version:  "1",
+			DataType: dt,
+			Data:     [][]byte{[]byte("payload")},
+		}
+		raw, err := proto.Marshal(pd)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatalf("compress: %v", err)
+		}
+		_ = zw.Close()
+		fast, ok := decodePluginDataTypeFast(buf.Bytes())
+		if !ok || fast != dt {
+			t.Errorf("fast = %v (ok=%v), want %v", fast, ok, dt)
+		}
+		if got := decodePluginDataType(buf.Bytes()); got != dt {
+			t.Errorf("classify decode = %v, want %v", got, dt)
+		}
+	}
+
+	// 头部超窗口（attr ~17KB）：快扫截断回落整包，分类结果不受影响。
+	bigAttr := strings.Repeat("k", 32)
+	attr := make(map[string]string, 512)
+	for i := 0; i < 512; i++ {
+		attr[bigAttr+strconv.Itoa(i)] = bigAttr
+	}
+	pd := &agent.PluginData{
+		Name: "plg", Version: "1", Attr: attr,
+		DataType: dataTypeBPFKernelEvent,
+		Data:     [][]byte{[]byte("x")},
+	}
+	raw, err := proto.Marshal(pd)
+	if err != nil {
+		t.Fatalf("marshal big: %v", err)
+	}
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	if got := decodePluginDataType(buf.Bytes()); got != dataTypeBPFKernelEvent {
+		t.Fatalf("big-header decode = %v, want %v", got, dataTypeBPFKernelEvent)
+	}
 }

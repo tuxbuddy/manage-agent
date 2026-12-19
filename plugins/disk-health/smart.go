@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -36,6 +37,17 @@ func realSmartRun(ctx context.Context, bin string, args ...string) ([]byte, erro
 	return out, err
 }
 
+// smartctlPowerModeSkip 判断 smartctl 退出码是否为「设备处于低功耗模式被
+// -n standby 跳过」（manpage 位掩码 bit 6 = 64）。err 不是 *exec.ExitError
+// （测试注入的假错误等）时返回 false，按原失败路径处理。
+func smartctlPowerModeSkip(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return false
+	}
+	return exitErr.ExitCode()&0x40 != 0
+}
+
 // smartCollector 按设备收集 SMART；smartctl 优先，NVMe 设备在 smartctl
 // 缺失时回退 nvme-cli（issue #44 列举的两条工具链）。
 type smartCollector struct {
@@ -63,9 +75,17 @@ func (c *smartCollector) collect(ctx context.Context, dev string) (*SMARTData, s
 	var reasons []string
 
 	if c.smartctl != "" {
-		out, err := c.run(ctx, c.smartctl, "-A", devPath)
+		// -n standby（#122）：设备处于休眠时 smartctl 不做唤醒直接退出，
+		// 每小时一次的采集不再唤醒做了 spindown 的盘（节电策略不被打破）。
+		out, err := c.run(ctx, c.smartctl, "-n", "standby", "-A", devPath)
 		if data, ok := parseSmartctl(string(out)); ok {
 			return data, ""
+		}
+		// 退出码 bit 6（manpage 位掩码 = 64）：设备处于低功耗模式被跳过。
+		// 按「跳过」而不是失败处理：返回空 reason，主流程不计入 degraded。
+		// 注意 bit 1（=2，设备打开失败，如 USB 桥不识别）仍是失败，要如实上报。
+		if smartctlPowerModeSkip(err) {
+			return nil, ""
 		}
 		if err != nil {
 			reasons = append(reasons, "smartctl: "+firstLine(err.Error()))

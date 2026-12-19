@@ -230,6 +230,28 @@ func (r *PluginReporter) Report(data []byte, taskID uint64) error {
 	return nil
 }
 
+// ReportAsTier 按调用方给定的层级入队（#122）：bpf stream 批次在打包时
+// 已知 data_type，带外传入层级省掉「自己压缩 → 又立刻解压解析一遍」的
+// 重复开销。tier 传空时回落 classifyTelemetry。
+func (r *PluginReporter) ReportAsTier(data []byte, taskID uint64, tier telemetryTier) error {
+	if len(data) == 0 || r.agentID() == 0 {
+		return nil
+	}
+	if tier == "" {
+		return r.Report(data, taskID)
+	}
+	item := pendingReport{data: data, taskID: taskID}
+	switch tier {
+	case tierEvents:
+		r.enqueue(r.eventQ, item, tierEvents)
+	case tierArtifacts:
+		r.enqueue(r.artifactQ, item, tierArtifacts)
+	default:
+		r.enqueue(r.metricQ, item, tierMetrics)
+	}
+	return nil
+}
+
 // enqueue 把载荷推入层级队列；队列满时的策略按层级区分：
 //   - metrics：丢最旧保最新（可聚合），计入 dropped{metrics,queue_overflow}；
 //   - events/artifacts：落盘 spool（时间戳随载荷保留）；落盘失败才丢弃。

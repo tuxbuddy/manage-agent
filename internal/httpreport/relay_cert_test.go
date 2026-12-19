@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,6 +286,63 @@ func TestRefreshRelayCRL(t *testing.T) {
 	}
 	if info, err := os.Stat(crlPath); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("crl mode after second refresh = %o err=%v", info.Mode().Perm(), err)
+	}
+}
+
+// TestFetchCRLIfModified 条件请求（#122）：首次 200 + ETag；携带
+// If-None-Match 的下一次请求命中 304 → notModified=true、零载荷；
+// CRL 变化后 ETag 更新、重新返回 200 全量。
+func TestFetchCRLIfModified(t *testing.T) {
+	const crlV1 = "-----BEGIN X509 CRL-----V1-----"
+	const crlV2 = "-----BEGIN X509 CRL-----V2-----"
+	etag := `"crl-1"`
+	var mu sync.Mutex
+	var seenIfNoneMatch []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/agent-ca/crl", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenIfNoneMatch = append(seenIfNoneMatch, r.Header.Get("If-None-Match"))
+		current := crlV1
+		if etag == `"crl-2"` {
+			current = crlV2
+		}
+		mu.Unlock()
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write([]byte(current))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	body, notModified, err := client.FetchCRLIfModified(context.Background())
+	if err != nil || notModified || string(body) != crlV1 {
+		t.Fatalf("first fetch: body=%q notModified=%v err=%v", body, notModified, err)
+	}
+	// 第二次：验证器命中 304。
+	body, notModified, err = client.FetchCRLIfModified(context.Background())
+	if err != nil || !notModified || body != nil {
+		t.Fatalf("second fetch: body=%q notModified=%v err=%v, want 304", body, notModified, err)
+	}
+	// CRL 更新：ETag 变化后恢复 200 全量。
+	mu.Lock()
+	etag = `"crl-2"`
+	mu.Unlock()
+	body, notModified, err = client.FetchCRLIfModified(context.Background())
+	if err != nil || notModified || string(body) != crlV2 {
+		t.Fatalf("third fetch: body=%q notModified=%v err=%v", body, notModified, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenIfNoneMatch) != 3 || seenIfNoneMatch[0] != "" ||
+		seenIfNoneMatch[1] != `"crl-1"` || seenIfNoneMatch[2] != `"crl-1"` {
+		t.Fatalf("If-None-Match sequence = %v", seenIfNoneMatch)
 	}
 }
 

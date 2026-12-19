@@ -116,7 +116,8 @@ func (w *Worker) Start() {
 					if err != nil {
 						logger.Error("Failed to push metrics, metric size: %d, error: %v", len(toPush), err)
 					} else {
-						logger.Info("Pushed %d metrics successfully", len(toPush))
+						// 逐 push 日志降到 Debug（#122）：缺省 info 级别下每 10s 一条约 1 万行/天。
+						logger.Debug("Pushed %d metrics successfully", len(toPush))
 					}
 
 					// 节流证据与指标分通道推送（data_type=42）：指标失败
@@ -163,7 +164,8 @@ func (w *Worker) collectData() {
 	timestamp := time.Now()
 	metrics := w.manager.Collect()
 	if len(metrics) == 0 {
-		logger.Info("No metrics collected")
+		// 逐 tick 日志降到 Debug（#122）：空 tick 在非容器节点是常态，info 级别刷屏。
+		logger.Debug("No metrics collected")
 		return
 	}
 
@@ -176,7 +178,8 @@ func (w *Worker) collectData() {
 		logger.Warn("Metric buffer overflow, dropped %d oldest metrics", dropped)
 	}
 	w.mu.Unlock()
-	logger.Info("Collected %d metrics at %s", len(metrics), timestamp.Format("2006-01-02 15:04:05"))
+	// 逐 tick 日志降到 Debug（#122）：每 10s 一条在缺省 info 级别下约 1 万行/天。
+	logger.Debug("Collected %d metrics at %s", len(metrics), timestamp.Format("2006-01-02 15:04:05"))
 
 	// 节流证据面独立节流（throttleInterval），与指标 tick 解耦。
 	w.collectThrottle()

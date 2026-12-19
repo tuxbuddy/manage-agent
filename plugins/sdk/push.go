@@ -202,9 +202,9 @@ func buildMetricFrames(pluginName, version string, attr map[string]string, items
 			}
 			currentSize = maxFrameOverhead
 		}
-		// proto 输出中每个条目除自身字节外还有少量 tag/长度前缀开销，
-		// 预留余量后再按序列化后的总大小判定。
-		if currentSize+len(entry) > MaxDataLen-256 {
+		// proto 输出中每个条目除自身字节外还有少量 tag/长度前缀开销
+		//（增量预算按每条目 8 字节计入），预留余量后按估算大小判定。
+		if currentSize+len(entry)+8 > MaxDataLen-256 {
 			if err := flush(); err != nil {
 				return nil, err
 			}
@@ -217,12 +217,11 @@ func buildMetricFrames(pluginName, version string, attr map[string]string, items
 			currentSize = maxFrameOverhead
 		}
 		current.Data = append(current.Data, entry)
-		// 用真实序列化大小校准预算（tag 开销按每条目 16 字节估算）。
-		raw, err := proto.Marshal(current)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal plugin data: %v", err)
-		}
-		currentSize = len(raw) + 16
+		// 增量累加预算（#122）：整帧重新 marshal 的代价随单帧条目数二次
+		// 增长。proto 每条目的 tag+varint 长度前缀 ≤4 字节，按 8 字节预算
+		// 只会高估（帧更早 flush），不会超限；真实大小只在 flush 时 marshal
+		// 一次。
+		currentSize += len(entry) + 8
 	}
 	if err := flush(); err != nil {
 		return nil, err

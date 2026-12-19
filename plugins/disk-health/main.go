@@ -244,7 +244,9 @@ func collectAllEnv(ctx context.Context, env collectEnv, lookback time.Duration, 
 		}
 		if sd != nil {
 			smartOK++
-		} else {
+		} else if reason != "" {
+			// sd==nil 且 reason==""：standby 跳过（#122，休眠盘未唤醒），
+			// 不是采集失败，不计入 degraded 列表。
 			smartErrs = append(smartErrs, dev+": "+reason)
 		}
 
