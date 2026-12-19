@@ -265,6 +265,47 @@ func runProcessTopKLoop(ctx context.Context, client *Client, agentID func() uint
 	}
 }
 
+// uploadInventory 把一轮采集到的清单上传到控制面（最多 3 次尝试）。
+// 每轮重试都重新读取当前 agent id：401 自愈重注册是并发的，捕获旧 id
+// 会让后续重试继续打旧路径并全部 401（#108）。返回是否最终成功。
+func uploadInventory(ctx context.Context, client *Client, agentID func() uint64,
+	inventory Inventory, started time.Time, log logx.Logger,
+) bool {
+	// 清单上报此前无任何重试，单次网络抖动就丢掉整轮采集（重跑 rpm -qa 成本高）。
+	err := retry.Do(ctx, retry.Config{
+		Attempts: 3,
+		Delay:    time.Second,
+		Linear:   true,
+	}, func(attempt int) error {
+		id := agentID()
+		if id == 0 {
+			return errors.New("agent identity not ready")
+		}
+		err := client.UploadInventory(ctx, id, inventory)
+		if err == nil {
+			metrics.InventoryUploadsTotal.WithLabelValues("success").Inc()
+			metrics.InventoryLastSuccess.SetToCurrentTime()
+			metrics.InventoryDuration.Observe(time.Since(started).Seconds())
+			if ctx.Err() == nil {
+				log.Info("inventory uploaded", "packages", len(inventory.Packages))
+			}
+			return nil
+		}
+		metrics.InventoryUploadsTotal.WithLabelValues("error").Inc()
+		if ctx.Err() == nil {
+			log.Warn("upload inventory failed",
+				"attempt", attempt, logx.ErrKey, err)
+		}
+		return err
+	})
+	if err == nil || ctx.Err() != nil {
+		return err == nil
+	}
+	metrics.InventoryDuration.Observe(time.Since(started).Seconds())
+	log.Warn("inventory upload failed after retries; will retry soon", logx.ErrKey, err)
+	return false
+}
+
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
 	pluginServer *dc.Server,
@@ -273,54 +314,37 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 	if interval < 5*time.Minute {
 		interval = 6 * time.Hour
 	}
-	collector := func() {
-		id := agentID()
-		if id == 0 {
-			return
+	collector := func() bool {
+		if agentID() == 0 {
+			return false
 		}
 		started := time.Now()
 		inventory := CollectInventory(dataDir, plugins)
 		// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
 		// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
 		mergeSDKRegistrations(inventory.Plugins, pluginServer)
-		// 清单上报此前无任何重试，单次网络抖动就丢掉整轮采集（重跑 rpm -qa 成本高）。
-		err := retry.Do(ctx, retry.Config{
-			Attempts: 3,
-			Delay:    time.Second,
-			Linear:   true,
-		}, func(attempt int) error {
-			err := client.UploadInventory(ctx, id, inventory)
-			if err == nil {
-				metrics.InventoryUploadsTotal.WithLabelValues("success").Inc()
-				metrics.InventoryLastSuccess.SetToCurrentTime()
-				metrics.InventoryDuration.Observe(time.Since(started).Seconds())
-				if ctx.Err() == nil {
-					log.Info("inventory uploaded", "packages", len(inventory.Packages))
+		return uploadInventory(ctx, client, agentID, inventory, started, log)
+	}
+	// 冷启动/自愈重注册窗口内注册可能还没完成（agentID()==0 或旧 token 401），
+	// 失败后短退避重试而不是等到下一个 6h 常规周期（#108）。
+	const retryAfterFailure = 30 * time.Second
+	go func() {
+		wait := time.Duration(0)
+		for {
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
 				}
-				return nil
 			}
-			metrics.InventoryUploadsTotal.WithLabelValues("error").Inc()
-			if ctx.Err() == nil {
-				log.Warn("upload inventory failed",
-					"attempt", attempt, logx.ErrKey, err)
+			if collector() {
+				wait = jitterInterval(interval)
+			} else {
+				wait = jitterInterval(retryAfterFailure)
 			}
-			return err
-		})
-		if err == nil || ctx.Err() != nil {
-			return
 		}
-		metrics.InventoryDuration.Observe(time.Since(started).Seconds())
-		log.Warn("inventory upload dropped after retries", logx.ErrKey, err)
-	}
-	go collector()
-	ticker := time.NewTicker(jitterInterval(interval))
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			collector()
-		}
-	}
+	}()
 }
