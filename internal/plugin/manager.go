@@ -810,8 +810,17 @@ func (m *Manager) Stop() {
 	}
 	m.daemonWG.Wait()
 
-	// 退出所有正在执行的插件（cron 残余；daemon 已由守护循环停掉）
+	// 退出所有正在执行的插件（cron 残余；daemon 已由守护循环停掉）。
+	// 与上面 daemon 段同口径：先在锁下对运行表取快照再放锁遍历——
+	// 监控循环要等末尾 innerCancel 才退出，直接遍历原表会与
+	// CleanupRunningPlugins 的删除并发（#116，-race/运行时均可能 fatal）。
+	m.Lock.Lock()
+	rps := make([]*RunningPlugin, 0, len(m.RunningPlugins))
 	for _, rp := range m.RunningPlugins {
+		rps = append(rps, rp)
+	}
+	m.Lock.Unlock()
+	for _, rp := range rps {
 		if err := rp.Stop(); err != nil {
 			m.log.Error("Failed to stop plugin on shutdown", "plugin", rp.Plugin.Name, logx.ErrKey, err)
 		}
