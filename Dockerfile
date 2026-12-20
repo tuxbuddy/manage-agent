@@ -30,7 +30,7 @@ RUN cd plugins/vuln-scanner && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"
 RUN cd plugins/baseline-scanner && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/baseline_scanner .
 RUN bash scripts/fetch-lynis.sh /build/lynis-bundle
 
-FROM alpine:3.19
+FROM alpine:3.25
 RUN apk --no-cache add ca-certificates
 COPY --from=builder /build/manage-agent /usr/local/bin/manage-agent
 # 内置 ebpf_sensor 插件（#78）：此前镜像只有主程序，诊断任务下发即 failed

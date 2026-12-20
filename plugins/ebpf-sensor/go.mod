@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/oekit/logx v0.15.1 // indirect
-	github.com/oekit/pkg v0.84.0 // indirect
+	github.com/oekit/pkg v0.85.0 // indirect
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
@@ -21,7 +21,7 @@ require (
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.86.0
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/cri-api v0.37.4
+	k8s.io/cri-api v0.38.0
 )
 
 replace github.com/tuxbuddy/manage-agent/plugins/sdk => ../../plugins/sdk

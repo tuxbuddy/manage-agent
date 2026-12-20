@@ -7,14 +7,14 @@ require (
 	github.com/oekit/concurrency v0.51.0
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
-	github.com/oekit/pkg v0.84.0
+	github.com/oekit/pkg v0.85.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
 	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/cri-api v0.37.4
+	k8s.io/cri-api v0.38.0
 )
 
 require (
