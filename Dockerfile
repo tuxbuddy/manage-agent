@@ -14,7 +14,9 @@ RUN go mod download
 RUN cd plugins/ebpf-sensor && go mod download
 RUN cd plugins/relay && go mod download && cd ../vuln-scanner && go mod download
 COPY . .
-RUN CGO_ENABLED=1 go build -ldflags "-s -w" -o manage-agent ./cmd/manage-agent
+ARG VERSION=dev
+ARG COMMIT=unknown
+RUN CGO_ENABLED=1 go build -ldflags "-s -w -X github.com/tuxbuddy/manage-agent/internal/version.Version=${VERSION} -X github.com/tuxbuddy/manage-agent/internal/version.Commit=${COMMIT}" -o manage-agent ./cmd/manage-agent
 # ebpf-sensor 诊断/观测插件（#78）：纯 Go 静态二进制（BPF 对象已 go:embed 入库，无 clang 依赖）。
 RUN cd plugins/ebpf-sensor && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/ebpf_sensor ./cmd/sensor
 # relay 通用多跳中继插件（r31）：纯 Go 静态二进制（yamux），清单默认 enable:false。
