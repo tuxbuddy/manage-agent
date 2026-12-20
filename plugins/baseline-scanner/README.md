@@ -56,14 +56,32 @@ lynis audit system --quick --report-file <cache>/lynis-report.dat
   → 控制面 plugin-data → typed 分流 → baseline 域 IngestPluginFindings
 ```
 
-## 多发行版口径（epic D1/D2/D3）
+## 多发行版口径（epic D1/D2/D3 + 2026-12-20 容器实跑校准）
 
-- datastream 探测：os-release ID+主版本映射候选（`ssg-<distro><major>-ds.xml`；
-  ubuntu 用 24.04→ubuntu2404 紧凑拼法）+ 文件名含 id 的 glob 兜底 + rhel
-  主版本兜底（EL 兼容系）。
+- datastream 探测：os-release ID+主版本映射候选（全名+短名：Rocky 实测只发
+  `ssg-rl9-ds.xml`，almalinux→al 同理）+ 文件名含 id 的 glob 兜底 + rhel
+  主版本兜底。**用错 content 会 CPE 不匹配 → 全部 notapplicable**（实测
+  验证），短名候选是正确性关键。
+- SSG 内容包只在 RHEL 系官方仓存在（noble/bookworm/trixie 均无
+  scap-security-guide，已核 packages.ubuntu.com / packages.debian.org）：
+  Ubuntu 24.04（openscap-scanner 在而 content 缺）与 Debian 12/13 走 Lynis
+  兜底；探测原则实测不猜——二进制**和** datastream 都在场才算可用
+  （Ubuntu 形态已验证正确拒绝）。
+- profile 候选对齐 SSG 0.1.83 新命名（cis → cis_server_l1 →
+  cis_level1_server → common）；缺 profile 实测文案 "No profile matching
+  suffix …"；oscap 退出码 2 = 有规则失败项 = 正常完成。
 - CentOS 7/RHEL 7（kernel 3.10 EOL）：无/过老 SSG → Lynis 兜底（D3：只保
   基线 + auditd，不承诺运行时检测）。
 - 运行时检测（Falco/auditd 三档）属二期 `security-sensor`，本插件不含。
+
+### 容器实跑记录（2026-12-20，fake agent 收帧验证）
+
+| 场景 | 结果 |
+| --- | --- |
+| Rocky 9（openscap 1.3.16 + SSG 0.1.83） | 全链路：探测 ssg-rl9 content → CIS eval → 5 条 fail 全收（ID 裁剪/title/severity=MEDIUM/rationale 建议），1 帧，data_type=45 |
+| CentOS 7（amd64 模拟） | oscap 探测失败 → Lynis 3.1.7 兜底，35 条（warning→HIGH / suggestion→MEDIUM），report.dat 真机字段序已校准 |
+| Debian 12 | 双引擎缺席 → 结构化 unsupported exit 1，零外呼零帧 |
+| Ubuntu 24.04 | openscap-scanner 在而 SSG 缺 → 探测正确拒绝 → unsupported（Lynis 捆绑在包内即兜底） |
 
 ## 打包
 
