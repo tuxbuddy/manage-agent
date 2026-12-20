@@ -9,15 +9,18 @@ COPY plugins/protocol/go.mod plugins/protocol/go.sum ./plugins/protocol/
 COPY plugins/sdk/go.mod plugins/sdk/go.sum ./plugins/sdk/
 COPY plugins/ebpf-sensor/go.mod plugins/ebpf-sensor/go.sum ./plugins/ebpf-sensor/
 COPY plugins/relay/go.mod plugins/relay/go.sum ./plugins/relay/
+COPY plugins/vuln-scanner/go.mod plugins/vuln-scanner/go.sum ./plugins/vuln-scanner/
 RUN go mod download
 RUN cd plugins/ebpf-sensor && go mod download
-RUN cd plugins/relay && go mod download
+RUN cd plugins/relay && go mod download && cd ../vuln-scanner && go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -ldflags "-s -w" -o manage-agent ./cmd/manage-agent
 # ebpf-sensor 诊断/观测插件（#78）：纯 Go 静态二进制（BPF 对象已 go:embed 入库，无 clang 依赖）。
 RUN cd plugins/ebpf-sensor && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/ebpf_sensor ./cmd/sensor
 # relay 通用多跳中继插件（r31）：纯 Go 静态二进制（yamux），清单默认 enable:false。
 RUN cd plugins/relay && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/relay .
+# vuln-scanner 漏洞深扫插件（#123）：纯 Go，trivy 可选组件由镜像组装方按需 fetch-trivy.sh 预置。
+RUN cd plugins/vuln-scanner && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/vuln_scanner .
 
 FROM alpine:3.19
 RUN apk --no-cache add ca-certificates
@@ -28,9 +31,12 @@ COPY --from=builder /build/manage-agent /usr/local/bin/manage-agent
 COPY --from=builder /build/ebpf_sensor /usr/local/bin/ebpf_sensor
 COPY --from=builder /build/plugins/ebpf-sensor/ebpf_sensor.yml /opt/manage-agent/plugin-conf/ebpf_sensor.yml
 COPY --from=builder /build/relay /usr/local/bin/relay
+COPY --from=builder /build/vuln_scanner /usr/local/bin/vuln_scanner
 COPY --from=builder /build/plugins/relay/relay.yaml /opt/manage-agent/plugin-conf/relay.yaml
-RUN mkdir -p /opt/manage-agent/data /opt/manage-agent/plugin-conf /opt/manage-agent/plugins/ebpf_sensor /opt/manage-agent/plugins/relay \
+COPY --from=builder /build/plugins/vuln-scanner/vuln_scanner.yml /opt/manage-agent/plugin-conf/vuln_scanner.yml
+RUN mkdir -p /opt/manage-agent/data /opt/manage-agent/plugin-conf /opt/manage-agent/plugins/ebpf_sensor /opt/manage-agent/plugins/relay /opt/manage-agent/plugins/vuln_scanner \
  && cp /usr/local/bin/ebpf_sensor /opt/manage-agent/plugins/ebpf_sensor/ebpf_sensor \
  && cp /usr/local/bin/relay /opt/manage-agent/plugins/relay/relay
+ && cp /usr/local/bin/vuln_scanner /opt/manage-agent/plugins/vuln_scanner/vuln_scanner
 ENTRYPOINT ["manage-agent"]
 CMD ["-config", "/opt/manage-agent/config.yaml"]

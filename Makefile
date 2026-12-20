@@ -39,6 +39,9 @@ build:
 	$(PLUGIN_CGO) ./plugins/exporter-bridge/build.sh
 	# relay（r31）：通用多跳中继 daemon 插件（默认关，配置由控制台下发）。
 	$(PLUGIN_CGO) ./plugins/relay/build.sh
+	# vuln-scanner（#123）：漏洞深扫插件（默认关，trivy 可选组件由
+	# scripts/fetch-trivy.sh 按需落位）。
+	$(PLUGIN_CGO) ./plugins/vuln-scanner/build.sh
 
 test:
 	go test ./... -short
