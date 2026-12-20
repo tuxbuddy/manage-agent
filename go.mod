@@ -7,7 +7,7 @@ require (
 	github.com/oekit/concurrency v0.51.0
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
-	github.com/oekit/pkg v0.83.0
+	github.com/oekit/pkg v0.84.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
 	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
