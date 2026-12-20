@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,12 +62,20 @@ func TestRegisterHotConfigFields_UnregisteredNeedsRestart(t *testing.T) {
 	a, rt, cleaner := newHotTestApplier(t)
 	registerHotConfigFields(a, logx.Nop(), rt, cleaner, nil)
 
-	res := a.Apply([]byte("gateway_addrs:\n  - 10.0.0.1:8989\n"))
+	// gateway_addrs（旧 TCP 网关）字段已随兼容面下线移除（#124）；
+	// 改用同样未登记热更的 data_dir 验证「未登记 → 待重启」语义。
+	res := a.Apply([]byte("data_dir: /tmp/agent-data-new\n"))
 	if res.Status != config.ApplyStatusPendingRestart {
 		t.Fatalf("status = %s, want PENDING_RESTART", res.Status)
 	}
-	if len(res.PendingRestartFields) != 1 || res.PendingRestartFields[0] != "gateway_addrs" {
-		t.Fatalf("pending_restart_fields = %v, want [gateway_addrs]", res.PendingRestartFields)
+	found := false
+	for _, f := range res.PendingRestartFields {
+		if strings.Contains(f, "data_dir") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("pending_restart_fields = %v, want containing data_dir", res.PendingRestartFields)
 	}
 }
 

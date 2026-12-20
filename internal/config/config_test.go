@@ -15,9 +15,6 @@ func yamlMarshal(cfg *Config) ([]byte, error) {
 
 func TestAgentDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	if len(cfg.GatewayAddrs) == 0 {
-		t.Error("GatewayAddrs should not be empty")
-	}
 	if cfg.HeartbeatInterval != 60 {
 		t.Errorf("HeartbeatInterval = %d, want 60", cfg.HeartbeatInterval)
 	}
@@ -47,9 +44,6 @@ log:
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
-	}
-	if len(cfg.GatewayAddrs) != 2 {
-		t.Errorf("GatewayAddrs count = %d, want 2", len(cfg.GatewayAddrs))
 	}
 	if cfg.HeartbeatInterval != 30 {
 		t.Errorf("HeartbeatInterval = %d, want 30", cfg.HeartbeatInterval)

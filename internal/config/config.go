@@ -7,7 +7,6 @@ import (
 
 // Config 持有 agent 的配置项。
 type Config struct {
-	GatewayAddrs      []string           `yaml:"gateway_addrs" json:"gateway_addrs,omitempty"`
 	HeartbeatInterval int                `yaml:"heartbeat_interval_sec" json:"heartbeat_interval,omitempty"`
 	DataDir           string             `yaml:"data_dir" json:"data_dir,omitempty"`
 	CGroup            CGroupConfig       `yaml:"cgroup" json:"c_group"`
@@ -533,7 +532,6 @@ type LogConfig struct {
 
 func DefaultConfig() *Config {
 	return &Config{
-		GatewayAddrs:      []string{"127.0.0.1:8989"},
 		HeartbeatInterval: 60,
 		DataDir:           "/opt/manage-agent/data",
 		CGroup: CGroupConfig{

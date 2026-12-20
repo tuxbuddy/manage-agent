@@ -36,9 +36,9 @@ func currentBinaryMD5(t *testing.T) string {
 
 func baseCfg() *config.Config {
 	return &config.Config{
-		DataDir:     "/tmp",
+		DataDir:      "/tmp",
 		ControlPlane: config.ControlPlaneConfig{},
-		SelfUpdate:  config.SelfUpdateConfig{},
+		SelfUpdate:   config.SelfUpdateConfig{},
 	}
 }
 

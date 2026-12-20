@@ -145,6 +145,21 @@ type Config struct {
 	StateDir string
 }
 
+// MetaResult 是制品元数据查询结果。
+type MetaResult struct {
+	Exists     bool
+	Size       int64
+	ArtifactID string
+}
+
+// ArtifactClient 是 Upgrader 的制品下载抽象（原 TCP 帧实现已随兼容面
+// 下线移除；HTTP 模式的升级执行在 httpreport/ops_exec.go 内联完成，
+// 本接口保留以支撑 Upgrader 与其表驱动测试）。
+type ArtifactClient interface {
+	QueryByMD5(ctx context.Context, md5 string) (MetaResult, error)
+	DownloadChunks(ctx context.Context, md5, artifactID string, w io.Writer) error
+}
+
 // Upgrader 执行升级五步流程（CheckVersion → Download → Verify →
 // Replace → Report）。同一个 Upgrader 实例必须把它的 Execute 调用
 // 串行化；agent 级别的 router 通过一个 in-flight 标志强制这一点。
