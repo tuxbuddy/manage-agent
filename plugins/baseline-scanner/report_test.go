@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-agent/plugins/baseline-scanner/config"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// 分帧推送：小批量单帧；构造超限批量验证对半切；失败即停（不推后半批）。
+func TestPushFindingsChunking(t *testing.T) {
+	small := []BaselineFinding{
+		{BaselineID: "no_loginable_accounts_root", Title: "只有 root 可登录", Severity: sevHigh, Engine: oscapEngine},
+		{BaselineID: "AUTH-9283", Title: "设置密码最小长度", Severity: sevMedium, Engine: lynisEngine},
+	}
+	var pushed [][]byte
+	frames, err := pushBaselineFindings("baseline-scanner", "v1.0.0", small, func(_ string, data []byte) error {
+		pushed = append(pushed, data)
+		return nil
+	})
+	if err != nil || frames != 1 || len(pushed) != 1 {
+		t.Fatalf("small batch: frames=%d pushed=%d (err %v)", frames, len(pushed), err)
+	}
+
+	// 大批量：限制单帧大小逼出多帧（构造高熵 title 抬高压缩后体积）。
+	big := make([]BaselineFinding, 0, 4000)
+	for i := 0; i < 4000; i++ {
+		big = append(big, BaselineFinding{
+			BaselineID: "rule_x", Title: randomish(i) + randomish(i+7) + randomish(i+13) + randomish(i+29),
+			Severity: sevMedium, Engine: oscapEngine,
+		})
+	}
+	pushed = nil
+	frames, err = pushBaselineFindings("baseline-scanner", "v1.0.0", big, func(_ string, data []byte) error {
+		if len(data) > sdk.MaxDataLen {
+			t.Fatalf("frame %d exceeds MaxDataLen", len(pushed))
+		}
+		pushed = append(pushed, data)
+		return nil
+	})
+	if err != nil || len(pushed) < 2 {
+		t.Fatalf("big batch: frames=%d pushed=%d (err %v)", frames, len(pushed), err)
+	}
+
+	// 推送失败即停：第一帧失败后不再推。
+	pushed = nil
+	failFirst := true
+	_, err = pushBaselineFindings("baseline-scanner", "v1.0.0", big, func(_ string, _ []byte) error {
+		if failFirst {
+			failFirst = false
+			return errPushFailed
+		}
+		t.Fatal("second frame must not be pushed after failure (半批上报会误判 resolved)")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("push failure should surface")
+	}
+}
+
+type staticErr struct{}
+
+func (staticErr) Error() string { return "push failed" }
+
+var errPushFailed = staticErr{}
+
+// 编码形态：zlib(proto PluginData{DataType:45})，解码回发现数组与控制面
+// plugindata.DecodeTyped 的契约对齐。
+func TestEncodeBaselineFindingsRoundTrip(t *testing.T) {
+	findings := []BaselineFinding{
+		{BaselineID: "accounts_password_minlen_login_defs", Title: "Set Password Minimum Length",
+			Severity: sevMedium, Engine: oscapEngine, Remediation: "set minlen >= 8"},
+	}
+	frame, err := encodeBaselineFindings("baseline-scanner", "v1.0.0", findings)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatalf("zlib reader: %v", err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("zlib read: %v", err)
+	}
+	// proto 手解：field1 name / field2 version / field10 data_type(varint) /
+	// field11 data(bytes)（与控制面 plugindata 测试的 wire 常量一致）。
+	dataType, name, data := parsePluginData(t, raw)
+	if dataType != baselineScanDataType {
+		t.Fatalf("data_type = %d, want %d", dataType, baselineScanDataType)
+	}
+	if name != "baseline-scanner" {
+		t.Fatalf("plugin name = %q, want baseline-scanner（控制面校验逐字一致）", name)
+	}
+	var got []BaselineFinding
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode findings json: %v", err)
+	}
+	if len(got) != 1 || got[0].BaselineID != "accounts_password_minlen_login_defs" || got[0].Severity != sevMedium {
+		t.Fatalf("round trip findings = %+v", got)
+	}
+}
+
+// parsePluginData 从 proto 字节里取 plugin name(field 1) / data_type(field 10)
+// 与 data(field 11)。
+func parsePluginData(t *testing.T, raw []byte) (dataType uint64, name string, data []byte) {
+	t.Helper()
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			t.Fatal("consume tag failed")
+		}
+		raw = raw[n:]
+		switch num {
+		case 1:
+			v, n := protowire.ConsumeString(raw)
+			if n < 0 {
+				t.Fatal("consume string failed")
+			}
+			name = v
+			raw = raw[n:]
+		case 10:
+			v, n := protowire.ConsumeVarint(raw)
+			if n < 0 {
+				t.Fatal("consume varint failed")
+			}
+			dataType = v
+			raw = raw[n:]
+		case 11:
+			v, n := protowire.ConsumeBytes(raw)
+			if n < 0 {
+				t.Fatal("consume bytes failed")
+			}
+			data = v
+			raw = raw[n:]
+		default:
+			n := protowire.ConsumeFieldValue(num, typ, raw)
+			if n < 0 {
+				t.Fatal("consume field failed")
+			}
+			raw = raw[n:]
+		}
+	}
+	return dataType, name, data
+}
+
+// config.Load：默认值填充、profile 清洗、engine 白名单（MANAGE_PLUGIN_CONFIG 路径）。
+func TestConfigLoadAndValidate(t *testing.T) {
+	manifest := `name: baseline-scanner
+baseline_scanner:
+  enabled: true
+  engine: auto
+  scan_profiles:
+    - " xccdf_org.ssgproject.content_profile_cis "
+    - ""
+`
+	manifestPath := t.TempDir() + "/baseline_scanner.yml"
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	t.Setenv("MANAGE_PLUGIN_CONFIG", manifestPath)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Name != "baseline-scanner" || cfg.BaselineScanner.LynisPath != config.DefaultLynisPath ||
+		cfg.BaselineScanner.TimeoutSec != config.DefaultTimeoutSec ||
+		cfg.BaselineScanner.MaxFindingsPerScan != config.DefaultMaxFindings {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+	if len(cfg.BaselineScanner.ScanProfiles) != 1 ||
+		cfg.BaselineScanner.ScanProfiles[0] != "xccdf_org.ssgproject.content_profile_cis" {
+		t.Fatalf("profiles = %v", cfg.BaselineScanner.ScanProfiles)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	// engine 拼错 → 明确错误（不该静默落 auto）。
+	bad := t.TempDir() + "/bad.yml"
+	if err := os.WriteFile(bad, []byte("baseline_scanner:\n  enabled: true\n  engine: opencv\n"), 0o644); err != nil {
+		t.Fatalf("write bad manifest: %v", err)
+	}
+	t.Setenv("MANAGE_PLUGIN_CONFIG", bad)
+	cfg, err = config.Load()
+	if err != nil {
+		t.Fatalf("load bad: %v", err)
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unknown engine must fail")
+	}
+}
+
+// lynis report 解析：warning→HIGH / suggestion→MEDIUM、category 前缀、去重。
+func TestParseLynisReport(t *testing.T) {
+	report := "" +
+		"warning[]=No valid password policy|AUTH-9283\n" +
+		"suggestion[]=Set a minimum password length|AUTH-9283\n" +
+		"suggestion[]=Set a minimum password length|AUTH-9283\n" + // 重复
+		"suggestion[]=Configure umask in /etc/profile|SHLL-6220\n" +
+		"performed[]=120\n" +
+		"this_is_not_a_finding[]=x\n"
+	findings := parseLynisReport([]byte(report))
+	if len(findings) != 3 {
+		t.Fatalf("findings = %d, want 3 (dup collapsed)", len(findings))
+	}
+	if findings[0].Severity != sevHigh || findings[0].BaselineID != "AUTH-9283" ||
+		findings[0].Category != "AUTH" || findings[0].Engine != lynisEngine {
+		t.Fatalf("finding[0] = %+v", findings[0])
+	}
+	if findings[1].Severity != sevMedium || findings[1].Category != "AUTH" {
+		t.Fatalf("finding[1] = %+v", findings[1])
+	}
+	if findings[2].Category != "SHLL" {
+		t.Fatalf("finding[2] = %+v", findings[2])
+	}
+}
+
+// oscap results XML 解析：只取 fail、title/severity 从 Rule 定义补齐、
+// id 前缀裁剪、命名空间/未知元素鲁棒。
+func TestParseOscapResults(t *testing.T) {
+	xmlDoc := `<?xml version="1.0" encoding="UTF-8"?>
+<cdf:Benchmark xmlns:cdf="http://checklists.nist.gov/xccdf/1.2" id="xccdf_org.ssgproject.content_benchmark_RHEL-9">
+  <cdf:Title>Test Benchmark</cdf:Title>
+  <cdf:Group id="xccdf_org.ssgproject.content_group_accounts">
+    <cdf:title>Group Title</cdf:title>
+    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" severity="medium">
+      <cdf:title>Set Password Minimum Length in login.defs</cdf:title>
+      <cdf:rationale>Password minimum length reduces brute-force surface.</cdf:rationale>
+    </cdf:Rule>
+    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_accounts_umask" severity="low">
+      <cdf:title>Set Default umask</cdf:title>
+    </cdf:Rule>
+    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_no_pass_root" severity="high">
+      <cdf:title>Direct root Logins Not Allowed</cdf:title>
+    </cdf:Rule>
+  </cdf:Group>
+  <cdf:TestResult id="xccdf_org.open-scap_testresult_x">
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" result="fail" severity="medium"/>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_umask" result="pass"/>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_no_pass_root" result="fail"/>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_undefined_rule" result="fail"/>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" result="notchecked"/>
+  </cdf:TestResult>
+</cdf:Benchmark>`
+	findings, err := parseOscapResults([]byte(xmlDoc))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(findings) != 3 {
+		t.Fatalf("findings = %d, want 3 (pass/notchecked 除外)", len(findings))
+	}
+	first := findings[0]
+	if first.BaselineID != "accounts_password_minlen_login_defs" ||
+		first.Title != "Set Password Minimum Length in login.defs" ||
+		first.Severity != sevMedium || first.Engine != oscapEngine ||
+		first.Remediation != "Password minimum length reduces brute-force surface." {
+		t.Fatalf("finding[0] = %+v", first)
+	}
+	// Rule 定义缺席的 fail → id 兜底 + UNKNOWN severity，不丢发现。
+	last := findings[2]
+	if last.BaselineID != "undefined_rule" || last.Severity != sevUnknown || last.Title == "" {
+		t.Fatalf("finding[2] = %+v", last)
+	}
+}
+
+// datastream 候选序列：ubuntu 紧凑拼法、EL 系主版本 + rhel 兜底。
+func TestSSGDatastreamCandidates(t *testing.T) {
+	if got := ssgDatastreamCandidates("ubuntu", "24.04"); got[0] != "ssg-ubuntu2404-ds.xml" {
+		t.Fatalf("ubuntu candidates = %v", got)
+	}
+	got := ssgDatastreamCandidates("opencloudos", "9.6")
+	if got[0] != "ssg-opencloudos9-ds.xml" || got[len(got)-1] != "ssg-rhel9-ds.xml" {
+		t.Fatalf("opencloudos candidates = %v", got)
+	}
+	if got := ssgDatastreamCandidates("rhel", "9"); got[0] != "ssg-rhel9-ds.xml" || len(got) != 1 {
+		t.Fatalf("rhel candidates = %v", got)
+	}
+}
+
+// selectEngine：auto 下 oscap 显式钉死引擎时探测失败不回落 Lynis（静默换
+// 引擎违背配置语义），auto 才回落。
+func TestSelectEngine(t *testing.T) {
+	cfg := &config.Config{Name: "baseline-scanner"}
+	cfg.BaselineScanner = config.BaselineScannerConfig{
+		Enabled: true, Engine: "oscap",
+		OscapPath: t.TempDir() + "/missing-oscap",
+		LynisPath: t.TempDir() + "/missing-lynis",
+		CacheDir:  t.TempDir(), TimeoutSec: 10, MaxFindingsPerScan: 100,
+	}
+	if engine, _ := selectEngine(cfg); engine != "" {
+		t.Fatalf("engine=oscap missing must be unsupported, got %q", engine)
+	}
+	cfg.BaselineScanner.Engine = "auto"
+	// auto + 双缺席 → 空（结构化 unsupported 语义由 main 落 exit 1）。
+	if engine, _ := selectEngine(cfg); engine != "" {
+		t.Fatalf("auto with no engines must be empty, got %q", engine)
+	}
+
+	// auto + Lynis 在位 → 兜底生效；engine=lynis 显式时同理。
+	lynisDir := t.TempDir()
+	lynisPath := lynisDir + "/lynis"
+	if err := os.WriteFile(lynisPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake lynis: %v", err)
+	}
+	cfg.BaselineScanner.LynisPath = lynisPath
+	cfg.BaselineScanner.CacheDir = lynisDir
+	if engine, ds := selectEngine(cfg); engine != lynisEngine || ds != "" {
+		t.Fatalf("auto fallback = (%q,%q)", engine, ds)
+	}
+	_ = context.Background()
+	_ = time.Second
+}
+
+// randomish 高熵十六进制串（zlib 压不动，逼出分帧路径）。
+func randomish(i int) string {
+	binary := fmt.Sprintf("%b%b%b%b", i*2654435761, i*40503, i^0xdeadbeef, i*i)
+	return fmt.Sprintf("%s%016x", binary, i*97)
+}

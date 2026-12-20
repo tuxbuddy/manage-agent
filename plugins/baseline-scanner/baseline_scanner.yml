@@ -1,0 +1,37 @@
+name: baseline-scanner
+cron: "R(0-59) 3 * * *"
+exec_path: /opt/manage-agent/plugins/baseline_scanner/baseline_scanner
+args:
+timeout: 3600
+version: v1.0.0
+enable: false
+run_on_boot: false
+# SDK 协议版本与能力声明（issue #6）：只读执行系统安全基线扫描（oscap/
+# Lynis 均为只读审计，不改系统配置）。插件名 baseline-scanner 与控制面
+# data_type=45 校验逐字一致（勿改——vuln-scanner 的拼写分裂是存量教训）。
+sdk_version: 1
+capabilities:
+  name: linux.baseline.scan
+  version: v1
+  provider: manage-agent
+  risk_level: medium
+  read_only: true
+  approval_required: false
+  requirements:
+    os: linux
+# 扫描行为配置（baseline_scanner: 段，**enabled 默认 false** 双层门控外层）：
+# 开启后每次调度按 D1 决策双引擎探测（oscap+SSG 优先、Lynis 兜底），只报
+# 不合规项，经 data_type=45 推控制面按 agent 对账入库。Lynis 由
+# scripts/fetch-lynis.sh 锁版本捆绑落位；oscap+SSG 依赖目标机发行版包
+# （openscap-scanner + scap-security-guide），缺席自动落 Lynis 或结构化
+# unsupported。
+baseline_scanner:
+  enabled: false
+  # engine: auto            # auto|oscap|lynis（显式钉死引擎，探测失败不静默换）
+  # scan_profiles: []       # oscap profile 候选，空=内置 CIS 序列
+  # oscap_path: /usr/bin/oscap
+  # ssg_datastream: ""      # 显式 datastream 路径（空=os-release 自动映射）
+  # lynis_path: /opt/manage-agent/plugins/baseline_scanner/lynis/lynis
+  # cache_dir: /opt/manage-agent/plugins/baseline_scanner/cache
+  # timeout_sec: 1800       # oscap 全量 CIS 可达 10-30 分钟
+  # max_findings_per_scan: 1000

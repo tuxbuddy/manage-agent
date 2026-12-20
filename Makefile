@@ -42,6 +42,9 @@ build:
 	# vuln-scanner（#123）：漏洞深扫插件（默认关，trivy 可选组件由
 	# scripts/fetch-trivy.sh 按需落位）。
 	$(PLUGIN_CGO) ./plugins/vuln-scanner/build.sh
+	# baseline-scanner（#126）：安全基线扫描插件（默认关，Lynis 可选组件由
+	# scripts/fetch-lynis.sh 按需落位）。
+	$(PLUGIN_CGO) ./plugins/baseline-scanner/build.sh
 
 test:
 	go test ./... -short

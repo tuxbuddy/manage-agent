@@ -1,0 +1,13 @@
+# baseline-scanner 独立/本地调试配置（agent 插件形态配置在清单
+# baseline_scanner: 段，本文件与清单同构；MANAGE_PLUGIN_CONFIG 优先于本文件）。
+name: baseline-scanner
+baseline_scanner:
+  enabled: false
+  engine: auto
+  scan_profiles: []
+  oscap_path: /usr/bin/oscap
+  ssg_datastream: ""
+  lynis_path: /opt/manage-agent/plugins/baseline_scanner/lynis/lynis
+  cache_dir: /opt/manage-agent/plugins/baseline_scanner/cache
+  timeout_sec: 1800
+  max_findings_per_scan: 1000

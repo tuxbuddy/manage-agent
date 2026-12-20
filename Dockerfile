@@ -10,9 +10,11 @@ COPY plugins/sdk/go.mod plugins/sdk/go.sum ./plugins/sdk/
 COPY plugins/ebpf-sensor/go.mod plugins/ebpf-sensor/go.sum ./plugins/ebpf-sensor/
 COPY plugins/relay/go.mod plugins/relay/go.sum ./plugins/relay/
 COPY plugins/vuln-scanner/go.mod plugins/vuln-scanner/go.sum ./plugins/vuln-scanner/
+COPY plugins/baseline-scanner/go.mod plugins/baseline-scanner/go.sum ./plugins/baseline-scanner/
 RUN go mod download
 RUN cd plugins/ebpf-sensor && go mod download
 RUN cd plugins/relay && go mod download && cd ../vuln-scanner && go mod download
+RUN cd plugins/baseline-scanner && go mod download
 COPY . .
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -23,6 +25,8 @@ RUN cd plugins/ebpf-sensor && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" 
 RUN cd plugins/relay && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/relay .
 # vuln-scanner 漏洞深扫插件（#123）：纯 Go，trivy 可选组件由镜像组装方按需 fetch-trivy.sh 预置。
 RUN cd plugins/vuln-scanner && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/vuln_scanner .
+# baseline-scanner 安全基线扫描插件（#126）：纯 Go，Lynis 可选组件由镜像组装方按需 fetch-lynis.sh 预置。
+RUN cd plugins/baseline-scanner && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /build/baseline_scanner .
 
 FROM alpine:3.19
 RUN apk --no-cache add ca-certificates
@@ -34,11 +38,14 @@ COPY --from=builder /build/ebpf_sensor /usr/local/bin/ebpf_sensor
 COPY --from=builder /build/plugins/ebpf-sensor/ebpf_sensor.yml /opt/manage-agent/plugin-conf/ebpf_sensor.yml
 COPY --from=builder /build/relay /usr/local/bin/relay
 COPY --from=builder /build/vuln_scanner /usr/local/bin/vuln_scanner
+COPY --from=builder /build/baseline_scanner /usr/local/bin/baseline_scanner
 COPY --from=builder /build/plugins/relay/relay.yaml /opt/manage-agent/plugin-conf/relay.yaml
 COPY --from=builder /build/plugins/vuln-scanner/vuln_scanner.yml /opt/manage-agent/plugin-conf/vuln_scanner.yml
-RUN mkdir -p /opt/manage-agent/data /opt/manage-agent/plugin-conf /opt/manage-agent/plugins/ebpf_sensor /opt/manage-agent/plugins/relay /opt/manage-agent/plugins/vuln_scanner \
+COPY --from=builder /build/plugins/baseline-scanner/baseline_scanner.yml /opt/manage-agent/plugin-conf/baseline_scanner.yml
+RUN mkdir -p /opt/manage-agent/data /opt/manage-agent/plugin-conf /opt/manage-agent/plugins/ebpf_sensor /opt/manage-agent/plugins/relay /opt/manage-agent/plugins/vuln_scanner /opt/manage-agent/plugins/baseline_scanner \
  && cp /usr/local/bin/ebpf_sensor /opt/manage-agent/plugins/ebpf_sensor/ebpf_sensor \
  && cp /usr/local/bin/relay /opt/manage-agent/plugins/relay/relay \
- && cp /usr/local/bin/vuln_scanner /opt/manage-agent/plugins/vuln_scanner/vuln_scanner
+ && cp /usr/local/bin/vuln_scanner /opt/manage-agent/plugins/vuln_scanner/vuln_scanner \
+ && cp /usr/local/bin/baseline_scanner /opt/manage-agent/plugins/baseline_scanner/baseline_scanner
 ENTRYPOINT ["manage-agent"]
 CMD ["-config", "/opt/manage-agent/config.yaml"]
