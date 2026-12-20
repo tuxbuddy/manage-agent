@@ -232,28 +232,41 @@ baseline_scanner:
 	}
 }
 
-// lynis report 解析：warning→HIGH / suggestion→MEDIUM、category 前缀、去重。
+// lynis report 解析：ID 在首段（3.1.7 CentOS 7 实跑校准）、warning→HIGH /
+// suggestion→MEDIUM、category 前缀、建议段取首个非 "-"、去重。
 func TestParseLynisReport(t *testing.T) {
 	report := "" +
-		"warning[]=No valid password policy|AUTH-9283\n" +
-		"suggestion[]=Set a minimum password length|AUTH-9283\n" +
-		"suggestion[]=Set a minimum password length|AUTH-9283\n" + // 重复
-		"suggestion[]=Configure umask in /etc/profile|SHLL-6220\n" +
+		"warning[]=GEN-0010|This version 7 is marked end-of-life as of 2024-06-30|-|-|\n" +
+		"suggestion[]=AUTH-9283|Set a minimum password length|-|Use pam_pwquality minlen=8|\n" +
+		"suggestion[]=AUTH-9283|Set a minimum password length|-|Use pam_pwquality minlen=8|\n" + // 重复
+		"suggestion[]=KRNL-6000|One or more sysctl values differ from the scan profile||Change sysctl value or disable test (skip-test=KRNL-6000:<sysctl-key>)|\n" +
+		"suggestion[]=SHLL-6220|Configure umask in /etc/profile|-|-|\n" +
 		"performed[]=120\n" +
 		"this_is_not_a_finding[]=x\n"
 	findings := parseLynisReport([]byte(report))
-	if len(findings) != 3 {
-		t.Fatalf("findings = %d, want 3 (dup collapsed)", len(findings))
+	if len(findings) != 4 {
+		t.Fatalf("findings = %d, want 4 (dup collapsed)", len(findings))
 	}
-	if findings[0].Severity != sevHigh || findings[0].BaselineID != "AUTH-9283" ||
-		findings[0].Category != "AUTH" || findings[0].Engine != lynisEngine {
-		t.Fatalf("finding[0] = %+v", findings[0])
+	first := findings[0]
+	if first.Severity != sevHigh || first.BaselineID != "GEN-0010" ||
+		first.Title != "This version 7 is marked end-of-life as of 2024-06-30" ||
+		first.Category != "GEN" || first.Engine != lynisEngine || first.Remediation != "" {
+		t.Fatalf("finding[0] = %+v", first)
 	}
-	if findings[1].Severity != sevMedium || findings[1].Category != "AUTH" {
-		t.Fatalf("finding[1] = %+v", findings[1])
+	second := findings[1]
+	if second.BaselineID != "AUTH-9283" || second.Category != "AUTH" ||
+		second.Remediation != "Use pam_pwquality minlen=8" {
+		t.Fatalf("finding[1] = %+v", second)
 	}
-	if findings[2].Category != "SHLL" {
-		t.Fatalf("finding[2] = %+v", findings[2])
+	// 第 3 段为空时取第 4 段建议。
+	third := findings[2]
+	if third.BaselineID != "KRNL-6000" ||
+		third.Remediation != "Change sysctl value or disable test (skip-test=KRNL-6000:<sysctl-key>)" {
+		t.Fatalf("finding[2] = %+v", third)
+	}
+	// 全 "-" 无建议 → remediation 空。
+	if findings[3].Remediation != "" || findings[3].Category != "SHLL" {
+		t.Fatalf("finding[3] = %+v", findings[3])
 	}
 }
 

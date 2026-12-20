@@ -64,13 +64,15 @@ func runLynis(ctx context.Context, lynisPath, cacheDir string, timeout time.Dura
 	return parseLynisReport(data), nil
 }
 
-// parseLynisReport 解析 lynis report.dat：
+// parseLynisReport 解析 lynis report.dat（真机格式以 3.1.7 CentOS 7 实跑
+// 校准）：
 //
-//	warning[]=文本|TEST-ID     → severity HIGH
-//	suggestion[]=文本|TEST-ID  → severity MEDIUM
+//	warning[]=TEST-ID|文本|影响|建议|    → severity HIGH
+//	suggestion[]=TEST-ID|文本|影响|建议| → severity MEDIUM
 //
-// 同 (id,title) 去重（lynis 对同类目多实例会重复输出建议）；category 取
-// 测试编号前缀（AUTH/SHLL/…）。
+// 即 ID 在首段，文本第二段，其后的非空段取首个非 "-" 者作修复建议
+// （KRNL-6000 实例：第 4 段为 skip-test 指引）。同 (id,title) 去重；
+// category 取测试编号前缀（AUTH/SHLL/…）。
 func parseLynisReport(data []byte) []BaselineFinding {
 	var findings []BaselineFinding
 	seen := map[string]bool{}
@@ -88,11 +90,22 @@ func parseLynisReport(data []byte) []BaselineFinding {
 		default:
 			continue
 		}
-		text, testID, _ := strings.Cut(rest, "|")
-		text = strings.TrimSpace(text)
-		testID = strings.TrimSpace(testID)
+		fields := strings.SplitN(rest, "|", 5)
+		if len(fields) < 2 {
+			continue
+		}
+		testID := strings.TrimSpace(fields[0])
+		text := strings.TrimSpace(fields[1])
 		if testID == "" {
 			continue
+		}
+		solution := ""
+		for _, seg := range fields[2:] {
+			seg = strings.TrimSpace(seg)
+			if seg != "" && seg != "-" {
+				solution = seg
+				break
+			}
 		}
 		dedupKey := testID + "\x00" + text
 		if seen[dedupKey] {
@@ -101,11 +114,12 @@ func parseLynisReport(data []byte) []BaselineFinding {
 		seen[dedupKey] = true
 		category, _, _ := strings.Cut(testID, "-")
 		findings = append(findings, BaselineFinding{
-			BaselineID: testID,
-			Title:      firstNonEmpty(text, testID),
-			Severity:   sev,
-			Engine:     lynisEngine,
-			Category:   category,
+			BaselineID:  testID,
+			Title:       firstNonEmpty(text, testID),
+			Severity:    sev,
+			Engine:      lynisEngine,
+			Remediation: solution,
+			Category:    category,
 		})
 	}
 	return findings
