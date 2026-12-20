@@ -169,7 +169,6 @@ func TestAgentDefaultConfig_TaskrunnerZero(t *testing.T) {
 }
 
 // TestDefaultConfig_Persistence 验证 #42 统一容量口径的缺省值：
-// ReportSpool 新增上限 10000 条 / 256MB、PendingQueue 保持历史 1000 条、
 // telemetrySpool 走 legacy 回落、水位阈值 80%、补发限速 20 条/秒。
 func TestDefaultConfig_Persistence(t *testing.T) {
 	cfg := DefaultConfig()
@@ -182,12 +181,6 @@ func TestDefaultConfig_Persistence(t *testing.T) {
 	}
 	if p.ReportSpool.RetainSec != 0 {
 		t.Errorf("ReportSpool.RetainSec = %d, want 0 (不按时间淘汰)", p.ReportSpool.RetainSec)
-	}
-	if p.PendingQueue.MaxEntries != 1000 {
-		t.Errorf("PendingQueue.MaxEntries = %d, want 1000 (历史硬编码)", p.PendingQueue.MaxEntries)
-	}
-	if p.PendingQueue.RetainSec != 0 {
-		t.Errorf("PendingQueue.RetainSec = %d, want 0", p.PendingQueue.RetainSec)
 	}
 	if p.TelemetrySpool.MaxMB != 0 {
 		t.Errorf("TelemetrySpool.MaxMB = %d, want 0 (回落 legacy)", p.TelemetrySpool.MaxMB)
@@ -239,9 +232,6 @@ persistence:
 	p := cfg.Persistence
 	if p.ReportSpool.MaxEntries != 500 || p.ReportSpool.MaxBytes != 1048576 || p.ReportSpool.RetainSec != 3600 {
 		t.Errorf("ReportSpool = %+v", p.ReportSpool)
-	}
-	if p.PendingQueue.MaxEntries != 200 || p.PendingQueue.RetainSec != 600 {
-		t.Errorf("PendingQueue = %+v", p.PendingQueue)
 	}
 	if p.TelemetrySpool.MaxMB != 64 || p.TelemetrySpool.MaxEntries != 5000 ||
 		p.TelemetrySpool.RetainSec != 86400 {
@@ -313,7 +303,6 @@ persistence:
 		t.Fatalf("canonical version drifted: %s vs %s", v1, v2)
 	}
 	if cfg2.Persistence.ReportSpool.MaxEntries != 500 ||
-		cfg2.Persistence.PendingQueue.MaxEntries != 200 ||
 		cfg2.Persistence.WatermarkPercent != 85 {
 		t.Fatalf("round-trip lost fields: %+v", cfg2.Persistence)
 	}

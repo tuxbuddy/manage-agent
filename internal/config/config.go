@@ -11,8 +11,6 @@ type Config struct {
 	DataDir           string             `yaml:"data_dir" json:"data_dir,omitempty"`
 	CGroup            CGroupConfig       `yaml:"cgroup" json:"c_group"`
 	Log               LogConfig          `yaml:"log" json:"log"`
-	LargeData         LargeDataConfig    `yaml:"large_data" json:"large_data"`
-	Collector         CollectorConfig    `yaml:"collector" json:"collector"`
 	Fingerprint       FingerprintConfig  `yaml:"fingerprint" json:"fingerprint"`
 	Taskrunner        TaskrunnerConfig   `yaml:"taskrunner" json:"taskrunner"`
 	Policy            PolicyConfig       `yaml:"policy" json:"policy"`
@@ -92,12 +90,10 @@ type K8sNodeAPIConfig struct {
 type PersistenceConfig struct {
 	// ReportSpool 是任务结果磁盘 spool（taskrunner.ReportSpool）。
 	ReportSpool ReportSpoolConfig `yaml:"report_spool" json:"report_spool"`
-	// PendingQueue 是未确认小报文的内存有界 LRU 队列（data.PendingQueue）。
-	PendingQueue PendingQueueConfig `yaml:"pending_queue" json:"pending_queue"`
 	// TelemetrySpool 是插件遥测磁盘 spool（httpreport.telemetrySpool）。
 	TelemetrySpool TelemetrySpoolConfig `yaml:"telemetry_spool" json:"telemetry_spool"`
-	// WatermarkPercent 是水位告警阈值（用量达到上限的该百分比时告警），
-	// 缺省 80；取值范围 1..100，越界按 80 处理。
+	// WatermarkPercent 是遥测 spool 用量水位告警阈值（%）；<=0 取 80
+	// （httpreport TelemetrySpoolLimits 消费）。
 	WatermarkPercent int `yaml:"watermark_percent" json:"watermark_percent"`
 }
 
@@ -109,15 +105,6 @@ type ReportSpoolConfig struct {
 	// MaxBytes 字节上限；<=0 取缺省 256MB。
 	MaxBytes int64 `yaml:"max_bytes" json:"max_bytes"`
 	// RetainSec 保留期（秒）；0 = 不按时间淘汰（缺省，历史行为）。
-	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
-}
-
-// PendingQueueConfig 是内存 LRU 队列的容量与保留期。
-type PendingQueueConfig struct {
-	// MaxEntries 条数上限；<=0 取缺省 1000（与历史硬编码一致）。
-	MaxEntries int `yaml:"max_entries" json:"max_entries"`
-	// RetainSec 未确认条目的最长保留（秒）；0 = 不按时间淘汰（缺省，
-	// 生命周期由重试预算决定——历史行为）。
 	RetainSec int `yaml:"retain_sec" json:"retain_sec"`
 }
 
@@ -583,21 +570,12 @@ func DefaultConfig() *Config {
 			Path:    "/metrics",
 			Host:    true,
 		},
-		LargeData: LargeDataConfig{
-			// 这里的零值表示 "使用 DefaultLargeReporterConfig"；我们
-			// 显式保留为零，以便用户 YAML 可以按字段覆盖。
-			OngoingDBPath: "", // 为空时在运行时解析为 <DataDir>/ongoing.db
-		},
 		Persistence: PersistenceConfig{
 			// ReportSpool 上限是 #42 新增的缺省（此前无上限）：
 			// 10000 条 / 256MB，超限淘汰最旧。
 			ReportSpool: ReportSpoolConfig{
 				MaxEntries: 10000,
 				MaxBytes:   256 << 20,
-				RetainSec:  0,
-			},
-			PendingQueue: PendingQueueConfig{
-				MaxEntries: 1000, // 与 data.NewReporter 历史硬编码一致
 				RetainSec:  0,
 			},
 			TelemetrySpool: TelemetrySpoolConfig{

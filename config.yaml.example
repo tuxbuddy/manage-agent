@@ -18,10 +18,6 @@ log:
 # 打开后 Agent 会按周期调用 Reporter.Report 发送占位数据，用于
 # 验证 Agent→Gateway→DataProxy→Kafka 的小包上报链路端到端可用。
 # 生产上建议保持关闭，由业务采集模块自行接入 Reporter.Report。
-collector:
-  enabled: false
-  interval_sec: 30
-  payload_bytes: 0
 
 # 身份指纹探测（仅首次注册时用于向 asset-manager 白名单上报 IP/MAC）。
 # prefer_iface 留空则按 "RFC1918/CGNAT 内网优先 → 任意 UP 网卡兜底" 的
@@ -91,9 +87,6 @@ persistence:
     max_bytes: 268435456         # 字节上限（256MB）
     retain_sec: 0                # 0 = 不按时间淘汰
   # 未确认小报文内存 LRU 队列（data.PendingQueue）：满则驱逐最旧。
-  pending_queue:
-    max_entries: 1000            # 与历史硬编码一致
-    retain_sec: 0                # 0 = 不按时间淘汰（生命周期由重试预算决定）
   # 插件遥测磁盘 spool（httpreport.telemetrySpool）：跨 events/artifacts
   # 共享配额，超限按层级淘汰最旧；目录不可创建时降级为纯内存队列并
   # 显式上报 degraded。
