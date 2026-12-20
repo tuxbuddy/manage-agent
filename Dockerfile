@@ -36,7 +36,7 @@ COPY --from=builder /build/plugins/relay/relay.yaml /opt/manage-agent/plugin-con
 COPY --from=builder /build/plugins/vuln-scanner/vuln_scanner.yml /opt/manage-agent/plugin-conf/vuln_scanner.yml
 RUN mkdir -p /opt/manage-agent/data /opt/manage-agent/plugin-conf /opt/manage-agent/plugins/ebpf_sensor /opt/manage-agent/plugins/relay /opt/manage-agent/plugins/vuln_scanner \
  && cp /usr/local/bin/ebpf_sensor /opt/manage-agent/plugins/ebpf_sensor/ebpf_sensor \
- && cp /usr/local/bin/relay /opt/manage-agent/plugins/relay/relay
+ && cp /usr/local/bin/relay /opt/manage-agent/plugins/relay/relay \
  && cp /usr/local/bin/vuln_scanner /opt/manage-agent/plugins/vuln_scanner/vuln_scanner
 ENTRYPOINT ["manage-agent"]
 CMD ["-config", "/opt/manage-agent/config.yaml"]
