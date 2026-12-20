@@ -130,7 +130,8 @@ func run() error {
 			}()
 		}
 		if cfg.Metrics.Host {
-			metrics.SetHostSource(httpreport.NewHostSource())
+			metrics.SetHostSource(httpreport.NewHostSourceWithRoot(
+				httpreport.ValidMetricsHostRoot(cfg.ControlPlane.MetricsHostRoot, log)))
 		}
 	}
 

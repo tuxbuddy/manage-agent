@@ -256,6 +256,7 @@ control_plane:
   allow_package_install: false  # dnf/apt 安装/卸载
   enable_metrics: true          # 每 60s 上报 CPU/内存/磁盘/网络指标
   metrics_interval_sec: 60
+  metrics_host_root: ""         # 容器内采集宿主机口径：宿主根只读挂载（/:/host:ro）后配 /host
   enable_inventory: true        # 启动时与每 6h 上报软件包/系统参数清单
   inventory_interval_sec: 21600
   artifact_dir: ""              # 缺省 <data_dir>/artifacts

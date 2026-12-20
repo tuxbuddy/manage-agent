@@ -9,13 +9,22 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oekit/logx"
+
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 )
 
 // NewHostSource 返回主机 /proc 指标的 scrape 取数闭包：与控制面上报的
 // Collect 同一实现、独立实例（CPU/网卡差分状态互不影响），scrape 时才执行。
 func NewHostSource() func() []metrics.Sample {
-	c := &metricsCollector{}
+	return NewHostSourceWithRoot("")
+}
+
+// NewHostSourceWithRoot 同 NewHostSource，但支持 metrics_host_root：
+// 非空时从 <root>/proc 与 <root>（根文件系统）读取，供容器内 agent 采集
+// 宿主机口径（compose/k8s 把宿主根只读挂载到 /host）。
+func NewHostSourceWithRoot(root string) func() []metrics.Sample {
+	c := &metricsCollector{hostRoot: strings.TrimSuffix(root, "/")}
 	return func() []metrics.Sample {
 		collected := c.Collect()
 		out := make([]metrics.Sample, 0, len(collected))
@@ -24,6 +33,21 @@ func NewHostSource() func() []metrics.Sample {
 		}
 		return out
 	}
+}
+
+// ValidMetricsHostRoot 校验 metrics_host_root：非空必须是存在的目录
+// （容器里是宿主根的只读挂载点），非法时告警并回退容器内口径。
+func ValidMetricsHostRoot(root string, log logx.Logger) string {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ""
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		log.Warn("metrics_host_root is not a directory; host metrics stay container-scoped",
+			logx.ErrKey, err)
+		return ""
+	}
+	return root
 }
 
 type cpuSnapshot struct {
@@ -39,6 +63,24 @@ type netSnapshot struct {
 type metricsCollector struct {
 	lastCPU cpuSnapshot
 	lastNet netSnapshot
+	// hostRoot 非空 = 容器内经宿主根只读挂载采集宿主机口径。
+	hostRoot string
+}
+
+// procPath 返回 /proc/<name> 的实际读取路径（hostRoot 模式下走挂载点）。
+func (c *metricsCollector) procPath(name string) string {
+	if c.hostRoot == "" {
+		return "/proc/" + name
+	}
+	return c.hostRoot + "/proc/" + name
+}
+
+// diskPath 返回根文件系统 statfs 路径（hostRoot 模式即挂载点自身）。
+func (c *metricsCollector) diskPath() string {
+	if c.hostRoot == "" {
+		return "/"
+	}
+	return c.hostRoot
 }
 
 // Collect 读取 /proc 采集基础指标；非 Linux 或无 /proc 时返回空。
@@ -50,19 +92,19 @@ func (c *metricsCollector) Collect() []MetricSample {
 	if usage, ok := c.cpuUsage(); ok {
 		samples = append(samples, MetricSample{Metric: "cpu_usage", Value: usage, TS: ts})
 	}
-	if load, ok := readLoadAvg(); ok {
+	if load, ok := c.readLoadAvg(); ok {
 		samples = append(samples,
 			MetricSample{Metric: "load1", Value: load[0], TS: ts},
 			MetricSample{Metric: "load5", Value: load[1], TS: ts},
 			MetricSample{Metric: "load15", Value: load[2], TS: ts})
 	}
-	if total, used, ok := readMemory(); ok {
+	if total, used, ok := c.readMemory(); ok {
 		samples = append(samples,
 			MetricSample{Metric: "mem_total_kb", Value: float64(total), TS: ts},
 			MetricSample{Metric: "mem_used_kb", Value: float64(used), TS: ts},
 			MetricSample{Metric: "mem_usage", Value: percent(used, total), TS: ts})
 	}
-	if total, used, ok := readDisk("/"); ok {
+	if total, used, ok := readDisk(c.diskPath()); ok {
 		samples = append(samples,
 			MetricSample{Metric: "disk_total_kb", Value: float64(total), TS: ts},
 			MetricSample{Metric: "disk_used_kb", Value: float64(used), TS: ts},
@@ -85,7 +127,7 @@ func (c *metricsCollector) Collect() []MetricSample {
 }
 
 func (c *metricsCollector) cpuUsage() (float64, bool) {
-	file, err := os.Open("/proc/stat")
+	file, err := os.Open(c.procPath("stat"))
 	if err != nil {
 		return 0, false
 	}
@@ -130,7 +172,7 @@ func (c *metricsCollector) cpuUsage() (float64, bool) {
 }
 
 func (c *metricsCollector) netBytes() (netSnapshot, bool) {
-	file, err := os.Open("/proc/net/dev")
+	file, err := os.Open(c.procPath("net/dev"))
 	if err != nil {
 		return netSnapshot{}, false
 	}
@@ -159,8 +201,8 @@ func (c *metricsCollector) netBytes() (netSnapshot, bool) {
 	return current, true
 }
 
-func readLoadAvg() ([3]float64, bool) {
-	data, err := os.ReadFile("/proc/loadavg")
+func (c *metricsCollector) readLoadAvg() ([3]float64, bool) {
+	data, err := os.ReadFile(c.procPath("loadavg"))
 	if err != nil {
 		return [3]float64{}, false
 	}
@@ -175,8 +217,8 @@ func readLoadAvg() ([3]float64, bool) {
 	return out, true
 }
 
-func readMemory() (totalKB, usedKB uint64, ok bool) {
-	data, err := os.ReadFile("/proc/meminfo")
+func (c *metricsCollector) readMemory() (totalKB, usedKB uint64, ok bool) {
+	data, err := os.ReadFile(c.procPath("meminfo"))
 	if err != nil {
 		return 0, 0, false
 	}

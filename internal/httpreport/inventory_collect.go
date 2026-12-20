@@ -41,7 +41,7 @@ func CollectInventory(dataDir string, plugins PluginController) Inventory {
 		OSKernel: readKernel(),
 		CPUCount: runtime.NumCPU(),
 	}
-	if total, used, ok := readMemory(); ok {
+	if total, used, ok := (&metricsCollector{}).readMemory(); ok {
 		inventory.MemoryKB = total
 		_ = used
 	}

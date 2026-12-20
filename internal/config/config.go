@@ -363,6 +363,11 @@ type ControlPlaneConfig struct {
 	EnableMetrics bool `yaml:"enable_metrics" json:"enable_metrics,omitempty"`
 	// MetricsIntervalSec 指标上报周期；缺省 60 秒，最小 10 秒。
 	MetricsIntervalSec int `yaml:"metrics_interval_sec" json:"metrics_interval_sec,omitempty"`
+	// MetricsHostRoot 非空时主机指标（cpu/load/mem/disk/net）从 <root>/proc 与
+	// <root>（根文件系统）读取——容器内 agent 把宿主根只读挂载（如 /host）后
+	// 配 /host，磁盘/内存等口径即为宿主机而非容器命名空间；空 = 容器内口径
+	//（宿主机直装不受影响）。非法路径自动告警回退。
+	MetricsHostRoot string `yaml:"metrics_host_root" json:"metrics_host_root,omitempty"`
 	// EnableProcessTopK 开启进程级 Top-K 快照上报（Epic#12 §1「进程级 Top-K」，
 	// manage-service#54）：每个周期按 CPU 占用与常驻内存各取 Top-N 个进程，
 	// 经既有 metrics 上报链路送控制面（落 ClickHouse / 关系库）。

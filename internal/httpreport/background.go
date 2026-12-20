@@ -150,7 +150,7 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	if interval < 10*time.Second {
 		interval = 60 * time.Second
 	}
-	collector := &metricsCollector{}
+	collector := &metricsCollector{hostRoot: ValidMetricsHostRoot(cfg.MetricsHostRoot, log)}
 	// 上传失败时保留本批次，下个周期与新采样合并重传；此前单次失败整批静默丢失。
 	var pending []MetricSample
 	upload := func() {
