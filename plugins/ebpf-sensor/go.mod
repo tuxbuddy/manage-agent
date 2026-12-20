@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/oekit/logx v0.15.1 // indirect
-	github.com/oekit/pkg v0.83.0 // indirect
+	github.com/oekit/pkg v0.84.0 // indirect
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
