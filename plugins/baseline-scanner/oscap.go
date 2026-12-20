@@ -35,9 +35,11 @@ const oscapEngine = "oscap"
 const defaultSSGDir = "/usr/share/xml/scap/ssg/content"
 
 // defaultOscapProfiles 默认 CIS profile 候选（按序试跑，SSG 版本间命名
-// 存在差异：老版本只有 common，新版本有 cis 与 cis_level1_server）。
+// 存在差异：0.1.8x 用 cis 聚合 + cis_server_l1；老版本是 cis_level1_server
+// /common。oscap 支持 id 后缀匹配，候选可用短名）。
 var defaultOscapProfiles = []string{
 	"xccdf_org.ssgproject.content_profile_cis",
+	"xccdf_org.ssgproject.content_profile_cis_server_l1",
 	"xccdf_org.ssgproject.content_profile_cis_level1_server",
 	"xccdf_org.ssgproject.content_profile_common",
 }
@@ -75,24 +77,34 @@ func probeOscap(oscapPath, ssgDatastream string) (string, bool) {
 }
 
 // ssgDatastreamCandidates 按 os-release 的 ID/VERSION_ID 给出候选文件名
-// （有序，首个存在者胜出）。ubuntu 用 24.04→ubuntu2404 紧凑拼法，其余取
-// 主版本号；末尾统一追加 rhel 主版本兜底（EL 兼容系复用 RHEL content）。
+// （有序，首个存在者胜出）。ubuntu 用 24.04→ubuntu2404 紧凑拼法；EL 兼容
+// 系有发行版专属 content（Rocky 实测只发 ssg-rl9-ds.xml，无 rocky9 名——
+// 用错内容会 CPE 不匹配导致全部 notapplicable），故全名+短名都试，末尾
+// 统一追加 rhel 主版本兜底。
 func ssgDatastreamCandidates(id, versionID string) []string {
 	major := versionID
 	if i := strings.Index(major, "."); i > 0 {
 		major = major[:i]
 	}
-	baseByDistro := map[string]string{
-		"rhel": "rhel", "centos": "centos", "rocky": "rocky",
-		"almalinux": "almalinux", "ol": "ol", "debian": "debian",
-		"openeuler": "openeuler", "opencloudos": "opencloudos",
-		"anolis": "anolisos", "anolisos": "anolisos",
+	// 发行版 → [全名, 短名]（短名按 ComplianceAsCode 产品命名实测补齐）。
+	shortByDistro := map[string][]string{
+		"rhel":       {"rhel"},
+		"centos":     {"centos"},
+		"rocky":      {"rocky", "rl"},
+		"almalinux":  {"almalinux", "al"},
+		"ol":         {"ol"},
+		"openeuler":  {"openeuler"},
+		"opencloudos": {"opencloudos"},
+		"anolis":     {"anolisos"},
+		"anolisos":   {"anolisos"},
 	}
 	var names []string
 	if id == "ubuntu" {
 		names = append(names, "ssg-ubuntu"+strings.Replace(versionID, ".", "", 1)+"-ds.xml")
-	} else if base, ok := baseByDistro[id]; ok && major != "" {
-		names = append(names, "ssg-"+base+major+"-ds.xml")
+	} else if bases, ok := shortByDistro[id]; ok && major != "" {
+		for _, base := range bases {
+			names = append(names, "ssg-"+base+major+"-ds.xml")
+		}
 	}
 	if id != "rhel" && major != "" {
 		names = append(names, "ssg-rhel"+major+"-ds.xml")
@@ -148,13 +160,18 @@ func scanOscap(ctx context.Context, oscapPath, datastream, cacheDir string,
 		err := cmd.Run()
 		cancel()
 		if err != nil {
-			// profile 不存在（SSG 版本差异）→ 试下一个候选；其余错误原样上抛。
+			// profile 不存在（SSG 版本差异）→ 试下一个候选。
 			if isProfileNotFound(err, stderr.String(), profile) {
 				lastErr = err
 				continue
 			}
-			return nil, fmt.Errorf("oscap eval (profile=%s): %w; stderr: %s",
-				profile, err, tailRunes(stderr.String(), 400))
+			// oscap 退出码 2 = 存在规则失败项：正常完成（继续解析 results）。
+			// 其余非零退出码才是执行错误。
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				return nil, fmt.Errorf("oscap eval (profile=%s): %w; stderr: %s",
+					profile, err, tailRunes(stderr.String(), 400))
+			}
 		}
 		data, readErr := os.ReadFile(resultsFile)
 		if readErr != nil {
@@ -169,14 +186,18 @@ func scanOscap(ctx context.Context, oscapPath, datastream, cacheDir string,
 	return nil, fmt.Errorf("no usable oscap profile (last err: %v)", lastErr)
 }
 
-// isProfileNotFound 识别 oscap 的「profile 不存在」错误（退出码 1，
-// stderr 指名该 profile）——这是候选序列的预期回落，不是扫描失败。
+// isProfileNotFound 识别 oscap 的「profile 不存在」错误（退出码 1）——
+// 这是候选序列的预期回落，不是扫描失败。实测文案（openscap 1.3.16）：
+// `No profile matching suffix "…" was found.`；老版本口径 "not found"。
 func isProfileNotFound(err error, stderr, profile string) bool {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 		return false
 	}
-	return strings.Contains(stderr, profile) && strings.Contains(stderr, "not found")
+	if !strings.Contains(stderr, profile) {
+		return false
+	}
+	return strings.Contains(stderr, "No profile matching") || strings.Contains(stderr, "not found")
 }
 
 // parseOscapResults token 流解析 oscap results XML：rule-result(result=fail)
@@ -196,8 +217,12 @@ func parseOscapResults(data []byte) ([]BaselineFinding, error) {
 		curRule         ruleDef
 		inRuleTitle     bool
 		inRuleRationale bool
-		rrID, rrResult  string
+		rrID            string
 		rrSeverity      string
+		rrResult        string
+		inRuleResult    bool
+		inResultText    bool
+		resultBuf       strings.Builder
 	)
 	for {
 		tok, err := dec.Token()
@@ -212,13 +237,21 @@ func parseOscapResults(data []byte) ([]BaselineFinding, error) {
 			switch t.Name.Local {
 			case "Rule":
 				curRule = ruleDef{}
-				curRuleID = attrVal(t, "Id")
+				// XCCDF 1.2 用小写 id（openscap 1.3.16 实测），兼容旧式 Id。
+				curRuleID = firstNonEmpty(attrVal(t, "id"), attrVal(t, "Id"))
 				curRule.severity = oscapSeverity(attrVal(t, "severity"))
 			case "rule-result":
-				rrID, rrResult, rrSeverity = "", "", ""
+				rrID, rrSeverity, rrResult = "", "", ""
+				inRuleResult = true
 				rrID = attrVal(t, "idref")
-				rrResult = attrVal(t, "result")
 				rrSeverity = oscapSeverity(attrVal(t, "severity"))
+			case "result":
+				// XCCDF 1.2 结果里 result 是 rule-result 的子元素而非属性
+				//（openscap 1.3.16 实测），结果文本经 CharData 采集。
+				if inRuleResult {
+					inResultText = true
+					resultBuf.Reset()
+				}
 			case "title":
 				if curRuleID != "" && curRule.title == "" {
 					inRuleTitle = true
@@ -235,12 +268,20 @@ func parseOscapResults(data []byte) ([]BaselineFinding, error) {
 			if inRuleRationale {
 				curRule.rationale += string(t)
 			}
+			if inResultText {
+				resultBuf.WriteString(string(t))
+			}
 		case xml.EndElement:
 			switch t.Name.Local {
 			case "title":
 				inRuleTitle = false
 			case "rationale":
 				inRuleRationale = false
+			case "result":
+				if inResultText {
+					rrResult = strings.TrimSpace(resultBuf.String())
+					inResultText = false
+				}
 			case "Rule":
 				if curRuleID != "" {
 					rules[curRuleID] = curRule
@@ -250,7 +291,7 @@ func parseOscapResults(data []byte) ([]BaselineFinding, error) {
 				if rrID != "" && rrResult == "fail" {
 					def := rules[rrID]
 					sev := def.severity
-					if sev == sevUnknown {
+					if sev == "" || sev == sevUnknown {
 						sev = rrSeverity
 					}
 					if sev == "" {
@@ -265,7 +306,8 @@ func parseOscapResults(data []byte) ([]BaselineFinding, error) {
 						Remediation: strings.TrimSpace(def.rationale),
 					})
 				}
-				rrID, rrResult, rrSeverity = "", "", ""
+				rrID, rrSeverity, rrResult = "", "", ""
+				inRuleResult = false
 			}
 		}
 	}

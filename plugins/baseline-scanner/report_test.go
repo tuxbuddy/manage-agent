@@ -278,23 +278,34 @@ func TestParseOscapResults(t *testing.T) {
   <cdf:Title>Test Benchmark</cdf:Title>
   <cdf:Group id="xccdf_org.ssgproject.content_group_accounts">
     <cdf:title>Group Title</cdf:title>
-    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" severity="medium">
+    <cdf:Rule id="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" severity="medium">
       <cdf:title>Set Password Minimum Length in login.defs</cdf:title>
       <cdf:rationale>Password minimum length reduces brute-force surface.</cdf:rationale>
     </cdf:Rule>
-    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_accounts_umask" severity="low">
+    <cdf:Rule id="xccdf_org.ssgproject.content_rule_accounts_umask" severity="low">
       <cdf:title>Set Default umask</cdf:title>
     </cdf:Rule>
-    <cdf:Rule Id="xccdf_org.ssgproject.content_rule_no_pass_root" severity="high">
+    <cdf:Rule id="xccdf_org.ssgproject.content_rule_no_pass_root" severity="high">
       <cdf:title>Direct root Logins Not Allowed</cdf:title>
     </cdf:Rule>
   </cdf:Group>
   <cdf:TestResult id="xccdf_org.open-scap_testresult_x">
-    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" result="fail" severity="medium"/>
-    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_umask" result="pass"/>
-    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_no_pass_root" result="fail"/>
-    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_undefined_rule" result="fail"/>
-    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" result="notchecked"/>
+    <cdf:profile idref="xccdf_org.ssgproject.content_profile_cis"/>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" severity="medium">
+      <cdf:result>fail</cdf:result>
+    </cdf:rule-result>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_umask" severity="low">
+      <cdf:result>pass</cdf:result>
+    </cdf:rule-result>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_no_pass_root" severity="high">
+      <cdf:result>fail</cdf:result>
+    </cdf:rule-result>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_undefined_rule" severity="low">
+      <cdf:result>fail</cdf:result>
+    </cdf:rule-result>
+    <cdf:rule-result idref="xccdf_org.ssgproject.content_rule_accounts_password_minlen_login_defs" severity="medium">
+      <cdf:result>notchecked</cdf:result>
+    </cdf:rule-result>
   </cdf:TestResult>
 </cdf:Benchmark>`
 	findings, err := parseOscapResults([]byte(xmlDoc))
@@ -311,19 +322,24 @@ func TestParseOscapResults(t *testing.T) {
 		first.Remediation != "Password minimum length reduces brute-force surface." {
 		t.Fatalf("finding[0] = %+v", first)
 	}
-	// Rule 定义缺席的 fail → id 兜底 + UNKNOWN severity，不丢发现。
+	// Rule 定义缺席的 fail → id 兜底、severity 回落 rule-result 属性，不丢发现。
 	last := findings[2]
-	if last.BaselineID != "undefined_rule" || last.Severity != sevUnknown || last.Title == "" {
+	if last.BaselineID != "undefined_rule" || last.Severity != "LOW" || last.Title == "" {
 		t.Fatalf("finding[2] = %+v", last)
 	}
 }
 
-// datastream 候选序列：ubuntu 紧凑拼法、EL 系主版本 + rhel 兜底。
+// datastream 候选序列：ubuntu 紧凑拼法、EL 系全名+短名（Rocky 实测只发
+// ssg-rl9 短名）+ rhel 兜底。
 func TestSSGDatastreamCandidates(t *testing.T) {
 	if got := ssgDatastreamCandidates("ubuntu", "24.04"); got[0] != "ssg-ubuntu2404-ds.xml" {
 		t.Fatalf("ubuntu candidates = %v", got)
 	}
-	got := ssgDatastreamCandidates("opencloudos", "9.6")
+	got := ssgDatastreamCandidates("rocky", "9.5")
+	if got[0] != "ssg-rocky9-ds.xml" || got[1] != "ssg-rl9-ds.xml" || got[len(got)-1] != "ssg-rhel9-ds.xml" {
+		t.Fatalf("rocky candidates = %v", got)
+	}
+	got = ssgDatastreamCandidates("opencloudos", "9.6")
 	if got[0] != "ssg-opencloudos9-ds.xml" || got[len(got)-1] != "ssg-rhel9-ds.xml" {
 		t.Fatalf("opencloudos candidates = %v", got)
 	}
