@@ -80,10 +80,14 @@ func Load() (*Config, error) {
 	return &cfg, nil
 }
 
+// DefaultName 是推送通道插件名（与控制面 data_type=44 校验 `vuln-scanner`
+// 逐字一致；此前缺省名 vuln_scanner 与校验拼写分裂，运行期 ingest 400）。
+const DefaultName = "vuln-scanner"
+
 func (c *Config) applyDefaults() {
 	c.Name = strings.TrimSpace(c.Name)
 	if c.Name == "" {
-		c.Name = "vuln_scanner"
+		c.Name = DefaultName
 	}
 	v := &c.VulnScanner
 	if strings.TrimSpace(v.TrivyPath) == "" {

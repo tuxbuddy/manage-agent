@@ -1,4 +1,7 @@
-name: vuln_scanner
+# 推送通道插件名（帧内 PluginData.Name）：与控制面 plugindata service 对
+# data_type=44 的校验 `vuln-scanner` 逐字一致（此前清单写 vuln_scanner，
+# 运行期会被 400——拼写分裂修复，见仓库提交记录）。
+name: vuln-scanner
 cron: "R(0-59) 4 * * *"
 exec_path: /opt/manage-agent/plugins/vuln_scanner/vuln_scanner
 args:

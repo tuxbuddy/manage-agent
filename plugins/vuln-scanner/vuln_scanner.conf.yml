@@ -1,6 +1,6 @@
 # vuln-scanner 独立/本地调试配置（agent 插件形态配置在清单 vuln_scanner: 段，
 # 本文件与清单同构；MANAGE_PLUGIN_CONFIG 优先于本文件）。
-name: vuln_scanner
+name: vuln-scanner
 vuln_scanner:
   enabled: false
   scan_roots: []

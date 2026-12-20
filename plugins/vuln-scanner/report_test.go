@@ -23,7 +23,7 @@ func TestPushFindingsChunking(t *testing.T) {
 		{VulnerabilityID: "CVE-2026-2", PackageName: "lodash", InstalledVersion: "4.17.20", Severity: "MEDIUM"},
 	}
 	var pushed [][]byte
-	frames, err := pushFindings("vuln_scanner", "v1.0.0", small, func(_ string, data []byte) error {
+	frames, err := pushFindings("vuln-scanner", "v1.0.0", small, func(_ string, data []byte) error {
 		pushed = append(pushed, data)
 		return nil
 	})
@@ -40,7 +40,7 @@ func TestPushFindingsChunking(t *testing.T) {
 		})
 	}
 	pushed = nil
-	frames, err = pushFindings("vuln_scanner", "v1.0.0", big, func(_ string, data []byte) error {
+	frames, err = pushFindings("vuln-scanner", "v1.0.0", big, func(_ string, data []byte) error {
 		if len(data) > sdk.MaxDataLen {
 			t.Fatalf("frame %d exceeds MaxDataLen", len(pushed))
 		}
@@ -54,7 +54,7 @@ func TestPushFindingsChunking(t *testing.T) {
 	// 推送失败即停：第一帧失败后不再推。
 	pushed = nil
 	failFirst := true
-	_, err = pushFindings("vuln_scanner", "v1.0.0", big, func(_ string, _ []byte) error {
+	_, err = pushFindings("vuln-scanner", "v1.0.0", big, func(_ string, _ []byte) error {
 		if failFirst {
 			failFirst = false
 			return errPushFailed
@@ -145,7 +145,7 @@ func parsePluginData(t *testing.T, raw []byte) (dataType uint64, data []byte) {
 
 // config.Load：默认值填充、roots 清洗、校验（MANAGE_PLUGIN_CONFIG 路径）。
 func TestConfigLoadAndValidate(t *testing.T) {
-	manifest := `name: vuln_scanner
+	manifest := `name: vuln-scanner
 vuln_scanner:
   enabled: true
   scan_roots:
@@ -161,7 +161,7 @@ vuln_scanner:
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.Name != "vuln_scanner" || cfg.VulnScanner.TrivyPath != config.DefaultTrivyPath ||
+	if cfg.Name != "vuln-scanner" || cfg.VulnScanner.TrivyPath != config.DefaultTrivyPath ||
 		cfg.VulnScanner.TimeoutSec != config.DefaultTimeoutSec {
 		t.Fatalf("defaults = %+v", cfg)
 	}
