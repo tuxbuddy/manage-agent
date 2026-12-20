@@ -24,8 +24,12 @@ import (
 // baselineScanDataType 与控制面 plugindata.DataTypeBaselineFinding 一致（45）。
 const baselineScanDataType = 45
 
-// encodeBaselineFindings 把一批发现编码为一个可推送帧。
-func encodeBaselineFindings(pluginName, version string, findings []BaselineFinding) ([]byte, error) {
+// attrEngineKey 是 PluginData.Attr 里标记本轮扫描引擎的键：控制面按
+// (agent, baseline_id, engine) 对账，空批次（扫描全过）靠它圈定清空范围。
+const attrEngineKey = "engine"
+
+// encodeBaselineFindings 把一批发现编码为一个可推送帧（attr 携带本轮引擎）。
+func encodeBaselineFindings(pluginName, version, engine string, findings []BaselineFinding) ([]byte, error) {
 	body, err := json.Marshal(findings)
 	if err != nil {
 		return nil, fmt.Errorf("marshal findings: %w", err)
@@ -34,6 +38,7 @@ func encodeBaselineFindings(pluginName, version string, findings []BaselineFindi
 		Name:     pluginName,
 		Version:  version,
 		DataType: baselineScanDataType,
+		Attr:     map[string]string{attrEngineKey: engine},
 		Data:     [][]byte{body},
 	}
 	raw, err := proto.Marshal(pd)
@@ -53,11 +58,20 @@ func encodeBaselineFindings(pluginName, version string, findings []BaselineFindi
 
 // pushBaselineFindings 分帧推送全量发现；返回推送帧数。任何一帧失败即返回
 // 错误（等待下一轮全量重扫，不重试后半批——控制面按「最新完整批次」对账）。
-func pushBaselineFindings(pluginName, version string, findings []BaselineFinding,
+// 零发现也推一帧空批次（[]）：「扫描执行且全过」是控制面对账的有效输入，
+// 否则整改完成的旧发现永远无法 resolved。
+func pushBaselineFindings(pluginName, version, engine string, findings []BaselineFinding,
 	push func(pluginName string, data []byte) error,
 ) (int, error) {
 	if len(findings) == 0 {
-		return 0, nil
+		frame, err := encodeBaselineFindings(pluginName, version, engine, findings)
+		if err != nil {
+			return 0, err
+		}
+		if err := push(pluginName, frame); err != nil {
+			return 0, fmt.Errorf("push empty batch frame: %w", err)
+		}
+		return 1, nil
 	}
 	chunk := len(findings)
 	for start := 0; start < len(findings); {
@@ -65,7 +79,7 @@ func pushBaselineFindings(pluginName, version string, findings []BaselineFinding
 		if end > len(findings) {
 			end = len(findings)
 		}
-		frame, err := encodeBaselineFindings(pluginName, version, findings[start:end])
+		frame, err := encodeBaselineFindings(pluginName, version, engine, findings[start:end])
 		if err != nil {
 			return 0, err
 		}

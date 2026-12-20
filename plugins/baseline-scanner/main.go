@@ -123,7 +123,7 @@ func main() {
 		logger.Warn("findings truncated", "max", cfg.BaselineScanner.MaxFindingsPerScan)
 	}
 
-	frames, err := pushBaselineFindings(cfg.Name, PluginVersion, findings, sdk.Push)
+	frames, err := pushBaselineFindings(cfg.Name, PluginVersion, engine, findings, sdk.Push)
 	if err != nil {
 		logger.Error("push findings failed（控制面按最新完整批次对账，本轮不入库）", "err", err.Error())
 		os.Exit(1)

@@ -49,9 +49,10 @@ oscap xccdf eval --profile <cis> --results <cache>/oscap-results.xml <ds>
 lynis audit system --quick --report-file <cache>/lynis-report.dat
   → 解析 warning[]（→HIGH）/ suggestion[]（→MEDIUM），测试编号前缀为 category
   → json Marshal（BaselineFinding 数组）
-  → zlib(proto PluginData{Name, DataType:45, Data:[batch json]})
+  → zlib(proto PluginData{Name, DataType:45, Attr:{engine}, Data:[batch json]})
   → sdk.Push（≤200KiB/帧，超限对半分；任一帧失败即停——
-    控制面按「最新完整批次」对账，半批会让旧发现被误判 resolved）
+    控制面按「最新完整批次」对账，半批会让旧发现被误判 resolved；
+    扫描全过也推一帧空批次 []，attr.engine 圈定清空范围）
   → 控制面 plugin-data → typed 分流 → baseline 域 IngestPluginFindings
 ```
 
@@ -77,6 +78,7 @@ lynis audit system --quick --report-file <cache>/lynis-report.dat
 
 - `data_type=45` 解码（manage-service `plugindata/typed.go`，插件名必须
   `baseline-scanner`，批次上限 1000）；发现入库 `baseline_findings`
-  （source=plugin-baseline），按「最新完整批次」对账（空批次跳过——不把
-  已有发现误判 resolved）。「立即扫描」= 控制面 ops `plugin_action
-  {plugin: baseline-scanner, action: run}`。
+  （source=plugin-baseline），按「最新完整批次」+ 引擎范围对账：空批次 +
+  `attr.engine` = 该引擎全量清白（resolved），无引擎归属的空载荷保守跳过。
+  「立即扫描」= 控制面 ops `plugin_action
+  {plugin: baseline-scanner, action: run, timeout_sec: 7200}`。

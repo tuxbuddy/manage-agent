@@ -23,12 +23,30 @@ func TestPushFindingsChunking(t *testing.T) {
 		{BaselineID: "AUTH-9283", Title: "设置密码最小长度", Severity: sevMedium, Engine: lynisEngine},
 	}
 	var pushed [][]byte
-	frames, err := pushBaselineFindings("baseline-scanner", "v1.0.0", small, func(_ string, data []byte) error {
+	frames, err := pushBaselineFindings("baseline-scanner", "v1.0.0", "oscap", small, func(_ string, data []byte) error {
 		pushed = append(pushed, data)
 		return nil
 	})
 	if err != nil || frames != 1 || len(pushed) != 1 {
 		t.Fatalf("small batch: frames=%d pushed=%d (err %v)", frames, len(pushed), err)
+	}
+
+	// 零发现：推一帧空批次（控制面按 attr.engine 圈定「全量清白」范围）。
+	pushed = nil
+	frames, err = pushBaselineFindings("baseline-scanner", "v1.0.0", "lynis", nil, func(_ string, data []byte) error {
+		pushed = append(pushed, data)
+		return nil
+	})
+	if err != nil || frames != 1 || len(pushed) != 1 {
+		t.Fatalf("empty batch: frames=%d pushed=%d (err %v)", frames, len(pushed), err)
+	}
+	dataType, _, body := parsePluginData(t, decodeZlib(t, pushed[0]))
+	if dataType != baselineScanDataType {
+		t.Fatalf("empty batch data_type = %d", dataType)
+	}
+	var decoded []BaselineFinding
+	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded) != 0 {
+		t.Fatalf("empty batch body = %s (err %v)", body, err)
 	}
 
 	// 大批量：限制单帧大小逼出多帧（构造高熵 title 抬高压缩后体积）。
@@ -40,7 +58,7 @@ func TestPushFindingsChunking(t *testing.T) {
 		})
 	}
 	pushed = nil
-	frames, err = pushBaselineFindings("baseline-scanner", "v1.0.0", big, func(_ string, data []byte) error {
+	frames, err = pushBaselineFindings("baseline-scanner", "v1.0.0", "oscap", big, func(_ string, data []byte) error {
 		if len(data) > sdk.MaxDataLen {
 			t.Fatalf("frame %d exceeds MaxDataLen", len(pushed))
 		}
@@ -54,7 +72,7 @@ func TestPushFindingsChunking(t *testing.T) {
 	// 推送失败即停：第一帧失败后不再推。
 	pushed = nil
 	failFirst := true
-	_, err = pushBaselineFindings("baseline-scanner", "v1.0.0", big, func(_ string, _ []byte) error {
+	_, err = pushBaselineFindings("baseline-scanner", "v1.0.0", "oscap", big, func(_ string, _ []byte) error {
 		if failFirst {
 			failFirst = false
 			return errPushFailed
@@ -80,7 +98,7 @@ func TestEncodeBaselineFindingsRoundTrip(t *testing.T) {
 		{BaselineID: "accounts_password_minlen_login_defs", Title: "Set Password Minimum Length",
 			Severity: sevMedium, Engine: oscapEngine, Remediation: "set minlen >= 8"},
 	}
-	frame, err := encodeBaselineFindings("baseline-scanner", "v1.0.0", findings)
+	frame, err := encodeBaselineFindings("baseline-scanner", "v1.0.0", "oscap", findings)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -108,6 +126,20 @@ func TestEncodeBaselineFindingsRoundTrip(t *testing.T) {
 	if len(got) != 1 || got[0].BaselineID != "accounts_password_minlen_login_defs" || got[0].Severity != sevMedium {
 		t.Fatalf("round trip findings = %+v", got)
 	}
+}
+
+// decodeZlib 解压一个推送帧（zlib(proto PluginData)）。
+func decodeZlib(t *testing.T, frame []byte) []byte {
+	t.Helper()
+	zr, err := zlib.NewReader(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatalf("zlib reader: %v", err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("zlib read: %v", err)
+	}
+	return raw
 }
 
 // parsePluginData 从 proto 字节里取 plugin name(field 1) / data_type(field 10)
