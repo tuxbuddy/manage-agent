@@ -55,7 +55,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Race detector
-        run: go test -race ./internal/plugin ./internal/httpreport ./internal/config ./internal/command ./internal/heartbeat ./internal/taskrunner ./cmd/manage-agent -count=1
+        run: go test -race ./internal/plugin ./internal/httpreport ./internal/config ./internal/heartbeat ./internal/taskrunner ./internal/upgrade ./cmd/manage-agent -count=1
 
   # plugins/* 是独立 Go module：根目录 go build/test ./... 的通配符会自动
   # 跳过带独立 go.mod 的子目录（manage-agent#25）——改坏插件代码时根目录
