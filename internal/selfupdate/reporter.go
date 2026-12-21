@@ -154,6 +154,13 @@ func (r *Reporter) ReportOnce(ctx context.Context) (int, error) {
 	batch := make([]Event, 0, batchSize)
 	flush := func() error {
 		if len(batch) == 0 {
+			// 只有坏行/超长行被跳过时也要把偏移落盘，避免每轮重扫同一段脏数据。
+			if consumed != offset {
+				if err := r.saveOffset(consumed); err != nil {
+					return err
+				}
+				offset = consumed
+			}
 			return nil
 		}
 		if err := r.postEvents(ctx, agentID, token, batch); err != nil {
@@ -161,40 +168,87 @@ func (r *Reporter) ReportOnce(ctx context.Context) (int, error) {
 		}
 		reported += len(batch)
 		batch = batch[:0]
-		return r.saveOffset(consumed)
+		if err := r.saveOffset(consumed); err != nil {
+			return err
+		}
+		offset = consumed
+		return nil
 	}
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if line[len(line)-1] != '\n' {
-				// 尾部半行：journal 还在写，留到下一轮。
-				break
-			}
-			var e Event
-			if jsonErr := json.Unmarshal(line, &e); jsonErr != nil || e.ID == "" {
-				// 坏行永远好不了：跳过并推进，避免卡死在同一条脏数据上。
-				consumed += int64(len(line))
-				continue
-			}
-			batch = append(batch, e)
-			consumed += int64(len(line))
-			if len(batch) >= batchSize {
-				if err := flush(); err != nil {
-					return reported, err
+		line, n, oversized, complete, readErr := readJournalLine(reader, maxJournalLineBytes)
+		if n > 0 && !complete {
+			// 尾部半行：journal 还在写，留到下一轮。
+			break
+		}
+		if n > 0 {
+			if oversized {
+				// 超长脏行：丢弃内容但推进偏移，内存占用有上界。
+				consumed += n
+			} else {
+				var e Event
+				if jsonErr := json.Unmarshal(line, &e); jsonErr != nil || e.ID == "" {
+					// 坏行永远好不了：跳过并推进，避免卡死在同一条脏数据上。
+					consumed += n
+				} else {
+					batch = append(batch, e)
+					consumed += n
+					if len(batch) >= batchSize {
+						if err := flush(); err != nil {
+							return reported, err
+						}
+					}
 				}
 			}
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
 			return reported, readErr
+		}
+		if n == 0 {
+			break
 		}
 	}
 	if err := flush(); err != nil {
 		return reported, err
 	}
 	return reported, nil
+}
+
+// maxJournalLineBytes 单行 journal 的内存上限；超长行只计数不保留内容。
+const maxJournalLineBytes = 1 << 20
+
+// readJournalLine 逐行读取且内存有界：单行超过 max 时丢弃内容，但继续读到
+// 换行/EOF 并返回该行总字节数，供调用方推进偏移。complete=false 表示读到
+// EOF 仍未遇到换行（尾部半行，需留到下一轮）。
+func readJournalLine(r *bufio.Reader, max int) (line []byte, consumed int64, oversized, complete bool, err error) {
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			consumed += int64(len(frag))
+			if !oversized {
+				if len(line)+len(frag) > max {
+					oversized = true
+					line = nil
+				} else {
+					line = append(line, frag...)
+				}
+			}
+			if frag[len(frag)-1] == '\n' {
+				return line, consumed, oversized, true, nil
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return line, consumed, oversized, false, nil
+			}
+			return line, consumed, oversized, false, readErr
+		}
+		if len(frag) == 0 {
+			return line, consumed, oversized, false, io.EOF
+		}
+	}
 }
 
 // postEvents POST 一批事件；非 2xx 视为失败（偏移不推进）。

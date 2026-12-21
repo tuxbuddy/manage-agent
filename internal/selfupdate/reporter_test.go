@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,6 +271,48 @@ func TestReporter_TruncatedJournalReplays(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("n = %d, want 2", n)
+	}
+}
+
+func TestReporter_OversizedLineSkippedAndOffsetAdvances(t *testing.T) {
+	fx := newReportFixture(t, 50)
+	fx.appendEvent(t, "e1")
+	fx.appendRaw(t, strings.Repeat("x", maxJournalLineBytes+1024)+"\n")
+	fx.appendEvent(t, "e2")
+
+	n, err := fx.reporter.ReportOnce(context.Background())
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if n != 2 || fx.totalReported() != 2 {
+		t.Fatalf("n=%d total=%d, want 2/2", n, fx.totalReported())
+	}
+	st, err := os.Stat(fx.journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fx.readOffset(t); got != st.Size() {
+		t.Fatalf("offset = %d, want %d (oversized line must be skipped)", got, st.Size())
+	}
+}
+
+func TestReporter_CorruptOnlyLinesAdvanceOffset(t *testing.T) {
+	fx := newReportFixture(t, 50)
+	fx.appendRaw(t, "garbage-not-json\n{\"bad\":true}\n")
+	st, err := os.Stat(fx.journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := fx.reporter.ReportOnce(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v, want 0/nil", n, err)
+	}
+	if got := fx.readOffset(t); got != st.Size() {
+		t.Fatalf("offset = %d, want %d (corrupt lines must not be re-read forever)", got, st.Size())
+	}
+	if n, err := fx.reporter.ReportOnce(context.Background()); err != nil || n != 0 {
+		t.Fatalf("second round n=%d err=%v", n, err)
 	}
 }
 
