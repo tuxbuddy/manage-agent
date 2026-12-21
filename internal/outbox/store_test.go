@@ -352,3 +352,54 @@ func TestFindPendingAndRequeueNow(t *testing.T) {
 		t.Fatal("requeue of acked entry must fail")
 	}
 }
+
+// TestDedupIsScopedByKind 命令任务与运维任务的 task_id 都是数字串，同值
+// （如 "1"）必须互不冲突：两条都要入队成功、各自可查，并都能补发。
+func TestDedupIsScopedByKind(t *testing.T) {
+	s := openTestStore(t, testLimits())
+	cmd, enqueued, err := s.Enqueue(KindCommand, "1", 1, 7, 1, "", []byte(`{"kind":"command"}`))
+	if err != nil || !enqueued {
+		t.Fatalf("enqueue command = %+v enqueued=%v err=%v", cmd, enqueued, err)
+	}
+	ops, enqueued, err := s.Enqueue(KindOps, "1", 1, 7, 1, "", []byte(`{"kind":"ops"}`))
+	if err != nil || !enqueued {
+		t.Fatalf("enqueue ops = %+v enqueued=%v err=%v", ops, enqueued, err)
+	}
+	if cmd.ID == ops.ID {
+		t.Fatalf("command and ops deduped to same row id=%d", cmd.ID)
+	}
+	if got, found, err := s.FindPending(KindCommand, "1"); err != nil || !found || got.ID != cmd.ID {
+		t.Fatalf("FindPending(command) = %+v found=%v err=%v", got, found, err)
+	}
+	if got, found, err := s.FindPending(KindOps, "1"); err != nil || !found || got.ID != ops.ID {
+		t.Fatalf("FindPending(ops) = %+v found=%v err=%v", got, found, err)
+	}
+	// 同 kind 同键重放仍命中去重（first wins）。
+	again, enqueued, err := s.Enqueue(KindCommand, "1", 1, 7, 1, "", []byte(`{"kind":"changed"}`))
+	if err != nil || enqueued || again.ID != cmd.ID {
+		t.Fatalf("duplicate command enqueue = %+v enqueued=%v err=%v", again, enqueued, err)
+	}
+	st, err := s.Stats()
+	if err != nil || st.Pending != 2 {
+		t.Fatalf("stats = %+v err=%v, want pending=2", st, err)
+	}
+	requeuePending(t, s)
+	var delivered []string
+	disp := NewDispatcher(s, map[string]SenderFunc{
+		KindCommand: func(_ context.Context, e Entry) error {
+			delivered = append(delivered, "command:"+e.TaskID)
+			return nil
+		},
+		KindOps: func(_ context.Context, e Entry) error {
+			delivered = append(delivered, "ops:"+e.TaskID)
+			return nil
+		},
+	}, logx.Nop())
+	sent, failed := disp.ReplayOnce(context.Background())
+	if sent != 2 || failed != 0 {
+		t.Fatalf("replay sent=%d failed=%d, want 2/0", sent, failed)
+	}
+	if len(delivered) != 2 || delivered[0] != "command:1" || delivered[1] != "ops:1" {
+		t.Fatalf("delivered = %v, want [command:1 ops:1]", delivered)
+	}
+}

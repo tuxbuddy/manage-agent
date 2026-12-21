@@ -114,8 +114,12 @@ type Entry struct {
 	UpdatedAt    int64
 }
 
-// Key 是幂等去重三元组。
+// Key 是幂等去重键：kind + (task_id, attempt, fencing_token)。
+// kind 必须进入键——命令任务（action_id）与运维任务（target_id）的
+// task_id 都是十进制数字串，同一数值（如 "1"）在不同 kind 下是不同结果，
+// 不含 kind 会让第二条被唯一索引拒绝或错误去重。
 type Key struct {
+	Kind         string
 	TaskID       string
 	Attempt      int64
 	FencingToken string
@@ -123,7 +127,7 @@ type Key struct {
 
 // DedupKey 序列化为唯一键字符串。
 func (k Key) DedupKey() string {
-	return k.TaskID + "|" + fmt.Sprint(k.Attempt) + "|" + k.FencingToken
+	return k.Kind + "|" + k.TaskID + "|" + fmt.Sprint(k.Attempt) + "|" + k.FencingToken
 }
 
 // Store 是 SQLite 持久化的 Outbox。
@@ -224,7 +228,12 @@ func (s *Store) Enqueue(kind, taskID string, refID, agentID uint64,
 		}
 		attempt = int64(n) + 1
 	}
-	key := Key{TaskID: taskID, Attempt: attempt, FencingToken: fencingToken}
+	key := Key{Kind: kind, TaskID: taskID, Attempt: attempt, FencingToken: fencingToken}
+	// 先按业务键（kind + task_id + attempt + fencing）查存量：兼容升级前
+	// 写入的旧 dedup_key（不含 kind）行，也避免重复入队。
+	if existing, getErr := s.getByKey(kind, taskID, attempt, fencingToken); getErr == nil && existing != nil {
+		return *existing, false, nil
+	}
 
 	res, err := s.db.Exec(
 		`INSERT INTO outbox_entries
@@ -249,7 +258,7 @@ func (s *Store) Enqueue(kind, taskID string, refID, agentID uint64,
 	}
 	// 唯一键冲突 → 已有同 (task_id, attempt, fencing) 条目，first wins。
 	if isUniqueViolation(err) {
-		existing, getErr := s.getByDedupKey(kind, key.DedupKey())
+		existing, getErr := s.getByKey(kind, taskID, attempt, fencingToken)
 		if getErr != nil {
 			return Entry{}, false, getErr
 		}
@@ -492,9 +501,10 @@ func (s *Store) getByID(id int64) (*Entry, error) {
 	return &e.Entry, nil
 }
 
-func (s *Store) getByDedupKey(kind, dedupKey string) (*Entry, error) {
-	q := `SELECT ` + entryCols + ` FROM outbox_entries WHERE kind = ? AND dedup_key = ?`
-	e, err := s.queryEntry(q, kind, dedupKey)
+func (s *Store) getByKey(kind, taskID string, attempt int64, fencingToken string) (*Entry, error) {
+	q := `SELECT ` + entryCols + ` FROM outbox_entries
+          WHERE kind = ? AND task_id = ? AND attempt = ? AND fencing_token = ?`
+	e, err := s.queryEntry(q, kind, taskID, attempt, fencingToken)
 	if err != nil {
 		return nil, err
 	}
