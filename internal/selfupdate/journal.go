@@ -111,21 +111,24 @@ func (j *Journal) Read() ([]Event, error) {
 	defer f.Close()
 
 	var out []Event
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReader(f)
+	for {
+		line, n, oversized, complete, readErr := readJournalLine(reader, maxJournalLineBytes)
+		if n > 0 && !oversized && len(line) > 0 {
+			text := strings.TrimSpace(string(line))
+			if text != "" {
+				var e Event
+				if err := json.Unmarshal([]byte(text), &e); err == nil {
+					out = append(out, e)
+				}
+			}
 		}
-		var e Event
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue
+		if readErr != nil {
+			return out, readErr
 		}
-		out = append(out, e)
-	}
-	if err := sc.Err(); err != nil {
-		return out, err
+		if n == 0 || !complete {
+			break
+		}
 	}
 	return out, nil
 }
