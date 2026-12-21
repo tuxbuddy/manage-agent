@@ -277,7 +277,7 @@ func TestNewHTTPClient_WithCAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client := newHTTPClient(LoopConfig{CAFile: caPath})
+	client := newHTTPClient(LoopConfig{CAFile: caPath}, nil)
 	resp, err := client.Get(srv.URL)
 	if err != nil {
 		t.Fatalf("get with CA: %v", err)

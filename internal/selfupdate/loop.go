@@ -113,7 +113,7 @@ func NewLoop(cfg LoopConfig, log logx.Logger) *Loop {
 		cfg.FS = OSFileSystem{}
 	}
 	store := &Store{Dir: cfg.Dir}
-	client := newHTTPClient(cfg)
+	client := newHTTPClient(cfg, log)
 	settings := cfg.Settings
 	if settings == nil {
 		settings = NewSettings(cfg.Enabled, cfg.Channel, cfg.PollInterval, cfg.MaxVersion)
@@ -135,15 +135,33 @@ func NewLoop(cfg LoopConfig, log logx.Logger) *Loop {
 	}
 }
 
+// loadCAPool 读取自定义 CA 文件并解析为证书池；读不到/无有效证书返回错误，
+// 由调用方记录告警（不再静默回退系统根证书，配置错误可见）。
+func loadCAPool(path string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("ca_file contains no valid certificate")
+	}
+	return pool, nil
+}
+
 // newHTTPClient 构造清单与制品下载用的 HTTP 客户端。
-func newHTTPClient(cfg LoopConfig) *http.Client {
+func newHTTPClient(cfg LoopConfig, log logx.Logger) *http.Client {
+	if log == nil {
+		log = logx.Nop()
+	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // 显式配置项，默认关闭
 	if cfg.CAFile != "" {
-		if pem, err := os.ReadFile(cfg.CAFile); err == nil {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pem) {
-				tlsCfg.RootCAs = pool
-			}
+		pool, err := loadCAPool(cfg.CAFile)
+		if err != nil {
+			log.Warn("self-update: load ca_file failed; falling back to system roots",
+				"ca_file", cfg.CAFile, logx.ErrKey, err)
+		} else {
+			tlsCfg.RootCAs = pool
 		}
 	}
 	return &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
