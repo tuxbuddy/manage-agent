@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oekit/logx"
 )
@@ -130,12 +131,31 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 	case remain <= 0:
 		b.dropped += len(p)
 	case len(p) > remain:
-		b.buf.Write(p[:remain])
-		b.dropped += len(p) - remain
+		safe := trimIncompleteUTF8Tail(p[:remain])
+		b.buf.Write(safe)
+		b.dropped += len(p) - len(safe)
 	default:
 		b.buf.Write(p)
 	}
 	return len(p), nil
+}
+
+// trimIncompleteUTF8Tail 在字节上限处切到多字节字符中间时，丢掉不完整的
+// 尾字符（最多 3 字节），避免输出缓冲留下非法 UTF-8 尾字节。
+func trimIncompleteUTF8Tail(p []byte) []byte {
+	if len(p) == 0 || utf8.Valid(p) {
+		return p
+	}
+	for i := 1; i <= utf8.UTFMax && i <= len(p); i++ {
+		if !utf8.RuneStart(p[len(p)-i]) {
+			continue
+		}
+		if utf8.FullRune(p[len(p)-i:]) {
+			return p
+		}
+		return p[:len(p)-i]
+	}
+	return p
 }
 
 // Drain 取出并清空当前缓冲内容；有丢弃时附加截断标记。
