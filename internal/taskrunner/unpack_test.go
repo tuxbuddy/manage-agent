@@ -2,6 +2,7 @@ package taskrunner
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"os"
@@ -121,5 +122,59 @@ func TestUnpackTarGz_CorruptedArchive(t *testing.T) {
 	err := unpackTarGz(src, dst)
 	if err == nil {
 		t.Fatal("expected error on corrupted archive")
+	}
+}
+
+// TestUnpackBoundsRejectArchiveBomb 解包总字节 / 条目上限：超出即拒绝，
+// 不再无限制写满宿主磁盘。
+func TestUnpackBoundsRejectArchiveBomb(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"a.txt": "0123456789",
+		"b.txt": "0123456789",
+		"c.txt": "0123456789",
+	})
+	src := writeTarGz(t, archive)
+	if err := unpackTarGzBounded(src, t.TempDir(), 10, 100); err == nil ||
+		!strings.Contains(err.Error(), "unpack limit exceeded") {
+		t.Fatalf("byte limit err = %v, want unpack limit exceeded", err)
+	}
+	if err := unpackTarGzBounded(src, t.TempDir(), 1024, 2); err == nil ||
+		!strings.Contains(err.Error(), "unpack limit exceeded") {
+		t.Fatalf("entry limit err = %v, want unpack limit exceeded", err)
+	}
+	// 上限内正常解包。
+	dst := t.TempDir()
+	if err := unpackTarGzBounded(src, dst, 1024, 3); err != nil {
+		t.Fatalf("within limits unpack: %v", err)
+	}
+}
+
+// TestUnpackZipBoundsRejectArchiveBomb zip 按实际解压字节计数（不信任头声明）。
+func TestUnpackZipBoundsRejectArchiveBomb(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, name := range []string{"a.txt", "b.txt"} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create: %v", err)
+		}
+		if _, err := w.Write([]byte("0123456789")); err != nil {
+			t.Fatalf("zip write: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	src := filepath.Join(t.TempDir(), "bomb.zip")
+	if err := os.WriteFile(src, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write zip: %v", err)
+	}
+	if err := unpackZipBounded(src, t.TempDir(), 10, 100); err == nil ||
+		!strings.Contains(err.Error(), "unpack limit exceeded") {
+		t.Fatalf("zip byte limit err = %v, want unpack limit exceeded", err)
+	}
+	if err := unpackZipBounded(src, t.TempDir(), 1024, 1); err == nil ||
+		!strings.Contains(err.Error(), "unpack limit exceeded") {
+		t.Fatalf("zip entry limit err = %v, want unpack limit exceeded", err)
 	}
 }
