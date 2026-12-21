@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -49,6 +51,12 @@ func (d *Downloader) Download(ctx context.Context, rawURL, dest string, expectSi
 	if st, err := os.Stat(part); err == nil {
 		offset = st.Size()
 	}
+	// 残留 .part 比目标还大（此前失败/被篡改）：丢弃从头下载，避免
+	// Range 起始越界或期望字节数计算成负数。
+	if expectSize > 0 && offset > expectSize {
+		_ = os.Remove(part)
+		offset = 0
+	}
 
 	client := d.Client
 	if client == nil {
@@ -75,11 +83,25 @@ func (d *Downloader) Download(ctx context.Context, rawURL, dest string, expectSi
 			flags |= os.O_TRUNC
 			offset = 0
 		case http.StatusPartialContent:
+			// 206 必须从请求的 offset 开始：服务端忽略 Range 却返回 206
+			// 或缓存错位时，追加会把旧偏移的数据拼进来造成静默损坏。
+			if cr := strings.TrimSpace(resp.Header.Get("Content-Range")); cr != "" {
+				start, ok := contentRangeStart(cr)
+				if !ok || start != offset {
+					resp.Body.Close()
+					return "", fmt.Errorf("download %s: content-range mismatch: got %q, want start %d", rawURL, cr, offset)
+				}
+			}
 			flags |= os.O_APPEND
 		case http.StatusRequestedRangeNotSatisfiable:
 			// 断点已失效：丢弃残留并从头重下（重试一次）。
 			resp.Body.Close()
 			_ = os.Remove(part)
+			if attempt == 1 {
+				// 重试后仍 416：必须报错退出；此前 continue 落到循环外，
+				// 会拿已关闭的响应体继续 io.Copy 并返回误导性的读错误。
+				return "", fmt.Errorf("download %s: unexpected status %d", rawURL, http.StatusRequestedRangeNotSatisfiable)
+			}
 			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 			offset = 0
 			continue
@@ -95,7 +117,16 @@ func (d *Downloader) Download(ctx context.Context, rawURL, dest string, expectSi
 	if err != nil {
 		return "", fmt.Errorf("open staging file: %w", err)
 	}
-	written, err := io.Copy(f, resp.Body)
+	reader := io.Reader(resp.Body)
+	if expectSize > 0 {
+		// 多读 1 字节即可判定超长，避免被恶意/错配服务端写到磁盘满。
+		remaining := expectSize - offset + 1
+		if remaining < 1 {
+			remaining = 1
+		}
+		reader = io.LimitReader(resp.Body, remaining)
+	}
+	written, err := io.Copy(f, reader)
 	closeErr := f.Close()
 	if err != nil {
 		return "", fmt.Errorf("write staging file: %w", err)
@@ -115,6 +146,25 @@ func (d *Downloader) Download(ctx context.Context, rawURL, dest string, expectSi
 		return "", fmt.Errorf("finalize staging file: %w", err)
 	}
 	return sum, nil
+}
+
+// contentRangeStart 解析 Content-Range 头（"bytes <start>-<end>/<total>"）
+// 的起始偏移；格式不合法返回 false。
+func contentRangeStart(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "bytes ") {
+		return 0, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(value, "bytes "))
+	dash := strings.IndexByte(spec, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	start, err := strconv.ParseInt(spec[:dash], 10, 64)
+	if err != nil || start < 0 {
+		return 0, false
+	}
+	return start, true
 }
 
 // checkFreeSpace 在下载前确认磁盘留有足够空间。

@@ -109,3 +109,65 @@ func TestDownloader_Timeout(t *testing.T) {
 		t.Fatal("expected timeout error")
 	}
 }
+
+func TestDownloader_RangeNotSatisfiableTwiceReturnsStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "agent.bin")
+	if err := os.WriteFile(dest+".part", []byte("stale"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Downloader{}).Download(context.Background(), srv.URL, dest, 1024)
+	if err == nil || !strings.Contains(err.Error(), "unexpected status 416") {
+		t.Fatalf("err = %v, want unexpected status 416", err)
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("dest should not exist after failed download: %v", statErr)
+	}
+}
+
+func TestDownloader_ResumeContentRangeMismatch(t *testing.T) {
+	payload := []byte(strings.Repeat("abcdefgh", 32))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-255/256")
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(payload)
+			return
+		}
+		w.Write(payload)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "agent.bin")
+	part := dest + ".part"
+	if err := os.WriteFile(part, payload[:100], 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Downloader{}).Download(context.Background(), srv.URL, dest, int64(len(payload)))
+	if err == nil || !strings.Contains(err.Error(), "content-range mismatch") {
+		t.Fatalf("err = %v, want content-range mismatch", err)
+	}
+	got, readErr := os.ReadFile(part)
+	if readErr != nil || len(got) != 100 {
+		t.Fatalf("existing .part should be untouched on mismatch: len=%d err=%v", len(got), readErr)
+	}
+}
+
+func TestDownloader_OversizedResponseRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+	dest := filepath.Join(t.TempDir(), "agent.bin")
+	_, err := (&Downloader{}).Download(context.Background(), srv.URL, dest, 5)
+	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("err = %v, want size mismatch", err)
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("dest should not be finalized on size mismatch: %v", statErr)
+	}
+}
