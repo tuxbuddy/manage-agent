@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/stringx"
 
 	"github.com/tuxbuddy/manage-agent/internal/policy"
 )
@@ -185,7 +186,8 @@ func applyOutput(rpt *Report, output []byte) {
 		rpt.OutputPreview = string(output)
 		return
 	}
-	rpt.OutputPreview = string(output[:OutputPreviewLimit])
+	preview, _ := stringx.TruncBytes(string(output), OutputPreviewLimit)
+	rpt.OutputPreview = preview
 	rpt.OutputTruncated = true
 }
 

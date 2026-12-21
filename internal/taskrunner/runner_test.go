@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oekit/logx"
 
@@ -487,5 +488,24 @@ func TestExecutePolicyNilKeepsOldBehavior(t *testing.T) {
 	rpt := reporter.last("t-nopol")
 	if rpt.Status != StatusFailed || rpt.ErrorCode != ErrDownload {
 		t.Fatalf("report = %+v, want FAILED/E_DOWNLOAD", rpt)
+	}
+}
+
+// TestApplyOutput_UTF8Boundary 输出预览截断不能切坏多字节 UTF-8 字符。
+func TestApplyOutput_UTF8Boundary(t *testing.T) {
+	output := []byte(strings.Repeat("中", OutputInlineLimit/3+100))
+	var rpt Report
+	applyOutput(&rpt, output)
+	if !rpt.OutputTruncated {
+		t.Fatal("expected truncated=true")
+	}
+	if !utf8.ValidString(rpt.OutputPreview) {
+		t.Fatalf("output preview is not valid UTF-8 (len=%d)", len(rpt.OutputPreview))
+	}
+	if len(rpt.OutputPreview) > OutputPreviewLimit {
+		t.Fatalf("preview len = %d, exceeds limit %d", len(rpt.OutputPreview), OutputPreviewLimit)
+	}
+	if !strings.HasPrefix(rpt.OutputPreview, "中") {
+		t.Fatalf("preview lost leading rune")
 	}
 }
