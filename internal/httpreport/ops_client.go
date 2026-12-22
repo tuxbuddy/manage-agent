@@ -217,6 +217,22 @@ func (c *Client) UploadArtifact(ctx context.Context, agentID uint64, name, filen
 ) (*UploadedArtifact, error) {
 	pr, pw := io.Pipe()
 	writer := multipart.NewWriter(pw)
+	// Ensure the pipe reader is always closed so a started writer goroutine
+	// (or a failed request setup) cannot leak blocked on pw.Write.
+	defer pr.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.baseURL+fmt.Sprintf("/api/v1/agents/%d/artifacts", agentID), pr)
+	if err != nil {
+		_ = pw.CloseWithError(err)
+		return nil, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.ContentLength = -1
+	if c.agentTokenValue() != "" {
+		req.Header.Set("X-Agent-Token", c.agentTokenValue())
+	}
+	// Start streaming only after the request has been constructed; on setup
+	// failure the input reader must never be consumed.
 	go func() {
 		part, err := writer.CreateFormFile("file", filename)
 		if err == nil {
@@ -228,18 +244,9 @@ func (c *Client) UploadArtifact(ctx context.Context, agentID uint64, name, filen
 		_ = writer.Close()
 		_ = pw.CloseWithError(err)
 	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.baseURL+fmt.Sprintf("/api/v1/agents/%d/artifacts", agentID), pr)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.ContentLength = -1
-	if c.agentTokenValue() != "" {
-		req.Header.Set("X-Agent-Token", c.agentTokenValue())
-	}
 	resp, err := c.transfer.Do(req)
 	if err != nil {
+		_ = pw.CloseWithError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
