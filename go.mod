@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/oekit/concurrency v0.55.0
+	github.com/oekit/core v0.25.0
 	github.com/oekit/logx v0.19.0
 	github.com/oekit/metrics v0.8.0
 	github.com/oekit/pkg v0.88.1
@@ -22,7 +23,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oekit/core v0.25.0 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.74.0 // indirect

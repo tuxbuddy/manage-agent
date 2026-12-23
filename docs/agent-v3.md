@@ -19,7 +19,7 @@ manage-agent 是一个单二进制进程，入口在 `agent/cmd/manage-agent/mai
 ```
 agent/
 ├── cmd/manage-agent/            # 进程入口（main.go）
-├── config.yaml.example       # 配置示例（gateway 地址 / mTLS 证书路径 / 心跳周期）
+├── etc/config.yaml.example   # 配置示例（DefaultConfig 缺省值对照，支持 ${VAR} 占位符）
 ├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
 ├── internal/
 │   ├── agentlog/             # 日志门面
@@ -53,7 +53,7 @@ agent/
 `main.go` 按固定顺序拉起各子系统。任何一步失败即日志打印并退出，
 由 systemd（或其它 supervisor）负责拉起：
 
-1. 解析 `-config` 参数 → `config.Load()` 读 YAML 合并默认值；
+1. 解析 `-config` 参数（缺省 `etc/config.yaml`）→ `config.Load()` 经 oekit YAML 加载合并 `DefaultConfig()` 缺省值（支持 `${VAR}` 展开）；
 2. `agentlog.Init()` 初始化 zap logger；
 3. `protect.Protect(/opt/manage-agent)` 给安装目录加 `chattr +i`；
 4. 若 `cgroup.enabled=true`，`cgroup.Apply()` 写入 cpu/memory 配额；
@@ -129,18 +129,16 @@ manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护三类�
 
 ## 6. 配置要点
 
-`config.yaml.example` 是开箱即用的最小配置；关键字段：
+`etc/config.yaml.example` 是开箱即用的配置示例（搭配 `DefaultConfig()` 缺省值）；关键字段：
 
-- `gateway_addrs`：Gateway 地址列表，agent 会按序尝试直到连上；
 - `heartbeat_interval_sec`：心跳间隔，默认 60；
-- `data_dir`：运行时数据根目录（证书、ongoing.db）；
+- `data_dir`：运行时数据根目录（证书、state、outbox 等）；
 - `cgroup.*`：自身资源限额，默认关闭；生产环境建议开启防 OOM 连锁；
 - `log.level` / `log.output`：`debug/info/warn/error`；`stdout` 或文件路径；
-- `large_data.*`：大数据上报器调参，所有字段**可选**，不填用默认值；
-  详见 `agent/internal/config/config.go` 的 `LargeDataConfig`；
-- `collector.*`：内置演示采集器，生产关闭。
+- `control_plane.*`：HTTP 控制面（唯一模式），`enabled` 必须为 true，证书/令牌/命令与运维开关见示例；
+- `plugins_conf_dir`、`metrics.*`、`persistence.*`、`telemetry.*`、`self_update.*` 等见示例。
 
-字段→结构体的完整映射在 `agent/internal/config/config.go`。
+配置加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，支持 `${VAR}` / `${VAR:default}` 环境变量展开；`-config` 缺省 `etc/config.yaml`。字段→结构体的完整映射在 `internal/config/config.go`。
 
 ## 7. 观测与诊断
 

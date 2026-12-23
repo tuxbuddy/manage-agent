@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"os"
+
+	ekitconfig "github.com/oekit/core/config"
 )
 
 // Config 持有 agent 的配置项。
@@ -603,10 +605,26 @@ func DefaultConfig() *Config {
 	}
 }
 
+// Load 读取并解析配置文件。
+//
+// 先用 DefaultConfig() 预填缺省值，再交给 oekit config.LoadFile 展开
+// ${VAR} 占位符并覆盖 YAML 显式值——与旧实现「ReadFile + Parse」的
+// 「默认值 + YAML 覆盖」语义一致。错误文案保持历史分类：读盘失败
+// （不存在/权限/目录）为 "read config: ..."，解析/展开失败为
+// "parse config..."; oekit 的具体错误链（ErrParse / ErrEnvExpand）
+// 经 %w 保留，调用方仍可用 errors.Is 分流。
+//
+// 同 Parse：不启用 config.WithStrict()，避免存量配置中已下线的旧键
+// （gateway_addrs 等）在升级后被当作未知键拒载。
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	cfg := DefaultConfig()
+	if err := ekitconfig.LoadFile(path, cfg); err != nil {
+		if errors.Is(err, ekitconfig.ErrParse) ||
+			errors.Is(err, ekitconfig.ErrEnvExpand) ||
+			errors.Is(err, ekitconfig.ErrTagPass) {
+			return nil, fmt.Errorf("parse config: %w", err)
+		}
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	return Parse(data)
+	return cfg, nil
 }

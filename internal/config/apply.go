@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	ekitconfig "github.com/oekit/core/config"
 	"github.com/oekit/pkg/encoding"
 	"github.com/tuxbuddy/manage-agent/internal/protect"
 	"gopkg.in/yaml.v3"
@@ -356,9 +358,23 @@ func yamlFieldName(f reflect.StructField) string {
 }
 
 // Parse 解析配置内容（不落盘）。
+//
+// 走 oekit 的统一解码线：预填 DefaultConfig() 后展开 ${VAR} 占位符再
+// YAML 覆盖（默认值 + YAML 覆盖语义保持不变）。oekit 对解析错误已带
+// "parse config: " 前缀，直接透传即可保持错误文案兼容；env 展开拒载
+// 等其它错误补上同名前缀。
+//
+// 刻意不启用 config.WithStrict()：仓库刚清理过 gateway_addrs / large_data /
+// collector / pending_queue 等旧字段，存量节点与旧控制面下发的配置里仍可能
+// 带着这些键；严格模式会把它们当未知键拒载，导致升级后启动/热更新失败。
 func Parse(data []byte) (*Config, error) {
 	cfg := DefaultConfig()
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	if err := ekitconfig.Unmarshal(data, cfg); err != nil {
+		// oekit 对 YAML 解析/严格模式错误已带 "parse config: " 前缀，
+		// 直接透传即可与历史文案逐字一致；env 展开拒载等其它错误补前缀。
+		if errors.Is(err, ekitconfig.ErrParse) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	return cfg, nil

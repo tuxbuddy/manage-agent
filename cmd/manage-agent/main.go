@@ -64,7 +64,7 @@ func run() error {
 		fmt.Printf("init folder failed, error: %v\n", err)
 	}
 
-	configPath := flag.String("config", "/opt/manage-agent/config.yaml", "path to config file")
+	configPath := flag.String("config", "etc/config.yaml", "path to config file (YAML, ${VAR} placeholders expanded; default etc/config.yaml)")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	showShortVersion := flag.Bool("v", false, "show short version and exit")
 	flag.Parse()

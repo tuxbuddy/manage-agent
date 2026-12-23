@@ -103,7 +103,7 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 ```
 agent/
 ├── cmd/manage-agent/            # 进程入口（main.go）
-├── config.yaml.example       # 配置示例（gateway 地址 / mTLS 证书路径 / 心跳周期）
+├── etc/config.yaml.example   # 配置示例（DefaultConfig 缺省值对照，支持 ${VAR} 占位符）
 ├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
 ├── internal/
 │   ├── agentlog/             # 日志门面
@@ -137,7 +137,8 @@ agent/
 
 ## 配置要点
 
-- `config.yaml.example` 示例涵盖：`gateway.addr`、`gateway.tls.ca_file/cert_file/key_file`、`heartbeat.interval`、`data.chunk_size`、`plugins_conf_dir` 等。
+- `etc/config.yaml.example` 示例涵盖：`heartbeat_interval_sec`、`data_dir`、`plugins_conf_dir`、`cgroup.*`、`log.*`、`control_plane.*`、`metrics.*`、`self_update.*` 等。
+- 配置加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，并支持 `${VAR}` / `${VAR:default}` 环境变量展开；`-config` 缺省为 `etc/config.yaml`（部署脚本/Dockerfile/systemd 显式传 `/opt/manage-agent/config.yaml`）。
 - 生产环境下 **mTLS 证书必须由 asset-manager 签发**，不要使用示例证书。
 - `cgroup` 相关参数（CPU / 内存上限）默认开启保守值，可按宿主机资源调高。
 

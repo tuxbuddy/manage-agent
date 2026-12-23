@@ -18,6 +18,8 @@ github.com/mdlayher/netlink v1.7.2 h1:/UtM3ofJap7Vl4QWCPDGXY8d3GIY2UGSDbK+QWmY8/
 github.com/mdlayher/netlink v1.7.2/go.mod h1:xraEF7uJbxLhc5fpHL4cPe221LI2bdttWlU+ZGLfQSw=
 github.com/mdlayher/socket v0.5.1 h1:VZaqt6RkGkt2OE9l3GcC6nZkqD3xKeQLyfleW/uBcos=
 github.com/mdlayher/socket v0.5.1/go.mod h1:TjPLHI1UgwEv5J1B5q0zTZq12A/6H7nKmtTanQE37IQ=
+github.com/oekit/core v0.25.0 h1:A1pDiZgYDZKmexZYRShuvOzKKM2sR6QCGnvAwKephUo=
+github.com/oekit/core v0.25.0/go.mod h1:2xWDfWOmIwF0bHklaDGDt3LZfJw+4Ks6SJQHeXlHHng=
 github.com/oekit/logx v0.19.0 h1:tSp25r163iSnV3hDHZAmisLo15rHDWrQpeYBeoLN9KU=
 github.com/oekit/logx v0.19.0/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
 github.com/oekit/pkg v0.88.1 h1:RwnLFMuvOhjp4anyaZqz/c4r51NFvmvrcI/5TllgmiE=

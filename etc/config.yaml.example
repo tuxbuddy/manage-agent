@@ -1,5 +1,3 @@
-  - "127.0.0.1:8989"
-
 heartbeat_interval_sec: 60
 
 data_dir: /opt/manage-agent/data

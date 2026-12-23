@@ -41,7 +41,7 @@
 | `internal/config/config.go` | 新增 `SelfUpdateConfig` 及缺省值 |
 | `cmd/manage-agent/main.go` | 启动期自愈 + 启动自更新 loop |
 | `cmd/manage-agent/hotconfig.go` | 登记 `self_update.*` 可热生效字段 |
-| `docs/deployment.md` / `README.md` / `config.yaml.example` | 运维文档与配置样例 |
+| `docs/deployment.md` / `README.md` / `etc/config.yaml.example` | 运维文档与配置样例 |
 
 ---
 
@@ -378,7 +378,7 @@ func TestCompareVersions(t *testing.T) {
 **Files:**
 - Modify: `docs/deployment.md`（新增「8. 自助升级」章节）
 - Modify: `README.md`（关键特性补一条）
-- Modify: `config.yaml.example`（新增 `self_update` 段，全部注释掉）
+- Modify: `etc/config.yaml.example`（新增 `self_update` 段，全部注释掉）
 
 - [ ] **Step 1: 写文档**：清单契约、配置项、事件语义、回滚与熔断、容器形态限制、故障排查
 - [ ] **Step 2: 提交**：`git commit -m "docs(selfupdate): 自助升级配置与运维说明"`
