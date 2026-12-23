@@ -62,7 +62,7 @@ rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 
 cp "$OUTPUT_DIR/manage-agent" "$PACKAGE_DIR/"
-cp "$SCRIPT_DIR/../config.yaml.example" "$PACKAGE_DIR/config.yaml"
+cp "$SCRIPT_DIR/../etc/config.yaml.example" "$PACKAGE_DIR/config.yaml"
 cp "$SCRIPT_DIR/install.sh" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/uninstall.sh" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/manage-agent.service" "$PACKAGE_DIR/"

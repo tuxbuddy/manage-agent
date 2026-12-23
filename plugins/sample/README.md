@@ -290,7 +290,7 @@ version: v1.0.0
 
 ### 9.1 放置位置
 
-- manage-agent 启动时会扫描 `config.yaml` 中 `plugins_conf_dir` 指定的目录（`config.yaml.example` 中的示例路径为 `/opt/manage-agent/plugin-conf`），把该目录下每个 yaml 文件都当作一个插件配置文件读入。
+- manage-agent 启动时会扫描 `config.yaml` 中 `plugins_conf_dir` 指定的目录（`etc/config.yaml.example` 中的示例路径为 `/opt/manage-agent/plugin-conf`），把该目录下每个 yaml 文件都当作一个插件配置文件读入。
 - 每个插件对应一个 yaml 文件，文件名不影响加载（真正生效的是 `name` 字段），但**同一 `name` 不能重复注册**，否则 agent 启动会报错。
 - 校验失败（如 `exec_path` 不存在、`cron` 非法等）的插件会被跳过，不影响其他插件加载。
 

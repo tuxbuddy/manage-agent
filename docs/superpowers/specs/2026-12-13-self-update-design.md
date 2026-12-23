@@ -389,7 +389,7 @@ self_update:
 |---|---|---|
 | M1 | 本规格评审通过 | 用户确认口径 |
 | M2 | `internal/selfupdate` 核心包（manifest/keys/verify/download/swap/journal）+ 全量单测 | 单测全绿，未接线 |
-| M3 | 接线：配置项、loop、启动期自愈与回滚、`config.yaml.example` 与 `docs/deployment.md` 更新 | 集成测试（升级 + 回滚两回路）通过 |
+| M3 | 接线：配置项、loop、启动期自愈与回滚、`etc/config.yaml.example` 与 `docs/deployment.md` 更新 | 集成测试（升级 + 回滚两回路）通过 |
 | M4 | 控制面侧：清单发布端点与制品直链、事件上报端点（可由 `manage/release.yaml` 派生清单，避免第二个真相源） | 端点可用，事件可上报 |
 | M5 | 现网灰度验证（集群 1 节点 + 1 台裸机 + 故障注入） | 验收判据全过 |
 

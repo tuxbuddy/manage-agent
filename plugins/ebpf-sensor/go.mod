@@ -3,6 +3,7 @@ module github.com/tuxbuddy/manage-agent/plugins/ebpf-sensor
 go 1.27.0
 
 require (
+	github.com/oekit/core v0.25.0 // indirect
 	github.com/oekit/logx v0.19.0 // indirect
 	github.com/oekit/pkg v0.88.1 // indirect
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0 // indirect

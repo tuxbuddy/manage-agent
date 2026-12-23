@@ -60,7 +60,7 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 tar xzf manage-agent-linux-amd64.tar.gz -C /tmp/manage-agent-install
 cd /tmp/manage-agent-install
 
-# 1) 按实际环境改 config.yaml，至少填 gateway_addrs
+# 1) 按实际环境改 config.yaml（至少确认 control_plane.enabled/base_url 等）
 vi config.yaml
 
 # 2) 如构建包未带 ca.crt，手动放到同目录（install.sh 会拷到 data/）
@@ -86,9 +86,11 @@ journalctl -u manage-agent -n 50 --no-pager  # 看前 50 行日志
 
 ## 3. 配置字典
 
-配置文件默认路径 `/opt/manage-agent/config.yaml`，由启动参数
-`-config` 覆盖。下表按 YAML 层级展开，**字面**与 `config.yaml.example`
-对齐，语义以 `agent/internal/config/config.go` 的 `Config` 结构为准。
+配置文件默认路径为 `etc/config.yaml`（相对工作目录），由启动参数
+`-config` 覆盖；systemd unit 与 Docker 镜像显式传 `-config /opt/manage-agent/config.yaml`。
+加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，
+支持 `${VAR}` / `${VAR:default}` 环境变量展开。下表按 YAML 层级展开，**字面**与
+`etc/config.yaml.example` 对齐，语义以 `internal/config/config.go` 的 `Config` 结构为准。
 
 ### 3.1 顶层
 
