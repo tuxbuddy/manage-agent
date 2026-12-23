@@ -5,11 +5,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-ini/ini"
 	"github.com/shirou/gopsutil/v3/host"
 	pb "github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/osinfo"
 	"github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector/utils"
+	"gopkg.in/ini.v1"
 )
 
 // SystemReleasePath 存放发行版名称的文件路径（如 CentOS/TencentOS 会提供）。

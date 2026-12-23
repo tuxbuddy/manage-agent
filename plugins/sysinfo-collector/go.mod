@@ -3,10 +3,10 @@ module github.com/tuxbuddy/manage-agent/plugins/sysinfo-collector
 go 1.27.0
 
 require (
-	github.com/go-ini/ini v1.67.0
 	github.com/shirou/gopsutil/v3 v3.24.5
 	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
 	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
+	gopkg.in/ini.v1 v1.68.0
 )
 
 require (
