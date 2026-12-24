@@ -101,3 +101,12 @@ jobs:
           cache: true
       - name: Runtime smoke in ${{ matrix.distro }}
         run: bash scripts/ci/compat-matrix.sh "${{ matrix.distro }}"
+
+  # README 许可证声明与仓内 LICENSE / NOTICE 一致性（ADR-0001 / LICENSE-AUDIT §8）。
+  license-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: README License 与 LICENSE / NOTICE 一致性
+        run: bash scripts/ci/check-license.sh
