@@ -49,6 +49,8 @@ manage-agent/
 │   ├── manage-agent.service     # systemd unit
 │   ├── fetch-plugins.sh         # 拉取/定位独立插件仓（tuxbuddy/manage-plugins）
 │   ├── migrate-to-manage-agent.sh # 存量节点迁移
+│   ├── sync-metrics-meta.sh     # 同步控制面指标元数据（指标名/帮助文案）
+│   ├── ci/                      # CI 辅助脚本（compat 矩阵 / license 检查 / stub 控制面）
 │   └── uninstall.sh             # 一键卸载
 └── docs/
     ├── agent-v3.md              # 本文档
@@ -63,7 +65,7 @@ manage-agent/
 `main.go` 按固定顺序拉起各子系统。任何一步致命失败即日志打印并退出，
 由 systemd（或其它 supervisor）负责拉起：
 
-1. 初始化安装目录与 `var/` 目录；解析 `-config`（缺省 `etc/config.yaml`）与 `-version`；
+1. 初始化安装目录与 `var/` 目录；解析 `-config`（缺省 `etc/config.yaml`）、`-version` 与 `-v`（短版本）；
 2. `config.Load()` 经 oekit YAML 加载合并 `DefaultConfig()` 缺省值（支持 `${VAR}` 展开与缺省值语法）；
 3. `agentlog.Init()` 初始化结构化日志；
 4. 若 `metrics.enabled=true`，启动本地 Prometheus 指标面（缺省 `127.0.0.1:19714`）；
@@ -90,11 +92,11 @@ sequenceDiagram
     par 仓库配置
         A->>S: GET /api/v1/agents/:id/repository-configs
         A->>S: POST .../repository-configs/:did/ack
-    and 命令 / 运维 / 诊断任务
-        A->>S: GET .../command-tasks | ops-tasks | diagnosis-tasks
-        A->>S: POST .../:id/result
-    and 指标 / 清单 / 插件数据 / K8s
-        A->>S: POST .../metrics | inventory | plugin-data | k8s-resources
+    and 命令 / 运维 / 诊断 / 终端任务
+        A->>S: GET .../command-tasks | ops-tasks | diagnosis-tasks | terminal-work
+        A->>S: POST .../:id/result（终端为 terminal-output）
+    and 指标 / 清单 / 插件数据 / K8s / Top-K
+        A->>S: POST .../metrics | inventory | plugin-data | k8s-resources | topk
     end
 ```
 
@@ -109,11 +111,14 @@ sequenceDiagram
 | 心跳 | `POST /api/v1/agents/:id/heartbeat` | 周期（缺省 60s，最小 5s） | 报版本、配置版本、运行状态与离线观测 |
 | 仓库配置 | `GET .../repository-configs` + `POST .../:did/ack` | 周期轮询 | `apply_repositories: true` 时按白名单落盘并执行 `dnf makecache` / `apt-get update` |
 | 命令任务 | `GET .../command-tasks` + `POST .../:aid/result` | `execute_commands: true` 时轮询 | worker 池执行，支持本地策略裁决与结果 outbox |
-| 运维任务 | `GET .../ops-tasks` + `POST .../:tid/result` | `enable_ops: true` 时轮询 | `upgrade` / `config_push` / `config_fetch` / `restart` / `run_artifact` / `package_install`，逐项开关 |
-| 远程终端 | `GET .../terminal-work` + `POST .../terminal-output` | `execute_commands` 与 `enable_terminal` 同时开启 | 会话式行级 shell（非 PTY），轮询间隔 `terminal_poll_interval_ms` |
+| 运维任务 | `GET .../ops-tasks` + `POST .../:tid/result` | `enable_ops: true` 时轮询 | `upgrade` / `config_push` / `config_fetch` / `restart` / `run_artifact` / `package_install` / `file_pull` / `plugin_action`，逐项开关 |
+| 远程终端 | `GET .../terminal-work` + `POST .../terminal-output` | `execute_commands` 与 `enable_terminal` 同时开启 | 会话式行级 shell（非 PTY），轮询间隔 `terminal_poll_interval_ms`，实际生效状态随心跳上报（`terminal_enabled`） |
 | 指标/清单 | `POST .../metrics`、`POST .../inventory` | 周期（缺省 60s / 6h） | `enable_metrics` / `enable_inventory` 控制 |
+| 进程 Top-K | `POST .../topk` | `enable_process_top_k: true` 时周期（缺省 60s，最小 30s，默认关闭） | 进程级 Top-K 快照（`top_n` 缺省 10），指标名带控制面保留前缀 `topk.` |
+| 物料 | `GET .../artifacts/:id/download`、`POST .../artifacts` | 运维任务执行中按需 | 下载控制面物料；`file_pull` 把本地文件上传到控制面物料 CAS |
+| 中继证书 | `GET .../relay-certificates/:certID` | `plugin_action` 配置 relay 插件且携带 `certificate_id` | 证书包（CA / 证书 / 私钥 / CRL）写入 `<data_dir>/relay/tls/`（目录 0700、文件 0600），CRL 每 30s 刷新 |
 | 插件数据 | `POST .../plugin-data` | 插件经 Unix socket 上报后转发 | socket 路径 `control_plane.plugin_socket`（缺省 `/opt/manage-agent/var/chan.sock`） |
-| K8s 资源 | `POST .../k8s-resources` | 周期（缺省 300s） | `k8s.*` 系列开关 |
+| K8s 资源 | `POST .../k8s-resources` | 周期（`k8s.report_interval_sec` 缺省 300s） | `k8s.*` 系列开关 |
 | 诊断任务 | `GET .../diagnosis-tasks` + `POST .../:tid/result` | 周期轮询 | 只读诊断与 Sensor 采集 |
 
 启动注册判定（issue #67）：
@@ -133,7 +138,8 @@ manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护：
 | `ca.crt` | 控制面 CA | `control_plane.ca_file` 留空时自动探测 |
 | `report_outbox.db` | 命令/运维/诊断结果持久化补发（SQLite WAL） | 断线/重启后按三元组幂等补投 |
 | `telemetry/spool/` | 遥测 events / artifacts 磁盘 spool | 容量、保留期、补发限速由 `persistence.telemetry_spool.*` 控制 |
-| `selfupdate/` | 自助升级 journal、pending、blocked | 本地先写、断网不丢；事件可补报控制面 |
+| `relay/tls/` | relay 插件的中继证书包 | `ca.crt` / `relay.crt` / `relay.key` / `crl.pem`（目录 0700、文件 0600）；由 `plugin_action` 拉取后写入 |
+| `selfupdate/` | 自助升级 journal（`journal.jsonl`）、pending（`pending.json`）、blocked（`blocked.json`） | 本地先写、断网不丢；事件可补报控制面 |
 | `upgrade-events.jsonl` | 控制面升级通道审计流水 | 替换、回滚、确认记录 |
 | `<data_dir>/tasks/`、`artifacts/` | 任务与制品工作目录 | 由 TTL 清理器回收 |
 
@@ -146,7 +152,7 @@ manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护：
 - `cgroup.*`：自身资源限额，默认关闭；生产环境建议开启防 OOM 连锁；
 - `log.level` / `log.output`：`debug/info/warn/error`；`stdout` 或文件路径；
 - `control_plane.*`：HTTP 控制面（唯一模式），`enabled` 必须为 `true`，地址/令牌/证书与命令、运维开关见示例；
-- `plugins_conf_dir`、`metrics.*`、`persistence.*`、`telemetry.*`、`edge.*`、`k8s.*`、`self_update.*` 等见示例。
+- `plugins_conf_dir`、`policy.*`（节点本地策略引擎，命令/运维先经本地裁决）、`metrics.*`、`persistence.*`、`telemetry.*`、`edge.*`、`k8s.*`、`self_update.*` 等见示例。
 
 配置加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，支持 `${VAR}` / `${VAR:default}` 环境变量展开；`-config` 缺省 `etc/config.yaml`。字段→结构体的完整映射在 `internal/config/config.go`。
 
@@ -168,7 +174,7 @@ manage-agent 使用结构化日志，关键字段固定命名便于 grep：
 - **TLS / mTLS 失败**：检查 `control_plane.ca_file` / `data/ca.crt` 与客户端证书（§6.2）；
 - **注册被拒**：日志 `registration failed: …` / 401/403 → 核对 `register_token`（§6.3）；
 - **任务长时间不终态**：grep 对应 `task_id`，看停留在哪个步骤；控制面未收到结果时查 `report_outbox.db` 与 outbox 补发日志（§6.4）；
-- **指标抓取**：`curl http://127.0.0.1:19714/metrics`（`metrics.listen` 缺省回环）。
+- **指标抓取**：`curl http://127.0.0.1:19714/metrics`（`metrics.listen` 缺省回环）。指标族包括插件守护进程快照（`manage_agent_plugin_enabled` / `plugin_state` / `plugin_restarts_total` / `plugin_last_run_timestamp_seconds`，由插件管理器快照驱动）与主机采样（`manage_agent_host_*`，`metrics.host=true` 时 scrape 现场读 `/proc`）；完整清单见 [metrics.md](./metrics.md)。
 
 ## 7. 升级通道
 
@@ -182,11 +188,12 @@ manage-agent 使用结构化日志，关键字段固定命名便于 grep：
 - **`internal/reconcile` 为历史组件**：它服务的 `CMD_CONFIG_PUSH` 来自已下线的 TCP 模式，当前 HTTP 主路径不启动对账器；配置变更需修改 `config.yaml` 后重启（`docs/config-apply.md` 仅作历史设计记录）。
 - **远程终端为行级 shell**：不支持 vim/top 等全屏交互程序；控制面 30 分钟无活动自动关闭会话。
 - **插件体系**：插件仓已拆到 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主经 Go modules 依赖其共享库，插件二进制与清单按 `PLUGINS_VERSION` 拉取。
+- **指标面遗留收集器**：`internal/metrics` 中 `legacy_small_data_*` / `legacy_large_data_*` 两个收集器源自旧 TCP 上报通道，当前无数据源接线（对应 `Set*Source` 无人注册），`/metrics` 输出为空；仅为兼容保留，可在后续清理。
 
 ## 9. 注册身份采集
 
 `httpreport.CollectIdentity`（`internal/httpreport/collect.go`）在启动时采集节点身份并随注册请求上报：
 
-1. 节点唯一标识优先读取 `/etc/machine-id`（候选路径依次尝试）；不可用时由 `sha256(hostname|MAC)` 派生稳定 ID（非 Linux/容器场景）；
+1. 节点唯一标识按序读取 `/etc/machine-id`、`/var/lib/dbus/machine-id`、`/sys/class/dmi/id/product_uuid`；全部不可用时由 `sha256(hostname|MAC)` 派生稳定 ID（非 Linux/容器场景）；
 2. IP/MAC 取第一块 UP、非 loopback 且带 MAC 的网卡（IPv4 优先，无 IPv4 时回退首个非 link-local 地址）；没有可用网卡时报错 `collect identity: no non-loopback interface with a MAC address` 并退出；
 3. 同时上报 hostname、`/etc/os-release` 解析出的发行版名/家族/版本、内核版本（`/proc/sys/kernel/osrelease`）、设备类型（physical / virtual / unknown）、架构与 agent 版本。
