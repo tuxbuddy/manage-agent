@@ -10,7 +10,7 @@ import (
 
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
-	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-plugins/sdk"
 )
 
 // fakePluginsForSDK 是 PluginController 的最小桩：返回带能力声明的快照。

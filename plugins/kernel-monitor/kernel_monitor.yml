@@ -1,8 +1,0 @@
-name: kernel_monitor
-cron: "*/6 * * * *"
-exec_path: /opt/manage-agent/plugins/kernel_monitor/kernel_monitor
-args:
-timeout: -1
-version: v1.0.0
-enable: true
-run_on_boot: true

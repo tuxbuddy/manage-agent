@@ -26,7 +26,8 @@ CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
     -o "$BIN/manage-agent" ./cmd/manage-agent
 
 log "building os_monitor (linux/amd64, pure Go)"
-(cd plugins/os-monitor && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+PLUGINS_DIR="$(bash "$ROOT/scripts/fetch-plugins.sh")"
+(cd "$PLUGINS_DIR/os-monitor" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -o "$BIN/os_monitor" .)
 
 log "building stub control plane (linux/amd64, pure Go)"
@@ -35,7 +36,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 # --- 2. 渲染冒烟载荷 --------------------------------------------------------
 # config.yaml：HTTP 控制面指向容器内的桩控制面；插件数据 Unix socket 用
-# 安装目录默认值（与 plugins/sdk.DefaultSocketPath 一致）。心跳/推送间隔
+# 安装目录默认值（与 manage-plugins/sdk.DefaultSocketPath 一致）。心跳/推送间隔
 # 都压到最小，让冒烟在 ~15s 内收敛。
 cat > "$WORK/config.yaml" <<'EOF'
 # 兼容矩阵冒烟配置（manage-agent#30）：由 scripts/ci/compat-matrix.sh 渲染。

@@ -2,7 +2,7 @@
 
 - 状态：已决策（本单不切换默认传输；不引入 quic-go 依赖）
 - 日期：2026-12-17
-- 范围：`manage-agent/plugins/relay` 传输层；不影响 OPEN 线协议与 E2E 内层加密
+- 范围：`manage-plugins/relay` 传输层；不影响 OPEN 线协议与 E2E 内层加密
 
 ## 背景
 

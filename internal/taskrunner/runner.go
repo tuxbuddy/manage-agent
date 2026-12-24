@@ -15,7 +15,7 @@ import (
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/stringx"
 
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // DownloadFunc 是 runner 所需的"拉取 artifact 字节流"抽象。生产环境

@@ -59,7 +59,7 @@ eBPF Sensor（#1）产出三类价值与体量不同的数据。此前全量走�
 
 批次丢弃每 100 条打一条节流告警日志。
 
-## SDK（plugins/sdk）
+## SDK（manage-plugins/sdk）
 
 - **长连接复用**：`Client`（`NewClient()`）惰性拨号、互斥串行写帧、写失败
   自动重连一次（agent 重启 / socket 重建自愈）；`SocketPath` 变更强制重连。
@@ -84,7 +84,7 @@ eBPF Sensor（#1）产出三类价值与体量不同的数据。此前全量走�
 - `go test -race ./internal/httpreport`：分级分类、spool FIFO/重启/容量、
   事件落盘-恢复补发、事件不被指标饿死、丢弃计数可查询。
 - `go test -race ./internal/datachan/...`：socket 服务契约不变。
-- `go test ./plugins/sdk`：连接复用、断线重连、批量分帧、单条目超限、
+- 插件仓 `manage-plugins/sdk` 下 `go test ./...`：连接复用、断线重连、批量分帧、单条目超限、
   校验拒绝、无服务端报错。
 
 ## 差距（如实声明）

@@ -2,7 +2,7 @@ package k8sreport
 
 // cri.go 本地 CRI 只读列举（container.instance 数据源，manage-service#40）。
 //
-// 与 plugins/ebpf-sensor/internal/cri 同一契约（该包在插件模块 internal 下，
+// 与 manage-plugins/ebpf-sensor/internal/cri 同一契约（该包在插件模块 internal 下，
 // 主模块不可 import，这里按同款调用面独立实现）：
 //   - 只发只读 RPC：ListPodSandbox / ListContainers（kubelet 同款调用面，
 //     CRI 接口按运行时承诺向后兼容）；

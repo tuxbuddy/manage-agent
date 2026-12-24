@@ -14,7 +14,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-plugins/sdk"
 )
 
 // captureReporter 记录 Report 收到的载荷，供握手矩阵测试断言。

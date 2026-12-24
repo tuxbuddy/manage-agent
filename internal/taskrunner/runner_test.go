@@ -19,7 +19,7 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // memReporter 内存 Reporter 实现，按 task_id 收集 Report。并发安全。

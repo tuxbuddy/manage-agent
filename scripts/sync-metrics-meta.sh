@@ -3,7 +3,8 @@
 #
 # 用法：
 #   scripts/sync-metrics-meta.sh [csv路径] > /tmp/metrics-meta.jsonl
-#   （缺省 csv 路径 = docs/metrics-help.csv，相对仓库根执行）
+#   （缺省 csv 路径 = ../manage-plugins/docs/metrics-help.csv；指标字典已随插件
+#    迁到独立插件仓，可用 PLUGINS_DIR 指到本地插件仓检出）
 #
 # 输出：每行一个 JSON 对象
 #   {"method":"PUT","path":"/api/v1/metrics/meta/<metric>","body":{...}}
@@ -18,7 +19,7 @@
 # 重复 metric 行直接报错退出（字典去重由 CI 的字典漂移门兜底，这里双保险）。
 set -euo pipefail
 
-csv="${1:-docs/metrics-help.csv}"
+csv="${1:-${PLUGINS_DIR:-../manage-plugins}/docs/metrics-help.csv}"
 [ -f "$csv" ] || { echo "csv not found: $csv" >&2; exit 1; }
 
 python3 - "$csv" <<'PY'

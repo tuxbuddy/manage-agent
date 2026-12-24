@@ -1,7 +1,0 @@
-6,2904,1234567890123,-;blk_update_request: I/O error, dev sda, sector 262144 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0
-6,2905,1234567891456,-;blk_update_request: I/O error, dev sda, sector 262272 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0
-6,2906,1234567892789,-;blk_update_request: I/O error, dev sda, sector 262400 op 0x1:(WRITE) flags 0x1000 phys_seg 1 prio class 0
-3,2907,1234567893111,-;Buffer I/O error on dev sda1, logical block 1234567, lost async page write
-4,2908,1234567894222,-;EXT4-fs error (device sda1): ext4_validate_block_bitmap:399: comm fsck.ext4: bad bitmap block 466128
-6,2909,1234567895333,-;blk_update_request: I/O error, dev nvme0n1, sector 2097152 op 0x1:(WRITE) flags 0x1000 phys_seg 1 prio class 0
-6,2910,1234567896444,-;usb1-3: USB disconnect, device number 4

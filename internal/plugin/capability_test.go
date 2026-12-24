@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-plugins/sdk"
 )
 
 // validExec 写一个可执行脚本并返回路径（Validate 要求 exec_path 存在）。

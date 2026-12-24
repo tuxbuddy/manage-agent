@@ -24,7 +24,7 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // fakeSensor 是测试用的假 ebpf-sensor：记录收到的参数与 pid，按注入的

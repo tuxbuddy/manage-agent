@@ -10,8 +10,10 @@ require (
 	github.com/oekit/metrics v0.8.0
 	github.com/oekit/pkg v0.88.1
 	github.com/prometheus/client_golang v1.25.0
-	github.com/tuxbuddy/manage-agent/plugins/protocol v0.0.0
-	github.com/tuxbuddy/manage-agent/plugins/sdk v0.0.0
+	github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0
+	github.com/tuxbuddy/manage-plugins/policy v0.1.0
+	github.com/tuxbuddy/manage-plugins/protocol v0.1.0
+	github.com/tuxbuddy/manage-plugins/sdk v0.1.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
@@ -33,7 +35,3 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 )
-
-replace github.com/tuxbuddy/manage-agent/plugins/protocol => ./plugins/protocol
-
-replace github.com/tuxbuddy/manage-agent/plugins/sdk => ./plugins/sdk

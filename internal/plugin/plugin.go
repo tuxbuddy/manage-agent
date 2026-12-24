@@ -11,7 +11,7 @@ import (
 
 	"github.com/oekit/logx"
 
-	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-plugins/sdk"
 )
 
 // isFileExist 判断 path 是否存在（文件或目录），os.Stat 无错即视为存在。
@@ -59,7 +59,7 @@ type Plugin struct {
 	SDKVersion int `json:"sdk_version,omitempty" yaml:"sdk_version,omitempty" toml:"sdk_version,omitempty"`
 	// Capabilities 是插件能力声明（issue #6）：机器可读的「能做什么、
 	// 风险级别、是否需要审批、运行前置条件」。与 SDK 握手载荷、控制面
-	// 插件清单共用同一份模型（plugins/sdk.Capabilities）。
+	// 插件清单共用同一份模型（manage-plugins/sdk.Capabilities）。
 	Capabilities *sdk.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty" toml:"capabilities,omitempty"`
 	// SourcePath 是插件配置文件路径，用于 enable/disable 时回写；不参与序列化。
 	SourcePath string `json:"-" yaml:"-" toml:"-"`

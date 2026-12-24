@@ -36,6 +36,14 @@ github.com/prometheus/procfs v0.23.0 h1:ad+S6FTkzwaMgacKLM5h6bNKExS+DMH0YiUwXItH
 github.com/prometheus/procfs v0.23.0/go.mod h1:3AVXO0FqLafyYFU/V/IQRZlC8Rgqz8Dm/x6pKLK+RIk=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
+github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0 h1:6Ig/XeJz7Efwv5zlREdJzU9PNFGlUnigJpCc84HUCwc=
+github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0/go.mod h1:hkfLRJXxR4TTQHxGPLQm+Bgqmhpo6oicPFIBHak1aiI=
+github.com/tuxbuddy/manage-plugins/policy v0.1.0 h1:2jnkA9teypoaCdBkmxvbXK1pPd/fi+fzxGKu7djkn50=
+github.com/tuxbuddy/manage-plugins/policy v0.1.0/go.mod h1:1CBnAOn603gHe7Uy8umzhSskEXMoT/ReBAuSOBMxT1Y=
+github.com/tuxbuddy/manage-plugins/protocol v0.1.0 h1:W+oR2ctk28e1NRR4HENLC0FJkFrZXr5Db6ob1qaVeOk=
+github.com/tuxbuddy/manage-plugins/protocol v0.1.0/go.mod h1:2z+C707/lauNMuxwTE5OIsp2LW6hx56ru1iEJuL24Eg=
+github.com/tuxbuddy/manage-plugins/sdk v0.1.0 h1:jRrhMJkINWmKlpHxgwK5NIXcM3/Io4Zy97dT/wRcH8Y=
+github.com/tuxbuddy/manage-plugins/sdk v0.1.0/go.mod h1:7GDjvi6fdz3iKQm2vltu1URWm2aIPdbne4QbK6rBDC4=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v2 v2.4.5 h1:a5nxWvYi94DRl6QSLlTbLpVmutgx2qg8EVjnJtuFpwI=

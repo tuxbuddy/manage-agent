@@ -1,7 +1,0 @@
-smartctl 7.4 2023-08-01 r5530 [x86_64-linux-6.1.0-13-amd64] (local build)
-Copyright (C) 2002-23, Bruce Allen, Christian Franke, www.smartmontools.org
-
-Smartctl open device /dev/sdb failed: Unknown USB bridge [0x13fe:0x1608 (0x100)]
-Please specify device type explicitly with -d sat or -d usbjmicron[,0xNNNN]
-or -d usbsunplus or -d usbprolific or -d usbasm1352r or -d sat12r or
--d usbrealtek ... (or -d sat,auto for USB->ATA passthrough)

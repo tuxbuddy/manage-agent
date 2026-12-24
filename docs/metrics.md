@@ -299,11 +299,11 @@ false**）：在 CPU/RSS 榜之外增发两个独立榜，用于长周期进程�
 指标是进程自身状态，聚合发生在 Prometheus 服务端，因此本地只保留「计数 +
 快照」两种形态，不做本地降采样。
 
-## 采集面指标字典（docs/metrics-help.csv）
+## 采集面指标字典（manage-plugins/docs/metrics-help.csv）
 
 上面的清单只覆盖 agent **自监控面**；插件推送到控制台的**采集面**指标
 （os-monitor / kernel-monitor 等）的单位与语义标注在机器可读的
-[metrics-help.csv](metrics-help.csv)（manage-agent#76，对齐华佗
+[manage-plugins/docs/metrics-help.csv](https://github.com/tuxbuddy/manage-plugins/blob/main/docs/metrics-help.csv)（已随插件迁到独立插件仓；manage-agent#76，对齐华佗
 `docs/reference/metrics_help.csv` 的字段纪律）。列契约：
 
 | 列 | 含义 | metricMeta 消费 |
@@ -319,12 +319,12 @@ false**）：在 CPU/RSS 榜之外增发两个独立榜，用于长周期进程�
 | `name_zh` | 中文显示名 | `metrics_ch_name` |
 | `group_name` / `group_ch_name` | 指标分组 | `group_name` / `group_ch_name` |
 
-**对账门（CI）**：`plugins/os-monitor/collector/dictionary_test.go` 与
-`plugins/kernel-monitor` 的字典测试双向校验——采集器夹具跑出的每个指标名
+**对账门（CI，manage-plugins 仓）**：`os-monitor/collector/dictionary_test.go` 与
+`kernel-monitor` 的字典测试双向校验——采集器夹具跑出的每个指标名
 必须有字典行（新增指标忘补字典行即红），字典里的每行也必须能被采集器产出
 （指标下线忘删行即红）。**采集面每个新指标 PR 必须带字典行。**
 
-**meta 回填（#76 D3-A）**：`scripts/sync-metrics-meta.sh` 把本字典转换为
+**meta 回填（#76 D3-A）**：`scripts/sync-metrics-meta.sh`（字典缺省位于兄弟仓 `${PLUGINS_DIR:-../manage-plugins}/docs/metrics-help.csv`，也可显式传 csv 路径）把本字典转换为
 控制面 `PUT /api/v1/metrics/meta/:metric` 的回填载荷（JSONL，逐字段对齐
 上表「metricMeta 消费」列），本脚本只生成本地载荷、不发请求不持凭据——
 消费与执行留给运维侧（登录态/令牌由调用方注入）。
@@ -332,7 +332,7 @@ false**）：在 CPU/RSS 榜之外增发两个独立榜，用于长周期进程�
 ### 字段过滤器（include/exclude）
 
 插件配置节 `filters`（key = 采集任务名）按正则裁剪指标名，控制动态字段
-集的基数（实现落 `plugins/sdk/matcher`，随 SDK 版本化，插件生态共用）：
+集的基数（实现落 `manage-plugins/sdk/matcher`，随 SDK 版本化，插件生态共用）：
 
 ```yaml
 filters:
