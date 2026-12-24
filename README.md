@@ -274,3 +274,7 @@ control_plane:
 - `config_push` 只接受绝对路径且拒绝 `..`，刷新命令有 allowlist；
 - `package_install` 校验包名字符并只调用 apt-get/dnf/yum；
 - `run_artifact` 支持 sha256 校验、进程组超时与输出截断。
+
+## 许可证
+
+本项目采用 **GNU General Public License v2.0 only**（SPDX: `GPL-2.0-only`，见 [`LICENSE`](./LICENSE)）。派生自 OpenCloudOS OCManager / ocm-agent（GPL-2.0）的归属声明与第三方依赖说明见 [`NOTICE`](./NOTICE)。
