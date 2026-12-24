@@ -40,8 +40,8 @@ github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0 h1:6Ig/XeJz7Efwv5zlREdJzU9PNF
 github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0/go.mod h1:hkfLRJXxR4TTQHxGPLQm+Bgqmhpo6oicPFIBHak1aiI=
 github.com/tuxbuddy/manage-plugins/policy v0.1.0 h1:2jnkA9teypoaCdBkmxvbXK1pPd/fi+fzxGKu7djkn50=
 github.com/tuxbuddy/manage-plugins/policy v0.1.0/go.mod h1:1CBnAOn603gHe7Uy8umzhSskEXMoT/ReBAuSOBMxT1Y=
-github.com/tuxbuddy/manage-plugins/protocol v0.1.0 h1:W+oR2ctk28e1NRR4HENLC0FJkFrZXr5Db6ob1qaVeOk=
-github.com/tuxbuddy/manage-plugins/protocol v0.1.0/go.mod h1:2z+C707/lauNMuxwTE5OIsp2LW6hx56ru1iEJuL24Eg=
+github.com/tuxbuddy/manage-plugins/protocol v0.2.0 h1:H4JYReKlOrujcV1AgH9DhKp6vvnDO0sE5eQ7P7dmovc=
+github.com/tuxbuddy/manage-plugins/protocol v0.2.0/go.mod h1:2z+C707/lauNMuxwTE5OIsp2LW6hx56ru1iEJuL24Eg=
 github.com/tuxbuddy/manage-plugins/sdk v0.1.0 h1:jRrhMJkINWmKlpHxgwK5NIXcM3/Io4Zy97dT/wRcH8Y=
 github.com/tuxbuddy/manage-plugins/sdk v0.1.0/go.mod h1:7GDjvi6fdz3iKQm2vltu1URWm2aIPdbne4QbK6rBDC4=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

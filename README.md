@@ -8,7 +8,7 @@
 
 ## 仓库结构与运行时标识
 
-- **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；插件（SDK / protocol / bpfevent / policy / 内置插件）已拆到独立仓库 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主通过 Go modules 依赖其共享库（钉发布版本），插件二进制与清单按 `PLUGINS_VERSION`（缺省 `v0.1.0`）从该仓构建。
+- **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；插件（SDK / protocol / bpfevent / policy / 内置插件）已拆到独立仓库 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主通过 Go modules 依赖其共享库（钉发布版本），插件二进制与清单按 `PLUGINS_VERSION`（缺省 `v0.2.0`）从该仓构建。
 - **协议自维护**：帧编解码在 `internal/protocol`；protobuf 契约（`.proto` 与生成代码）在插件仓 `manage-plugins/protocol`，宿主与插件经模块版本共享同一份契约。
 - **运行时标识**：二进制名 `manage-agent`、安装目录 `/opt/manage-agent`、systemd 单元 `manage-agent.service`、数据目录 `/opt/manage-agent/data`。
 - **存量节点升级**：从旧版安装就地迁移用 `scripts/migrate-to-manage-agent.sh`——它会停用旧单元、搬迁安装目录并改写配置路径，agent 身份与证书保持不变，控制面上仍是同一个节点。

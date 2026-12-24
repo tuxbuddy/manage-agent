@@ -14,7 +14,7 @@ BIN    := manage-agent
 #   PLUGINS_DIR     本地插件仓检出路径（缺省 ../manage-plugins；不存在时自动浅克隆）
 #   PLUGINS_VERSION 自动克隆时钉住的插件仓根 tag（升级插件时改这里）
 PLUGINS_DIR     ?= ../manage-plugins
-PLUGINS_VERSION ?= v0.1.0
+PLUGINS_VERSION ?= v0.2.0
 
 # STATIC=1 时产出静态链接的 agent：不依赖构建机的 libc，同一个二进制可运行在
 # glibc（OpenCloudOS / CentOS / Ubuntu / Debian）与 musl（Alpine）系统上。
