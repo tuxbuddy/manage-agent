@@ -43,8 +43,6 @@ cat > "$WORK/config.yaml" <<'EOF'
 data_dir: /opt/manage-agent/data
 plugins_conf_dir: /opt/manage-agent/plugin-conf
 heartbeat_interval_sec: 5
-gateway_addrs:
-  - "127.0.0.1:9443"
 log:
   level: info
   output: stdout

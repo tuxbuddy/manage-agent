@@ -59,12 +59,18 @@ if [ -n "$missing_tools" ]; then
     fi
 fi
 
-# --- Check gateway_addrs configuration ---
-if grep -q 'gateway:8989' config.yaml 2>/dev/null; then
+# --- Check control_plane configuration ---
+if grep -q 'manage.example.com:18081' config.yaml 2>/dev/null; then
     echo ""
-    echo "  ⚠  config.yaml 中 gateway_addrs 仍为 \"gateway:8989\"（仅容器网络可用）。"
-    echo "     正式部署请先修改为控制平面的实际地址，例如："
-    echo "       sed -i 's|gateway:8989|203.0.113.5:8989|' config.yaml"
+    echo "  ⚠  config.yaml 中 control_plane.base_url 仍为示例地址 https://manage.example.com:18081。"
+    echo "     正式部署请先改为 manage-service 控制面的实际地址，例如："
+    echo "       sed -i 's|https://manage.example.com:18081|https://203.0.113.5:18081|' config.yaml"
+    echo ""
+fi
+if grep -q 'register_token: ""' config.yaml 2>/dev/null; then
+    echo ""
+    echo "  ⚠  config.yaml 中 control_plane.register_token 为空。"
+    echo "     请填写控制台签发的一次性令牌或共享注册令牌，否则首次注册会被拒绝。"
     echo ""
 fi
 
@@ -85,8 +91,8 @@ if [ -f "ca.crt" ]; then
     echo "  ca.crt installed to $INSTALL_DIR/data/"
 else
     echo ""
-    echo "  ⚠  ca.crt 不存在。Agent 启动时将无法验证 Gateway 证书。"
-    echo "     请从控制平面拷贝 /data/manage/ca/ca.crt 到 $INSTALL_DIR/data/"
+    echo "  ⚠  ca.crt 不存在。Agent 启动时将无法验证控制面证书。"
+    echo "     请从控制面部署处拷贝 ca.crt 到 $INSTALL_DIR/data/，或配置 control_plane.ca_file。"
     echo ""
 fi
 

@@ -77,8 +77,8 @@ signature_invalid | sha256_mismatch` 并写结构化日志；HTTP 通道回执
  "rollback_md5":"...","replaced_at":1700000000,"state":"pending"}
 ```
 
-- **安装目录的可写窗口**：gateway 模式下 `/opt/manage-agent` 被 `chattr +i` 锁住
-  （`protect.Protect`），而回滚点、`upgrade-pending.json`、审计流水都要写进这个目录。
+- **安装目录的可写窗口**：若 `/opt/manage-agent` 被 `chattr +i` 写保护（历史上旧 gateway 模式会加锁，
+  当前仅当外部仍保留保护时命中），而回滚点、`upgrade-pending.json`、审计流水都要写进这个目录。
   所以 `selfupdate.Swapper`、`selfupdate.Journal.Append`、`upgrade.SavePending/RemovePending`、
   `config.Applier.persist`（配置落盘也在安装目录）的写入都走 `protect.WithWriteWindow`：**门锁着才开窗**（`lsattr -d` 判定带 `i` 才
   `chattr -i` → 写 → `chattr +i` 恢复），普通目录上是纯 no-op —— 这也避免了无条件 `+i`

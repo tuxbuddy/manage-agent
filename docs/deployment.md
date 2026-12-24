@@ -2,8 +2,7 @@
 
 本手册面向首次部署 manage-agent 的运维/研发人员，从"一台干净机器"
 出发一步步带到"服务稳定运行 + 会看日志 + 能处理故障"。整个过程
-大致 5 分钟。设计背景与模块代码结构见 [agent-v3.md](./agent-v3.md)
-与 `docs/TMS开源方案.md`。
+大致 5 分钟。设计背景与模块代码结构见 [agent-v3.md](./agent-v3.md)。
 
 ## 1. 环境要求
 
@@ -15,15 +14,16 @@ manage-agent 是 Go 编译出的单二进制，跨 Linux 发行版通用；下�
 | 架构 | linux/amd64、linux/arm64 | 部署包按构建机架构命名；交叉编译需要匹配的 C 工具链（agent 依赖 cgo） |
 | 内核 | Linux ≥ 3.10 | 若要启用 cgroup v2，需 ≥ 4.15 |
 | 发行版 | RHEL 系：OpenCloudOS、TencentOS、CentOS 7 / CentOS Stream 9/10；Debian 系：Ubuntu 24.04 / 26.04、Debian 12 / 13 | 使用 systemd 作为 supervisor；更早的 Debian 9 / Ubuntu 18.04 同理，未逐一验证 |
-| 磁盘 | ≥ 500 MB | 二进制 + 日志 + `ongoing.db` + `tasks/work/` 解压临时区 |
+| 磁盘 | ≥ 500 MB | 二进制 + 日志 + 结果 outbox / 遥测 spool / 任务临时区 |
 | 内存 | ≥ 128 MB 空闲 | cgroup 默认配额 256 MB，可调 |
-| 出站网络 | 能直连 Gateway `host:8989` | 可白名单，Gateway 侧见总部署文档 |
+| 出站网络 | 能直连 manage-service 控制面 `control_plane.base_url`（示例端口 18081） | HTTP(S)；可白名单控制面地址 |
 | 权限 | root 或具备 `/opt/manage-agent/` 写入权限的账号 | systemd 默认以 root 拉起 |
 | 系统依赖 | `sh`, `chattr`（e2fsprogs 提供） | `run_artifact` 任务需要 shell（有 `bash` 时优先用 `bash`，否则用 `sh`）；`protect` 需要 `chattr` |
 | 可选依赖 | `bash`, `dmidecode`, `lspci`（pciutils）, `sysctl`（procps） | 只影响采集项：缺 `dmidecode` 时拿不到内存插槽和 BIOS / 主板详情，缺 `lspci` 时没有 PCI 设备，缺 `sysctl` 时没有内核参数；`install.sh` 发现缺失时会给出当前发行版的安装命令 |
 
-**端口**：manage-agent **不监听任何端口**，所有通信走主动出站的 TCP 长连接，
-因此无需在本机开入站防火墙。
+**端口**：manage-agent **不监听任何入站业务端口**，所有通信都是主动出站访问
+`control_plane.base_url`（HTTP(S)），因此无需在本机开入站防火墙。唯一可选的本地监听是
+回环指标面 `metrics.listen`（缺省 `127.0.0.1:19714`），仅本机可访问。
 
 **关于二进制与 libc**：agent 依赖 cgo（SQLite），默认构建产物会动态链接构建机的
 libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含 Debian 系或较老的系统时，
@@ -35,15 +35,18 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 部署包由 `manage-agent/scripts/build-tar.sh` 产出，产物是
 `bin/manage-agent-linux-<架构>.tar.gz`（`amd64` / `arm64`，跟随构建机 CPU），
 内含二进制 + config.yaml + install.sh + uninstall.sh + systemd unit
-（+ 如果构建机有 CA，会带上 `ca.crt`）。
+（+ 通过 `CA_CERT` 指定的控制面 `ca.crt`）。
 
 ### 2.1 构建部署包（一次性）
 
 在仓库根目录执行：
 
 ```bash
-./manage-agent/scripts/build-tar.sh
-# => bin/manage-agent-linux-amd64.tar.gz
+CONTROL_PLANE_URL=https://manage.example.com:18081 \
+CONTROL_PLANE_REGISTER_TOKEN=mrt_xxx \
+CA_CERT=/path/to/ca.crt \
+bash manage-agent/scripts/build-tar.sh
+# => bin/manage-agent-linux-amd64.tar.gz（输出到 manage-agent 的同级 bin/）
 ```
 
 默认构建依赖构建机的 libc（见 §1「关于二进制与 libc」）。加上 `STATIC=1`
@@ -60,10 +63,10 @@ libc，只能运行在 glibc 不低于构建机的系统上。受管节点包含
 tar xzf manage-agent-linux-amd64.tar.gz -C /tmp/manage-agent-install
 cd /tmp/manage-agent-install
 
-# 1) 按实际环境改 config.yaml（至少确认 control_plane.enabled/base_url 等）
+# 1) 按实际环境改 config.yaml（control_plane.enabled 必须为 true；确认 base_url / register_token）
 vi config.yaml
 
-# 2) 如构建包未带 ca.crt，手动放到同目录（install.sh 会拷到 data/）
+# 2) 如构建包未带 ca.crt，手动放到同目录（install.sh 会拷到 data/ca.crt，运行时会自动探测）
 cp /path/to/your/ca.crt .    # 按需
 
 sudo ./install.sh
@@ -96,9 +99,13 @@ journalctl -u manage-agent -n 50 --no-pager  # 看前 50 行日志
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `gateway_addrs` | `[]string` | `["127.0.0.1:8989"]` | Gateway 地址列表；按序尝试直到建连成功 |
-| `heartbeat_interval_sec` | `int` | `60` | HEARTBEAT 间隔秒数；小于 Gateway 侧 `offline_threshold` 的一半 |
-| `data_dir` | `string` | `/opt/manage-agent/data` | 运行时数据目录（证书、`ongoing.db`） |
+| `heartbeat_interval_sec` | `int` | `60` | 心跳间隔秒数（HTTP 心跳还受 `control_plane.heartbeat_interval_sec` 控制） |
+| `data_dir` | `string` | `/opt/manage-agent/data` | 运行时数据目录（身份状态、证书、outbox、spool） |
+| `plugins_conf_dir` | `string` | `/opt/manage-agent/plugin-conf` | 插件清单目录 |
+| `control_plane.enabled` | `bool` | 示例为 `true` | 必须为 `true`；旧 gateway / TCP 帧模式已下线 |
+| `control_plane.base_url` | `string` | `https://manage.example.com:18081` | manage-service 控制面地址 |
+| `control_plane.register_token` | `string` | `""` | 首次注册令牌（一次性或共享） |
+| `control_plane.ca_file` | `string` | `""` | 校验控制面 TLS 的 CA；留空自动探测 `<data_dir>/ca.crt` |
 
 ### 3.2 `cgroup`
 
@@ -130,42 +137,11 @@ journalctl -u manage-agent -n 50 --no-pager  # 看前 50 行日志
 | `level` | `info` | `debug / info / warn / error` |
 | `output` | `stdout` | `stdout` 由 journald 托管；或绝对路径如 `/var/log/manage-agent.log`（需 logrotate） |
 
-### 3.4 `large_data`（全部可选）
+### 3.4 `fingerprint`（预留字段）
 
-不配置任何字段即使用默认值（见 `data.DefaultLargeReporterConfig()`）。
-仅在需要精细调参时覆盖：
-
-| 字段 | 单位 | 说明 |
-|---|---|---|
-| `max_data_size_mb` | MB | 单次 `Report()` 最大载荷，默认 20 |
-| `per_fragment_timeout_ms` | ms | 单分片 ACK 等待 |
-| `per_fragment_retries` | 次 | 单分片重试次数 |
-| `session_timeout_sec` | 秒 | 会话整体超时 |
-| `req_new_wait_timeout_ms` | ms | REQ_NEW 等待 ACK 超时 |
-| `restart_retries` | 次 | Resume 时整会话级重试上限 |
-| `resume_skip_on_missing` | bool | Resume 时找不到原载荷源是否跳过 |
-| `ongoing_db_path` | path | 覆盖默认 `<data_dir>/ongoing.db` |
-
-### 3.5 `collector`（演示采集器）
-
-生产务必保持关闭。仅用于端到端联调：
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `enabled` | `false` | true 时按 `interval_sec` 发占位小包 |
-| `interval_sec` | `30` | 间隔 |
-| `payload_bytes` | `0` | 单包字节数（0 使用 `DefaultCollectorConfig`） |
-
-### 3.6 `fingerprint`（首次注册网卡偏好）
-
-仅在首次注册分支生效；已有 `client.crt` 的已注册 agent 无影响。
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `prefer_iface` | `""` | 留空则按 "RFC1918/CGNAT 内网 → 任意 UP 网卡" 瀑布选卡；填写网卡名（如 `eth1`）可强制选中该网卡 |
-
-注意：agent 会从选中的网卡同时抽取一个合法 IPv6（ULA 优先 / GUA 兜底）
-写入启动日志；本版本 v6 仅做观测，不经 REGISTER 帧上报。
+`prefer_iface` 字段保留用于兼容存量配置；当前 HTTP 注册身份采集固定选择第一块 UP、非 loopback
+且带 MAC 的网卡（IPv4 优先，见 `internal/httpreport/collect.go`），不读取该字段。
+节点唯一标识优先取 `/etc/machine-id`，缺失时由 hostname + MAC 派生稳定 ID。
 
 ## 4. 进程管理
 
@@ -175,7 +151,7 @@ manage-agent 必须在 supervisor 下运行，因为 upgrade 动作以 "替换�
 ```ini
 # /etc/systemd/system/manage-agent.service （来自 scripts/manage-agent.service）
 [Unit]
-Description=旧系统 Agent
+Description=Manage Agent
 After=network.target
 
 [Service]
@@ -216,42 +192,40 @@ journalctl -u manage-agent --since "10min ago"
 | `error_code` | `E_DOWNLOAD` | 在 `taskrunner/errors.go` 可查全量枚举 |
 
 典型健康日志序列：`starting manage-agent` → `cgroup limits applied`
-→ `agent running agent_id=…` → 周期性 `heartbeat sent`。
+→ `HTTP control-plane reporter enabled` → 注册成功/周期性心跳日志。
 
 ## 6. 常见故障
 
-### 6.1 连不上 Gateway
+### 6.1 连不上控制面
 
-**现象**：日志反复打印 `reconnect attempt` 且 err 含 `connect: connection refused`。
+**现象**：日志出现控制面请求失败（`connection refused` / `no such host` / `i/o timeout`）并退避重试。
 **处理**：
-1. 用 `nc -vz <gateway_addr> 8989` 确认网络连通；
-2. 若连通，查 Gateway 侧是否监听正确端口；
+1. 用 `curl -vk <control_plane.base_url>/healthz`（或 `nc -vz <控制面主机> <端口>`）确认网络连通与 TLS；
+2. 确认 `control_plane.base_url` 的协议/主机/端口正确，以及 manage-service 监听地址；
 3. 白名单/安全组是否放行出站。
 
 ### 6.2 mTLS 握手失败
 
 **现象**：日志 `tls: bad certificate` / `x509: certificate signed by unknown authority`。
 **处理**：
-1. 确认 `data_dir/ca.crt` 是本集群 CA 的 PEM 证书；
-2. 已注册 agent：`data_dir/client.crt` 被误删后必须先
-   `systemctl stop manage-agent && rm -rf /opt/manage-agent/data/client.*`
-   让它走首次注册重新签发；
-3. Gateway 侧确认 CA 与 agent 一致。
+1. 确认 `control_plane.ca_file` 或 `data_dir/ca.crt` 是 manage-service 控制面 CA 的 PEM 证书；
+2. 已注册 agent：需要重签客户端证书时，停止服务并删除 `data/client.crt`、`data/client.key`
+   与 `data/http-agent-state.json`，准备好有效注册令牌后重启，让它重新注册；
+3. 控制面侧确认签发 CA、监听证书与 mTLS 客户端认证配置一致。
 
 ### 6.3 注册被拒
 
-**现象**：日志 `registration failed: …`。
-**处理**：通常是 Gateway 配置的 CSR 白名单或机器指纹黑名单；
-结合 Gateway 侧 `register_*` 日志联合排查。
+**现象**：日志 `registration failed: …` 或 HTTP 401/403。
+**处理**：通常是 `control_plane.register_token` 无效/过期/已被使用，或节点被控制面拒绝；
+核对控制台签发的一次性令牌、共享注册令牌配置与 manage-service 侧日志。
 
-### 6.4 大数据上报卡住
+### 6.4 任务结果补发卡住
 
-**现象**：某业务 `Report()` 长时间无终态。
+**现象**：命令/运维任务已执行完成，但控制面迟迟未收到结果。
 **处理**：
-1. `grep task_id=<id>` 本地日志，定位会话 id；
-2. `sqlite3 /opt/manage-agent/data/ongoing.db 'select * from ongoing_tasks'`
-   看 state 停在哪一步；
-3. 确认是否超过 `large_data.session_timeout_sec`。
+1. `journalctl -u manage-agent --since "10min ago" | grep -i outbox` 看补发日志与告警；
+2. 确认 `<data_dir>/report_outbox.db` 存在且可写；
+3. 确认控制面可达、per-agent 令牌未失效（401 会触发重注册流程）。
 
 ### 6.5 cgroup 应用失败
 
@@ -270,52 +244,46 @@ journalctl -u manage-agent --since "10min ago"
 3. 容器内运行时，cgroup 的可写范围取决于运行时的委派设置；官方 `Dockerfile` 的
    sidecar 方式下 agent 是 1 号进程，可以正常自限，但挂载为只读的 cgroup 文件系统除外。
 
-### 6.6 首次注册失败：fingerprint / registration failed
+### 6.6 首次注册失败：身份采集 / registration failed
 
-**现象 A**：日志 `fingerprint detection failed` 后进程退出。
-agent 无法从本机网卡返回合法的 `(IPv4, MAC)` 指纹（所有网卡要么 DOWN、
-要么 MAC 非法、要么无 IPv4）。常见原因与处理：
+**现象 A**：日志 `collect identity: no non-loopback interface with a MAC address` 后进程退出。
+agent 无法从本机网卡返回合法的 `(IP, MAC)`（所有网卡要么 DOWN、
+要么 MAC 为空、要么无可用 IP）。常见原因与处理：
 
 1. 容器、netns 或 chroot 环境里只有 loopback：请在宿主机部署，或给
    容器挂入真实网卡；
-2. `config.yaml` 的 `fingerprint.prefer_iface` 指向了一个不存在的网卡：
-   确认拼写，或改回留空让 agent 自动选卡；
-3. 网卡都是 IPoIB / bond slave 等 HardwareAddr 长度非 6 的设备：在上层
-   `bond0` / IP-over-IB 视图卡上搭配 `prefer_iface`。
+2. 网卡只有 link-local 地址：配置正常 IPv4 后再启动。
 
-**现象 B**：指纹日志 `fingerprint fell back to non-private IPv4` + 随后
-`registration failed`。agent 没有内网 IP，注册包执的是公网 IP；
-若 asset-manager 白名单登记的是内网 IP 就会被拒绝。处理：让管理员按
-`fingerprint detected` 日志里的 IP/MAC 更新白名单，或配置 `prefer_iface` 选
-到内网网卡。
+**现象 B**：注册身份上报的是公网 IP，随后 `registration failed`。
+若控制面侧按内网 IP 做准入校验就会被拒绝。处理：让管理员按节点注册信息更新准入规则，
+或调整宿主机网络使节点上报内网地址。
 
 ### 6.7 容器 / K8s 场景下 veth MAC 每次重建后变化
 
-**现象**：Pod 滚动重建后新 Pod 的 MAC 与白名单不一致导致注册被拒。
+**现象**：Pod 滚动重建后新 Pod 的 MAC 变化，若控制面按 MAC 校验会导致注册被拒。
 **处理**提供两条路线：
 
-1. **在 Pod spec 中固定 MAC/IP**（需 CNI 支持，如 Multus + macvlan），
-   再用 `fingerprint.prefer_iface` 锁定到这张要求稳定地址的网卡；
-2. **在 asset-manager 侧仅以 `uuid` 单键匹配**，放弃 MAC/IP 卡点。这需
-   改 asset-manager 配置，属部署侧策略决策。
+1. **在 Pod spec 中固定 MAC/IP**（需 CNI 支持，如 Multus + macvlan）；
+2. **在控制面侧仅以持久节点标识（machine-id / uuid）匹配**，放弃 MAC/IP 卡点。
 
-agent 层不提供"try fallback by uuid"的自动减级，防止隐藏白名单配置漏洞。
+agent 层不提供"try fallback by uuid"的自动减级，防止隐藏准入配置漏洞。
 
 ## 7. 升级
 
 ### 7.1 在线升级（推荐）
 
-任务平台下发 `kind=upgrade` 的 TASK_PUSH：agent 自行下载新二进制
-（走 Artifact 帧协议，见 `docs/pull-based-artifact-protocol.md`），
-MD5 校验通过后 `rename()` 替换 `/opt/manage-agent/manage-agent` 并 `exit(0)`，
+控制面下发 `ops task`（`upgrade`，需 `control_plane.enable_ops` 与
+`control_plane.allow_upgrade` 同时开启）：agent 从控制面下载新二进制
+（`/api/v1/agents/:id/artifacts/:artifact_id/download`），按配置校验
+（sha256 必填、配置公钥后强制 ed25519 验签，见 `docs/upgrade-signature-rollback.md`），
+通过后 `rename()` 替换 `/opt/manage-agent/manage-agent` 并 `exit(0)`，
 systemd 立即拉起新进程。整个过程不需要登录目标机。
 
-上报终态在 task 平台的 `task_targets.result` 中可查，字段见
-`upgrade.Report`。
+结果通过 `POST /api/v1/agents/:id/ops-tasks/:target_id/result` 回传，控制台可查。
 
 ### 7.2 离线升级
 
-当需要绕开 Gateway（如平台故障、版本不兼容）时，等同于"重装"：
+当需要绕开控制面（如平台故障、版本不兼容）时，等同于"重装"：
 
 ```bash
 # 目标机
@@ -329,12 +297,12 @@ sudo cp /tmp/manage-agent-upgrade/manage-agent /opt/manage-agent/
 sudo systemctl start manage-agent
 ```
 
-**注意**：`/opt/manage-agent/data/` 保留，`client.crt`、`ongoing.db` 不可丢失，
-否则 agent_id 会作废重新注册。
+**注意**：`/opt/manage-agent/data/` 保留，`http-agent-state.json`、`client.crt`、
+`client.key` 不可丢失，否则 agent_id 会作废重新注册。
 
 ## 8. 独立自助升级通道（self-update）
 
-除控制面下发任务（§7.1）与 SSH 脚本（`manage` 仓 `scripts/upgrade-agent-fleet.sh`）外，
+除控制面下发任务（§7.1）与 SSH 脚本（`deploy` 仓 `scripts/upgrade-agent-fleet.sh`）外，
 agent 还有一条**完全独立**的升级通道：它自己拉版本清单、自己校验、自己替换二进制，
 **不依赖控制面任务，也不依赖 SSH**。
 
@@ -346,7 +314,7 @@ agent 还有一条**完全独立**的升级通道：它自己拉版本清单、�
 | 容器（k8s DaemonSet / docker） | 恒拒绝 | 二进制来自镜像，替换容器可写层会在 Pod 重建后丢失 |
 
 容器形态下 agent 会记一条 `deferred` 事件并跳过升级，集群内节点的升级走镜像滚动
-（`manage` 仓 `scripts/rollout-agent-fleet.sh` 与 `kubectl rollout`）。
+（`deploy` 仓 `scripts/rollout-agent-fleet.sh` 与 `kubectl rollout`）。
 
 ### 8.2 开启方式
 
@@ -424,15 +392,16 @@ cat /opt/manage-agent/data/selfupdate/blocked.json      # 熔断列表
 ### 8.6 与其它升级路径的关系
 
 - 本通道与控制面 `upgrade` 动作（`control_plane.allow_upgrade`）**不要同时开启**：
-  两者都会替换同一个二进制，而旧通道尚未接入本通道的升级锁；
-- 旧通道的校验口径（MD5 / 空值放行）未在本期收口，见 issue #4；
+  两者都会替换同一个二进制，不要依赖同时开启时的互斥；
+- 控制面升级通道已支持 sha256 + ed25519 验签，与自助升级共用 Keyring / Swapper 原语
+  （见 `docs/upgrade-signature-rollback.md`）；
 - 本通道与 SSH 脚本的关系：先用本通道铺开，最后几台因权限拿不到的再用脚本兜。
 
 ### 8.7 本期已知边界
 
 - `self_update.health_check_timeout_sec` 是**预留项**：健康确认当前由「启动自检 + 启动次数（`max_boot_attempts`）」判定，设置它不会有任何效果。
 - 事件补报已实装（M4）：`report_to_control_plane: true` 且 `control_plane.enabled` 时，agent 按 journal 字节偏移把事件批量补报到 `<base_url>/api/v1/agents/:id/self-update-events`（per-agent token 每次从状态文件热读）；失败进指数退避，本地 journal 与已上报进度都不丢。
-- `self_update.*` 的**热生效目前只在 gateway 帧模式生效**：HTTP 控制面模式下的配置下发走 ops task（`config_push`），不经过 `config.Applier`，因此改 `self_update` 段需要重启 agent。
+- `self_update.*` 的配置变更目前**需要重启 agent 才生效**：HTTP 控制面模式下的 ops task `config_push` 是仓库配置下发，不经过节点配置热生效链路。
 
 ## 9. 卸载
 
@@ -447,8 +416,8 @@ sudo /opt/manage-agent/uninstall.sh    # 如未拷贝可直接用 tar 里的脚�
 # 4) rm -rf /opt/manage-agent/
 ```
 
-卸载后 Gateway 侧的 agent_id 将随心跳超时变为 OFFLINE；如需从
-task-manager 清理注册记录，使用平台的下线接口。
+卸载后控制面侧的 agent 将随心跳超时变为离线；如需清理注册记录，
+使用管理台/控制面提供的下线接口。
 
 ## 10. 批量部署参考（Ansible）
 
@@ -473,4 +442,4 @@ task-manager 清理注册记录，使用平台的下线接口。
       args: { chdir: "{{ install_tmp }}" }
 ```
 
-滚动升级、回滚、预检推荐结合 task 平台任务下发能力实现。
+滚动升级、回滚、预检推荐结合控制面运维任务（ops task）实现。
