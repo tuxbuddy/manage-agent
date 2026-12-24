@@ -17,6 +17,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # 只读 gofmt 门禁（#136，参照 manage-service 同名步骤）：
+      # 存量已一次性格式化，此后任何未格式化文件即红；本地 gofmt -w 可修。
+      - name: gofmt (read-only)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化（gofmt -w 可修）："
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Build
         run: go build ./...
       - name: Vet
