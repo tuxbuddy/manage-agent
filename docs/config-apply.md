@@ -1,5 +1,10 @@
 # 配置下发与生效回执（manage-agent#27）
 
+> **状态说明（2026-12-24）**：本文描述的是已下线的 TCP 帧模式 `CMD_CONFIG_PUSH` 下发口径。
+> 旧 gateway / TCP 模式已随服务端兼容面下线移除（manage-agent#124）；当前唯一模式是 HTTP
+> 控制面，配置变更通过运维任务 `config_push`（仓库配置）或直接编辑 `config.yaml` + 重启，
+> 不存在帧模式下的配置推送与对账器。下文仅作历史设计记录保留。
+
 本文说明 agent 侧「配置下发 → 真正生效 → 回执」的口径。核心一句话：
 **回执必须区分「已生效」「待重启」「被拒绝」，不能只回一个成功/失败。**
 
@@ -37,7 +42,7 @@
   "status": "PENDING_RESTART",
   "version": "9f2c1a0b4d5e6f70",
   "applied_fields": ["log.level", "heartbeat_interval_sec"],
-  "pending_restart_fields": ["gateway_addrs"],
+  "pending_restart_fields": ["data_dir"],
   "reason": "",
   "reject_kind": "",
   "unchanged": false
@@ -66,9 +71,8 @@
 | `taskrunner.workdir_ttl_sec` | `WorkDirCleaner.SetTTL`，下一轮扫描即生效 |
 | `taskrunner.workdir_cleanup_interval_sec` | `WorkDirCleaner.SetInterval`，下一轮扫描即生效 |
 
-其余字段（`gateway_addrs`、`data_dir`、`cgroup.*`、`log.output`、`collector.*`、
-`large_data.*`、`fingerprint.*`、`plugins_conf_dir`、`control_plane.*` 等）需要
-重启才生效，会在回执里逐项列出。
+其余字段（`data_dir`、`cgroup.*`、`log.output`、`fingerprint.*`、`plugins_conf_dir`、
+`control_plane.*` 等）需要重启才生效，会在回执里逐项列出。
 
 ## 4. 版本号与漂移对账
 
@@ -95,9 +99,9 @@
   不影响既有链路。
 - 控制面侧还需要配套：读 `apply_status` 决定是否提示「需要重启」，并用
   `config_version` 与期望版本对账。这部分在 manage-service 侧，不在本次改动内。
-- HTTP 控制面模式（`control_plane.enabled`）下，agent 自身的 `config.yaml` 不是通过
-  `CMD_CONFIG_PUSH` 下发的（该模式下的 `config_push` 是仓库配置下发，另一套机制），
-  因此本口径只覆盖 TCP 帧模式。
+- 旧 TCP 帧模式已下线（#124）；当前 HTTP 控制面模式（唯一模式）下 agent 自身的
+  `config.yaml` 不走 `CMD_CONFIG_PUSH`（`config_push` 是仓库配置下发，另一套机制），
+  因此本口径仅覆盖历史上的 TCP 帧模式。
 
 ## 7. 声明式 Reconcile：节点持续收敛到期望状态（manage-agent#28）
 
@@ -173,10 +177,9 @@
 
 ### 7.6 边界
 
-- 对账器仅在 **TCP 帧模式**接线：期望的唯一来源是 `CMD_CONFIG_PUSH`
-  落下的意图日志。HTTP 控制面模式下 `config.yaml` 不走该命令（§6），
-  也不启动对账器 —— 该模式下运维手工编辑 `config.yaml` 是合法操作，
-  不应被「漂移恢复」回滚。
+- 对账器仅在历史上的 **TCP 帧模式**接线：期望的唯一来源是 `CMD_CONFIG_PUSH`
+  落下的意图日志。旧 TCP 模式已下线，当前 HTTP 控制面模式不启动对账器 ——
+  运维直接编辑 `config.yaml` 并重启是合法操作，不会被「漂移恢复」回滚。
 - 任务侧（run_artifact / upgrade 等的「该跑而没跑」补偿）由 Task Domain
   的状态机承接（tuxbuddy/manage-service#3），本节只覆盖配置面，并提供
   `ConvergenceHook` 作为任务补偿的接线点。

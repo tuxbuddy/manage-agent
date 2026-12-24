@@ -12,17 +12,6 @@ log:
   level: info
   output: stdout
 
-# 内置数据采集器（可选，默认关闭）。
-# 打开后 Agent 会按周期调用 Reporter.Report 发送占位数据，用于
-# 验证 Agent→Gateway→DataProxy→Kafka 的小包上报链路端到端可用。
-# 生产上建议保持关闭，由业务采集模块自行接入 Reporter.Report。
-
-# 身份指纹探测（仅首次注册时用于向 asset-manager 白名单上报 IP/MAC）。
-# prefer_iface 留空则按 "RFC1918/CGNAT 内网优先 → 任意 UP 网卡兜底" 的
-# 瀑布顺序自动选择；设为网卡名（如 "eth1"）可强制使用指定网卡。
-fingerprint:
-  prefer_iface: ""
-
 # 任务工作目录清理（run_artifact 任务落盘）。
 # Agent 在 <data_dir>/tasks/<task_id>/ 下保存 artifact.tar.gz 与 work/ 解压
 # 目录，进程内有一个周期性 sweep 协程按 mtime 清理超过 TTL 的子目录，
@@ -132,13 +121,13 @@ edge:
   #     # plugin: "os-monitor"    # 驱动已有插件（数据走既有遥测管道落 spool）
   #     # timeout_sec: 30
 
-# HTTP 控制面模式（manage-service 直连，不建立 TCP 帧连接）
+# HTTP 控制面（manage-service 直连，唯一模式；旧 gateway / TCP 帧模式已下线）
 control_plane:
-  enabled: false
+  enabled: true
   base_url: "https://manage.example.com:18081"
   register_token: ""
   agent_token: ""
-  ca_file: ""
+  ca_file: ""            # 校验控制面 TLS；留空时自动探测 <data_dir>/ca.crt
   client_cert_file: ""
   client_key_file: ""
   # 控制面在注册时签发客户端证书（mTLS）时填签发端标识（issue #67）：

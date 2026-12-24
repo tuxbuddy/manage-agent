@@ -6,197 +6,187 @@ status: implemented
 # manage-agent 实施记录
 
 本文档记录 manage-agent 当前代码落地形态，作为二次开发与排障的快速索引。
-完整设计决策见 `docs/TMS开源方案.md` 与 `docs/architecture.md`；本文只讲
-"代码现在长什么样、怎么跑起来、出事去哪里看"。
-
 部署与运维请看配套文档：[deployment.md](./deployment.md)。
+
+> **架构口径（2026-12-24）**：旧 gateway / TCP 帧协议模式已随服务端兼容面下线移除
+> （manage-agent#124）。agent 只有一种控制面通信方式：HTTP(S) 直连 `manage-service`，
+> 且 `control_plane.enabled` 必须为 `true`（为 `false` 时进程启动即报错退出）。
 
 ## 1. 代码结构
 
-manage-agent 是一个单二进制进程，入口在 `agent/cmd/manage-agent/main.go`，
-业务逻辑全部收敛在 `agent/internal/` 下。每个子包聚焦一个职责：
+manage-agent 是一个单二进制进程，入口在 `cmd/manage-agent/main.go`，
+业务逻辑全部收敛在 `internal/` 下。每个子包聚焦一个职责：
 
 ```
-agent/
-├── cmd/manage-agent/            # 进程入口（main.go）
-├── etc/config.yaml.example   # 配置示例（DefaultConfig 缺省值对照，支持 ${VAR} 占位符）
-├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
+manage-agent/
+├── cmd/
+│   ├── manage-agent/            # 进程入口、启动对账、热配置登记
+│   └── agent-releasesign/       # 发布清单签名工具
+├── etc/config.yaml.example      # 配置示例（支持 ${VAR} 占位符）
+├── Dockerfile                   # 镜像构建
 ├── internal/
-│   ├── agentlog/             # 日志门面
-│   ├── action/               # 运维动作执行：upgrade/restart/config/artifact
-│   ├── cgroup/               # 自身资源限制
-│   ├── config/               # 配置解析与热更新
-│   ├── connector/            # TCP + mTLS 连接管理、断线重连
-│   ├── data/                 # 采集数据上报（小包 / 大包分流）
-│   ├── datachan/             # 创建unixsocket，接收插件数据并上报至后端服务
-│   ├── filepull/             # 从 file-svc 拉取物料
-│   ├── fingerprint/          # 主机指纹
-│   ├── heartbeat/            # 心跳周期与上报
-│   ├── plugin/               # 插件管理，负责拉起插件
-│   ├── protect/              # 自保护（cgroup 封装 + 崩溃恢复）
-│   ├── register/             # 首次注册 / 证书申请
-│   ├── task/                 # 任务生命周期（ack / status_rpt）
-│   ├── taskrunner/           # 任务调度与并发控制
-│   └── upgrade/              # 热升级流程
+│   ├── agentlog/                # 日志门面
+│   ├── cgroup/                  # 自身资源限制
+│   ├── config/                  # 配置解析、Applier 与热更新登记
+│   ├── datachan/                # 创建 Unix socket，接收插件数据
+│   ├── edge/                    # 离线探测与离线自治
+│   ├── heartbeat/               # 心跳周期
+│   ├── httpreport/              # HTTP 控制面：注册/心跳/仓库/命令/运维/指标/清单/终端/K8s/诊断
+│   ├── k8sreport/               # K8s 元数据采集上报
+│   ├── metrics/                 # 本地 Prometheus 指标面
+│   ├── outbox/                  # 命令/运维/诊断结果本地持久化与补发
+│   ├── plugin/                  # 插件管理，负责拉起插件
+│   ├── protect/                 # 写保护窗口（chattr +i 条件开窗）
+│   ├── reconcile/               # 声明式配置对账（历史 TCP 模式组件，当前未接线）
+│   ├── selfupdate/              # 独立自助升级通道
+│   ├── sensorline/              # 内核观测（eBPF Sensor）调度
+│   ├── taskrunner/              # 任务调度与并发控制
+│   ├── upgrade/                 # 升级执行、回滚与验签
+│   └── version/                 # 版本信息
 ├── scripts/
-│   ├── build-tar.sh          # 打包离线安装包
-│   ├── install.sh            # 一键安装
+│   ├── build-tar.sh             # 打包离线安装包
+│   ├── install.sh               # 一键安装
 │   ├── manage-agent.service     # systemd unit
-│   └── uninstall.sh          # 一键卸载
+│   ├── fetch-plugins.sh         # 拉取/定位独立插件仓（tuxbuddy/manage-plugins）
+│   ├── migrate-to-manage-agent.sh # 存量节点迁移
+│   └── uninstall.sh             # 一键卸载
 └── docs/
-    ├── agent-v3.md           # 架构与运行时模型
-    └── deployment.md         # 部署与运维手册
+    ├── agent-v3.md              # 本文档
+    ├── deployment.md            # 部署与运维手册
+    ├── config-apply.md          # 历史 TCP 配置下发设计记录
+    ├── metrics.md               # 指标面说明
+    └── ...
 ```
 
 ## 2. 启动流程
 
-`main.go` 按固定顺序拉起各子系统。任何一步失败即日志打印并退出，
+`main.go` 按固定顺序拉起各子系统。任何一步致命失败即日志打印并退出，
 由 systemd（或其它 supervisor）负责拉起：
 
-1. 解析 `-config` 参数（缺省 `etc/config.yaml`）→ `config.Load()` 经 oekit YAML 加载合并 `DefaultConfig()` 缺省值（支持 `${VAR}` 展开）；
-2. `agentlog.Init()` 初始化 zap logger；
-3. `protect.Protect(/opt/manage-agent)` 给安装目录加 `chattr +i`；
-4. 若 `cgroup.enabled=true`，`cgroup.Apply()` 写入 cpu/memory 配额；
-5. `connector.New()` 构造 TCP+mTLS 客户端；`NewReconnector()` 接管断连重连；
-6. 若本机还没客户端证书（首次上线），`register.Execute()` 交换 CSR
-   并落盘证书，然后以 mTLS 重连；
-7. `heartbeat.New().Start()` 周期发 HEARTBEAT（默认 60s）；
-8. 小数据 `data.Reporter` + 大数据 `data.LargeReporter` 起来；
-   `connector.Dispatcher` 登记它们的入站帧 handler；
-9. 启动 `dispatcher.ReadLoop`：每收到一帧分发给对应 handler；
-10. 拉起datachan，`dataChanServer := dc.NewServer(UnixSocketPath, log, reporter)`用于接收插件上报数据；
-11. 拉起插件管理器，`pluginManager, pluginErr := plugin.NewPluginManager(cfg, log)`；
-12. 可选 `data.Collector`：内置演示采集器，默认关闭；
-13. 阻塞等待 SIGINT/SIGTERM，收到后优雅关闭。
+1. 初始化安装目录与 `var/` 目录；解析 `-config`（缺省 `etc/config.yaml`）与 `-version`；
+2. `config.Load()` 经 oekit YAML 加载合并 `DefaultConfig()` 缺省值（支持 `${VAR}` 展开与缺省值语法）；
+3. `agentlog.Init()` 初始化结构化日志；
+4. 若 `metrics.enabled=true`，启动本地 Prometheus 指标面（缺省 `127.0.0.1:19714`）；
+5. 构造配置 `Applier` 与节点本地策略引擎 `policy.New`；
+6. 若 `cgroup.enabled=true`，`cgroup.Apply()` 写入 cpu/memory 配额；
+7. 注册信号处理（SIGINT/SIGTERM）；
+8. 启动期对账与自助升级自愈：
+   - `reconcileLegacyUpgrades` / `reconcileTaskUpgradePending` 结清上次升级留下的 pending；
+   - `startSelfUpdate` 起自助升级通道（含启动自愈、回滚与熔断）；
+   - `startSelfUpdateReporter` 起自助升级事件补报；
+9. 校验 `control_plane.enabled`：为 `false` 直接报错退出（旧 TCP 模式已移除）；
+10. 拉起插件管理器（`plugin.NewPluginManager`），插件启动由 HTTP runner 在数据 socket 就绪后触发；
+11. `httpreport.Run(...)` 进入 HTTP 控制面主循环：注册/身份恢复 → 心跳与各后台环 → 阻塞至退出。
 
 ```mermaid
 sequenceDiagram
     participant A as manage-agent
-    participant G as gateway
-    A->>G: TCP 连接（含 mTLS 握手 / 首次注册走普通 TLS + CSR）
-    G-->>A: TLS 握手完成
-    A->>G: REGISTER（仅首次，携带 uuid/ip/mac）
-    G-->>A: REGISTER_RESP（下发 agent_id + 客户端证书）
-    loop 每 HeartbeatInterval
-        A->>G: HEARTBEAT
+    participant S as manage-service
+    A->>S: POST /api/v1/agents/register（X-Register-Token）
+    S-->>A: agent_id + per-agent 令牌（+ 客户端证书）
+    loop 每 heartbeat_interval_sec
+        A->>S: POST /api/v1/agents/:id/heartbeat（X-Agent-Token）
     end
-    A->>G: DATA_SMALL / DATA_BIG_*（按需）
-    G-->>A: TASK_PUSH(Envelope{kind, task_id, payload})
-    A->>A: action.Router 按 kind 分派到对应执行器
-    A->>G: TASK_STATUS_RPT（最终 Report）
+    par 仓库配置
+        A->>S: GET /api/v1/agents/:id/repository-configs
+        A->>S: POST .../repository-configs/:did/ack
+    and 命令 / 运维 / 诊断任务
+        A->>S: GET .../command-tasks | ops-tasks | diagnosis-tasks
+        A->>S: POST .../:id/result
+    and 指标 / 清单 / 插件数据 / K8s
+        A->>S: POST .../metrics | inventory | plugin-data | k8s-resources
+    end
 ```
 
-## 3. 上行三件套（register / heartbeat / data）
+## 3. HTTP 控制面通信
 
-三条上行链路使用不同帧类型，但共享同一条 `connector.Connector` 连接：
+控制面端点全部位于 `<control_plane.base_url>/api/v1/agents/...`，请求携带 per-agent 令牌
+（`X-Agent-Token`）；控制面签发客户端证书时自动切换 mTLS。主要通道：
 
-| 通道 | 帧类型 | 触发时机 | 载荷 |
+| 通道 | 端点 | 触发时机 | 说明 |
 |---|---|---|---|
-| `register` | `REGISTER` / `REGISTER_RESP` | 进程启动、尚无客户端证书时一次性 | CSR + 机器指纹（uuid/ip/mac） |
-| `heartbeat` | `HEARTBEAT` | 周期，默认 60s（`heartbeat_interval_sec`） | 空 payload，仅保活 + 让 gateway 刷新 online |
-| `data` 小包 | `DATA_SMALL` / `DATA_SMALL_RESP` | 业务调用 `Reporter.Report(...)` 即发 | 任意字节，最大 8MB 单帧 |
-| `data` 大包 | `DATA_BIG_NEW / CHUNK / END / ACK / ERR` | 业务调用 `LargeReporter.Report()` 且载荷超阈 | 分片协议见 `docs/large-data-pull-protocol.md` |
+| 注册 | `POST /api/v1/agents/register` | 首次启动（state 无身份）或 401 后重注册 | 携带机器身份与 `X-Register-Token`；返回 agent_id、令牌，配置 CA 时签发客户端证书（CN=agent_id） |
+| 心跳 | `POST /api/v1/agents/:id/heartbeat` | 周期（缺省 60s，最小 5s） | 报版本、配置版本、运行状态与离线观测 |
+| 仓库配置 | `GET .../repository-configs` + `POST .../:did/ack` | 周期轮询 | `apply_repositories: true` 时按白名单落盘并执行 `dnf makecache` / `apt-get update` |
+| 命令任务 | `GET .../command-tasks` + `POST .../:aid/result` | `execute_commands: true` 时轮询 | worker 池执行，支持本地策略裁决与结果 outbox |
+| 运维任务 | `GET .../ops-tasks` + `POST .../:tid/result` | `enable_ops: true` 时轮询 | `upgrade` / `config_push` / `config_fetch` / `restart` / `run_artifact` / `package_install`，逐项开关 |
+| 远程终端 | `GET .../terminal-work` + `POST .../terminal-output` | `execute_commands` 与 `enable_terminal` 同时开启 | 会话式行级 shell（非 PTY），轮询间隔 `terminal_poll_interval_ms` |
+| 指标/清单 | `POST .../metrics`、`POST .../inventory` | 周期（缺省 60s / 6h） | `enable_metrics` / `enable_inventory` 控制 |
+| 插件数据 | `POST .../plugin-data` | 插件经 Unix socket 上报后转发 | socket 路径 `control_plane.plugin_socket`（缺省 `/opt/manage-agent/var/chan.sock`） |
+| K8s 资源 | `POST .../k8s-resources` | 周期（缺省 300s） | `k8s.*` 系列开关 |
+| 诊断任务 | `GET .../diagnosis-tasks` + `POST .../:tid/result` | 周期轮询 | 只读诊断与 Sensor 采集 |
 
-`data.Reporter` 维护小包 ACK；`data.LargeReporter` 独立维护分片会话，
-会话状态落 SQLite (`<data_dir>/ongoing.db`)，进程重启后 `Resume()` 续跑。
+启动注册判定（issue #67）：
+- state 缺身份（新装/损坏）→ 必须注册，指数退避阻塞至成功或收到退出信号；
+- state 完整但控制面要求 mTLS 签发（`client_cert_issuer` 非空）且本地没有客户端证书 → 后台注册换证书，不阻塞心跳；
+- 运行期心跳/仓库循环收到 401 → `ensureRegistered` 去重重注册；
+- 注册令牌为空时首次注册直接报错（`register_token is required`）。
 
-## 4. 下行任务执行（Envelope 分派）
+## 4. 本地持久化
 
-gateway → agent 的任务入口是 `TASK_PUSH` 帧，payload 是 `action.Envelope`
-（JSON），字段：`{kind, task_id, category, payload}`。`action.Router`
-按 `kind` 分派到各执行器：
+manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护：
 
-| kind | 执行器 | 步骤摘要 | 最终 Report 字段 |
-|---|---|---|---|
-| `upgrade` | `upgrade.Upgrader` | CheckVersion → Download → Verify(MD5) → Replace → Report + Exit | `status / version / md5 / reason / detail / replaced_at` |
-| `file_pull` | `filepull.FilePuller` | 请求元数据 → 分块下载到 `dst_path` → Verify(MD5) → Report | `status / reason / detail` |
-| `run_artifact` | `taskrunner.Runner` | 下载 tar.gz → MD5 校验 → Unpack → 执行 `sh run.sh "$ARGS_B64"`（把 publish 的 `args_b64` 原值作为唯一位置参数 `$1`，由脚本内部自行 `base64 -d "$1"` 取真实 payload；空串时不传位置参数） → Report | `status / exit_code / output_preview / output_ref / error_code` |
-| `exec_cmd` | — | **未装配**，Router 直接回 `ReasonInternal` | 见 §8 |
-
-每个执行器在独立 goroutine 中跑；`upgrade` 在 Router 层用
-`upInFlight` 原子标记强制串行（同一时刻只允许一次升级）。
-
-## 5. 本地持久化
-
-manage-agent 在 `data_dir`（默认 `/opt/manage-agent/data`）下维护三类数据：
-
-| 路径 | 用途 | 清理策略 |
+| 路径 | 用途 | 说明 |
 |---|---|---|
-| `data_dir/ca.crt` | Gateway CA，首次注册前由安装包预置 | 升级保留 |
-| `data_dir/client.crt` `data_dir/client.key` | 注册返回的客户端证书，用于后续 mTLS | 生命周期与 agent_id 绑定 |
-| `data_dir/ongoing.db` | 大数据上报的分片会话状态（SQLite WAL） | 进程启动时 `Resume()`；会话自然终结或 TTL 过期后自动清理 |
-| `/var/lib/manage-agent/tasks/<task_id>/work/` | `run_artifact` 解压目录 | 任务终态后由 `taskrunner.cleaner` 异步回收 |
+| `http-agent-state.json` | agent_id 与 per-agent 令牌 | 重启后直接复用，不重复注册 |
+| `client.crt` / `client.key` | 控制面签发的客户端证书 | mTLS 使用；缺失且需要时触发重注册 |
+| `ca.crt` | 控制面 CA | `control_plane.ca_file` 留空时自动探测 |
+| `report_outbox.db` | 命令/运维/诊断结果持久化补发（SQLite WAL） | 断线/重启后按三元组幂等补投 |
+| `telemetry/spool/` | 遥测 events / artifacts 磁盘 spool | 容量、保留期、补发限速由 `persistence.telemetry_spool.*` 控制 |
+| `selfupdate/` | 自助升级 journal、pending、blocked | 本地先写、断网不丢；事件可补报控制面 |
+| `upgrade-events.jsonl` | 控制面升级通道审计流水 | 替换、回滚、确认记录 |
+| `<data_dir>/tasks/`、`artifacts/` | 任务与制品工作目录 | 由 TTL 清理器回收 |
 
-## 6. 配置要点
+## 5. 配置要点
 
-`etc/config.yaml.example` 是开箱即用的配置示例（搭配 `DefaultConfig()` 缺省值）；关键字段：
+`etc/config.yaml.example` 是配置示例（搭配 `DefaultConfig()` 缺省值）；关键字段：
 
 - `heartbeat_interval_sec`：心跳间隔，默认 60；
-- `data_dir`：运行时数据根目录（证书、state、outbox 等）；
+- `data_dir`：运行时数据根目录（身份、证书、outbox 等）；
 - `cgroup.*`：自身资源限额，默认关闭；生产环境建议开启防 OOM 连锁；
 - `log.level` / `log.output`：`debug/info/warn/error`；`stdout` 或文件路径；
-- `control_plane.*`：HTTP 控制面（唯一模式），`enabled` 必须为 true，证书/令牌/命令与运维开关见示例；
-- `plugins_conf_dir`、`metrics.*`、`persistence.*`、`telemetry.*`、`self_update.*` 等见示例。
+- `control_plane.*`：HTTP 控制面（唯一模式），`enabled` 必须为 `true`，地址/令牌/证书与命令、运维开关见示例；
+- `plugins_conf_dir`、`metrics.*`、`persistence.*`、`telemetry.*`、`edge.*`、`k8s.*`、`self_update.*` 等见示例。
 
 配置加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，支持 `${VAR}` / `${VAR:default}` 环境变量展开；`-config` 缺省 `etc/config.yaml`。字段→结构体的完整映射在 `internal/config/config.go`。
 
-## 7. 观测与诊断
+## 6. 观测与诊断
 
-manage-agent 使用 zap 结构化日志，关键字段固定命名便于 grep：
+manage-agent 使用结构化日志，关键字段固定命名便于 grep：
 
 | 字段 | 语义 | 典型来源 |
 |---|---|---|
-| `agent_id` | 注册返回的唯一 ID（uint64） | 启动后每条上行日志 |
-| `task_id` | 下发任务 ID | `action.Router` / 各执行器 |
-| `seq` | 帧 SeqID | 帧收发日志 |
-| `kind` | Envelope.kind | `task_push received` |
+| `agent_id` | 注册返回的唯一 ID（uint64） | 注册与各上行日志 |
+| `task_id` | 下发任务 ID | 命令/运维/诊断任务执行 |
+| `kind` | 运维任务类型 | `ops` 任务执行 |
 | `error_code` | 标准错误码（`E_DOWNLOAD` 等） | `taskrunner` 终态 |
-| `status` | 终态字符串（`SUCCESS / FAILED / CANCELED`） | Report 上报 |
+| `status` | 终态字符串（`SUCCESS / FAILED / CANCELED`） | 任务结果上报 |
 
 常见现象速查：
 
-- **连不上 Gateway**：日志 `reconnect attempt` + 原始 err → 见部署手册 §6；
-- **注册返回 `registration failed`**：Gateway 侧看 CSR 处理日志；
-- **任务长时间不终态**：grep 对应 `task_id`，看停留在哪个步骤；
-- **大数据上报卡住**：`ongoing.db` 里查 session_id 的 state 字段。
+- **连不上控制面**：日志出现控制面请求失败并退避重试 → 检查 `control_plane.base_url`、网络与 TLS（部署手册 §6.1）；
+- **TLS / mTLS 失败**：检查 `control_plane.ca_file` / `data/ca.crt` 与客户端证书（§6.2）；
+- **注册被拒**：日志 `registration failed: …` / 401/403 → 核对 `register_token`（§6.3）；
+- **任务长时间不终态**：grep 对应 `task_id`，看停留在哪个步骤；控制面未收到结果时查 `report_outbox.db` 与 outbox 补发日志（§6.4）；
+- **指标抓取**：`curl http://127.0.0.1:19714/metrics`（`metrics.listen` 缺省回环）。
 
-## 8. 已知局限与后续演进
+## 7. 升级通道
 
-- **`action.Router` 未接线进 `main.go`**：当前 main 只启动 heartbeat/data
-  两条上行链路；TASK_PUSH 分派路径已在 `action/`、`upgrade/`、
-  `filepull/`、`taskrunner/` 下完整实现并通过单测，但尚未在入口处
-  组装 `NewRouter(...)` 并 `Register(dispatcher)`。生产启用时在
-  `main.go` 第 8 步之后插入 Router 装配即可。
-- **`exec_cmd` 执行器未实现**：Router 分派到 `exec_cmd` 时直接以
-  `ReasonInternal` 回报；后续 change 补齐。
-- **v2 过渡桩代码**：`internal/task/runner.go`、`internal/filepull/puller.go`
-  内残留若干老路径的代码，与当前 `taskrunner` / `filepull` 并存但
-  不在主路径上，计划在独立 change 中清理。
+- **控制面 ops `upgrade`**：`control_plane.enable_ops` 与 `allow_upgrade` 同时开启；从控制面下载制品并按配置验签（sha256 必填，配置公钥后强制 ed25519），替换后退出由 systemd 拉起（见 `docs/upgrade-signature-rollback.md`）。
+- **独立自助升级（self-update）**：`self_update.*`；自己拉清单、ed25519 验签、ELF 形态校验、替换、失败自动回滚与熔断；不依赖控制面任务或 SSH，仅 systemd 直装形态可用（容器形态恒拒绝）。
+- 两条通道**不要同时开启**（都会替换同一个二进制）。
 
-## 9. 首次注册的指纹探测策略
+## 8. 已知边界与历史说明
 
-`main.go` 在进入注册分支后（仅首次启动、尚无 `client.crt` 时）调用
-`agent/internal/fingerprint.Detect`，从本机网卡挖出一对 `(IPv4, MAC)` 填入
-REGISTER 帧。选卡规则按瀑布式优先级执行：
+- **旧 gateway / TCP 帧模式已删除**（manage-agent#124）：`gateway_addrs`、`internal/protocol` 帧编解码及其启动分支均已移除；存量配置里残留的 `gateway_addrs` 会被配置加载器忽略（非严格模式），但不再有任何作用。
+- **`internal/reconcile` 为历史组件**：它服务的 `CMD_CONFIG_PUSH` 来自已下线的 TCP 模式，当前 HTTP 主路径不启动对账器；配置变更需修改 `config.yaml` 后重启（`docs/config-apply.md` 仅作历史设计记录）。
+- **远程终端为行级 shell**：不支持 vim/top 等全屏交互程序；控制面 30 分钟无活动自动关闭会话。
+- **插件体系**：插件仓已拆到 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主经 Go modules 依赖其共享库，插件二进制与清单按 `PLUGINS_VERSION` 拉取。
 
-1. `fingerprint.prefer_iface` 配置的网卡（若存在、UP、有合法 IPv4 与 MAC）；
-2. 否则按 `net.Interfaces()` 顺序选中第一张 RFC1918 / RFC6598 CGNAT 范围内
-   的 UP 网卡；
-3. 仍无 → 退而选中第一张拥有任意非回环 IPv4 的 UP 网卡，并打 WARN 日志
-   提示运维核对白名单口径；
-4. 全部不满足 → fatal，不留任何退化为 `0.0.0.0` 继续注册的路径。
+## 9. 注册身份采集
 
-选卡主键始终是 `(IPv4, MAC)`。选定网卡后，探测器从同一张网卡的
-`Addrs()` 中按 "ULA (`fc00::/7`) → GUA 兜底" 的瀑布附带取一个合法 IPv6，
-排除 `::1` / `::` / `fe80::/10` / `::ffff:0:0/96` / `::/96` / `ff00::/8`；
-同卡无合法 v6 时指纹结构中 `IPv6` 留空串，不视为探测失败。
+`httpreport.CollectIdentity`（`internal/httpreport/collect.go`）在启动时采集节点身份并随注册请求上报：
 
-**IPv6 当前仅探测 + 写日志，不经 REGISTER 帧上报；上报能力留待后续 change
-联动修改 `common.proto` 与 asset-manager**。启动成功时会打出一行
-INFO 日志：
-
-```
-fingerprint detected  iface=eth1 ip=192.168.1.5 ipv6=fd00::1 mac=aa:bb:cc:dd:ee:01
-```
-
-其中 `ipv6=""` 表示该网卡未探测到合法 IPv6，属正常态。服务器无需特别处理。
+1. 节点唯一标识优先读取 `/etc/machine-id`（候选路径依次尝试）；不可用时由 `sha256(hostname|MAC)` 派生稳定 ID（非 Linux/容器场景）；
+2. IP/MAC 取第一块 UP、非 loopback 且带 MAC 的网卡（IPv4 优先，无 IPv4 时回退首个非 link-local 地址）；没有可用网卡时报错 `collect identity: no non-loopback interface with a MAC address` 并退出；
+3. 同时上报 hostname、`/etc/os-release` 解析出的发行版名/家族/版本、内核版本（`/proc/sys/kernel/osrelease`）、设备类型（physical / virtual / unknown）、架构与 agent 版本。

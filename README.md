@@ -2,23 +2,21 @@
 
 # manage-agent — 主机采集与执行 Agent
 
-`manage-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它与 `gateway` 之间通过 TCP + mTLS 长连接保持双向通信，负责把本机指标 / 资产 / 事件推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
+`manage-agent` 是部署在每一台受管主机上的**唯一进程**，既是数据采集器也是任务执行器。它通过 HTTP(S) 直连 `manage-service` 控制面，负责把本机指标 / 资产 / 事件 / 插件数据推送给后台，同时接受升级、配置下发、物料拉取、重启等运维指令并回报结果。
 
 > **产品定位**：**通用 Linux 系统观测 Agent**（TuxBuddy Manage 产品线节点面）——常驻系统采集（含 eBPF Sensor 内核观测）+ 受控系统运维。组织定位见 [TuxBuddy#8](https://github.com/TuxBuddy/TuxBuddy/issues/8)。
 
 ## 仓库结构与运行时标识
 
 - **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；插件（SDK / protocol / bpfevent / policy / 内置插件）已拆到独立仓库 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主通过 Go modules 依赖其共享库（钉发布版本），插件二进制与清单按 `PLUGINS_VERSION`（缺省 `v0.2.0`）从该仓构建。
-- **协议自维护**：帧编解码在 `internal/protocol`；protobuf 契约（`.proto` 与生成代码）在插件仓 `manage-plugins/protocol`，宿主与插件经模块版本共享同一份契约。
+- **协议与契约**：控制面通信走 HTTP(S) JSON API（`/api/v1/agents/...`）；插件数据经 Unix socket（`<data_dir>/../var/chan.sock`）上交；插件侧 protobuf 契约（`.proto` 与生成代码）在插件仓 `manage-plugins/protocol`，宿主与插件经模块版本共享同一份契约。
 - **运行时标识**：二进制名 `manage-agent`、安装目录 `/opt/manage-agent`、systemd 单元 `manage-agent.service`、数据目录 `/opt/manage-agent/data`。
-- **存量节点升级**：从旧版安装就地迁移用 `scripts/migrate-to-manage-agent.sh`——它会停用旧单元、搬迁安装目录并改写配置路径，agent 身份与证书保持不变，控制面上仍是同一个节点。
+- **存量节点升级**：从旧版安装就地迁移用 `scripts/migrate-to-manage-agent.sh`——它会停用旧单元、搬迁安装目录并改写配置路径，agent 身份与证书保持不变，控制面上仍是同一个节点。deploy 仓的批量升级脚本只支持 `/opt/manage-agent` 新布局（旧布局兼容分支已移除）。
 - **多发行版适配**：Debian/RHEL 两系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建，明细见 `docs/deployment.md`。
 
+## 控制面通信（manage-service，唯一模式）
 
-
-## HTTP 控制面模式（manage-service，新增）
-
-`control_plane.enabled: true` 时 agent 不再连接旧 gateway / TCP 帧协议，而是走 HTTP 直连 `manage-service`：
+`control_plane.enabled` 必须为 `true`——旧 gateway / TCP 帧协议模式已随服务端兼容面下线移除（manage-agent#124），agent 全部能力走 HTTP 直连 `manage-service`：
 
 - **注册**：`POST /api/v1/agents/register`，携带一次性注册令牌（`X-Register-Token`）或共享令牌；
   服务端签发 per-agent 接入令牌，并在配置了 CA 时一并签发客户端证书（CN=agent_id）。
@@ -39,13 +37,12 @@
   `<data_dir>/client.crt|client.key`，重启后直接复用，不再重复注册。
 
 ```yaml
-gateway_addrs: []
 data_dir: /opt/manage-agent/data
 control_plane:
   enabled: true
-  base_url: https://control.example.com:18081
+  base_url: https://manage.example.com:18081
   register_token: "mrt_xxx"          # 控制台签发的是一次性令牌；共享模式下填 AGENT_REGISTER_TOKEN
-  ca_file: /etc/manage-agent/ca.crt     # 校验控制面 TLS；首装也可由注册响应下发
+  ca_file: /opt/manage-agent/data/ca.crt  # 校验控制面 TLS；留空时自动探测 <data_dir>/ca.crt
   # client_cert_file: /opt/manage-agent/data/client.crt
   # client_key_file:  /opt/manage-agent/data/client.key
   heartbeat_interval_sec: 60
@@ -63,83 +60,89 @@ mTLS 监听器（manage-service 侧）与客户端证书签发见 `manage-servic
 
 ## 角色与边界
 
-- **上游**：仅连接 `gateway`；**不直连** 任何其他后台服务。
+- **上游**：仅连接控制面 `control_plane.base_url`；**不直连** 任何其他后台服务。
 - **下游**：操作系统本体（进程、文件、cgroup、网络）。
-- **协议**：自研帧协议（长度前缀 + 类型标识 + payload），详见 `../pkg/protocol/`。
+- **协议**：HTTP(S) JSON API（`/api/v1/agents/...`），per-agent 令牌与 mTLS 鉴权；插件数据经 Unix socket 上交。
 - **不承担**：任何服务端逻辑；Agent 只是"听话的执行器 + 诚实的采集器"。
 
 ## 拓扑
 
 ```
-   ┌──────────────── CVM 内部（主机侧） ──────────────┐
-   │                                                  │
-   │     本机 OS  ──采集──▶  [ manage-agent ]  ◀──指令── │
-   │                            │  ▲                  │
-   └────────────────────────────┼──┼──────────────────┘
-                                │  │
-                                ▼  │  TCP + mTLS (TLS 1.3, 自定义帧)
-                              ┌────┴───┐
-                              │ gateway│
-                              └────────┘
+   ┌──────────────── 受管主机 ────────────────┐
+   │                                          │
+   │   本机 OS ──采集──▶ [ manage-agent ] ◀──指令── │
+   │                        │  ▲              │
+   └────────────────────────┼──┼──────────────┘
+                            │  │
+                            ▼  │  HTTP(S) + mTLS / per-agent 令牌
+                   ┌────────┴────────┐
+                   │ manage-service  │
+                   └─────────────────┘
 ```
 
 ## 关键特性
 
-- **双向长连接**：支持心跳保活、服务端主动推送；断链自动重连（指数退避）。
-- **mTLS 身份**：首次启动向 `asset-manager` 发起注册 + 证书签发；后续连接全部携带客户端证书。
+- **HTTP 控制面轮询**：注册 / 心跳 / 仓库配置 / 命令 / 运维 / 指标 / 清单 / 插件数据都经 HTTP 直连控制面；请求失败自动退避重试，并记录离线窗口观测。
+- **身份与 mTLS**：首次启动向 `manage-service` 注册，用一次性/共享注册令牌换取 per-agent 令牌与客户端证书（CN=agent_id）；后续请求携带 `X-Agent-Token` 与 mTLS，身份持久化在 `<data_dir>`（`http-agent-state.json`、`client.crt|client.key`），重启不重复注册。
 - **自保护**：使用 Linux cgroup 限制自身的 CPU / 内存占用，避免"运维代理反而成为事故源头"。
-- **热升级**：收到 `ACTION_UPGRADE` 后拉取新版本二进制、优雅退出、由 systemd 拉起新进程。
+- **受控运维**：控制面下发 ops task（`upgrade` / `config_push` / `config_fetch` / `restart` / `run_artifact` / `package_install`），逐项开关默认关闭；节点本地策略可在执行前先行裁决。
 - **自助升级**：独立通道 —— agent 自己拉版本清单（sha256 必填 + ed25519 验签 + ELF 形态校验），自主替换二进制，失败自动回滚并熔断；不依赖控制面任务，也不依赖 SSH，仅 systemd 直装形态可用（容器形态恒拒绝）。
-- **指纹识别**：启动时采集主机指纹（MAC + uuid + hostname）用于唯一标识；实现位于 `internal/fingerprint/`。
+- **指纹识别**：启动/注册时采集主机身份（machine-id / hostname / MAC / IP / 发行版）用于唯一标识；实现位于 `internal/httpreport/collect.go`。
+- **插件体系**：插件管理器经 Unix socket 接收采集数据，支持清单上报与控制面 `plugin_action` 启停/安装插件。
 
 ## 端口与接口
 
-`manage-agent` 不主动对外提供服务——它只作为客户端发起一条到 `gateway:8989` 的长连接（HTTP 控制面模式则只出站访问 `control_plane.base_url`）。
+`manage-agent` 不主动对外提供服务——它只作为客户端出站访问 `control_plane.base_url`（HTTP(S)）。
 
-唯一本地监听是**指标面** `metrics.listen`（缺省 `127.0.0.1:19714`）：只读的 Prometheus `/metrics` 端点，暴露 agent 自身健康与主机资源指标，见 [docs/metrics.md](docs/metrics.md)。设 `metrics.enabled: false` 可完全关闭，恢复零监听。本地调试可通过 `agent/scripts/` 下的脚本观察 systemd 日志。
+唯一本地监听是**指标面** `metrics.listen`（缺省 `127.0.0.1:19714`）：只读的 Prometheus `/metrics` 端点，暴露 agent 自身健康与主机资源指标，见 [docs/metrics.md](docs/metrics.md)。设 `metrics.enabled: false` 可完全关闭，恢复零监听。本地调试可通过 `journalctl -u manage-agent -f` 观察 systemd 日志。
 
 ## 目录结构
 
 ```
-agent/
-├── cmd/manage-agent/            # 进程入口（main.go）
-├── etc/config.yaml.example   # 配置示例（DefaultConfig 缺省值对照，支持 ${VAR} 占位符）
-├── Dockerfile                # 镜像构建（用于 deploy/docker-compose 侧车模式，可选）
+manage-agent/
+├── cmd/
+│   ├── manage-agent/            # 进程入口（main.go）与启动对账/热配置
+│   └── agent-releasesign/       # 发布清单签名工具
+├── etc/config.yaml.example      # 配置示例（DefaultConfig 缺省值对照，支持 ${VAR} 占位符）
+├── Dockerfile                   # 镜像构建（用于 deploy/k8s DaemonSet 等形态，可选）
 ├── internal/
-│   ├── agentlog/             # 日志门面
-│   ├── action/               # 运维动作执行：upgrade/restart/config/artifact
-│   ├── bpfevent/            # BPF 事件契约 bpf-event/v1：校验 + 统一构造器（跑共享黄金向量）
-│   ├── cgroup/               # 自身资源限制
-│   ├── config/               # 配置解析与热更新
-│   ├── connector/            # TCP + mTLS 连接管理、断线重连
-│   ├── data/                 # 采集数据上报（小包 / 大包分流）
-│   ├── datachan/             # 创建unixsocket，接收插件数据并上报至后端服务
-│   ├── filepull/             # 从 file-svc 拉取物料
-│   ├── fingerprint/          # 主机指纹
-│   ├── heartbeat/            # 心跳周期与上报
-│   ├── plugin/               # 插件管理，负责拉起插件
-│   ├── protect/              # 自保护（cgroup 封装 + 崩溃恢复）
-│   ├── register/             # 首次注册 / 证书申请
-│   ├── task/                 # 任务生命周期（ack / status_rpt）
-│   ├── taskrunner/           # 任务调度与并发控制
-│   └── upgrade/              # 热升级流程
+│   ├── agentlog/                # 日志门面
+│   ├── cgroup/                  # 自身资源限制
+│   ├── config/                  # 配置解析与热更新
+│   ├── datachan/                # 创建 unix socket，接收插件数据
+│   ├── edge/                    # 离线探测与离线自治
+│   ├── heartbeat/               # 心跳周期
+│   ├── httpreport/              # HTTP 控制面：注册/心跳/命令/运维/指标/清单/终端/K8s...
+│   ├── k8sreport/               # K8s 元数据采集上报
+│   ├── metrics/                 # 本地 Prometheus 指标面
+│   ├── outbox/                  # 命令/运维结果本地持久化与补发
+│   ├── plugin/                  # 插件管理，负责拉起插件
+│   ├── protect/                 # 写保护窗口（cgroup 封装 + 崩溃恢复）
+│   ├── reconcile/               # 声明式配置对账（历史 TCP 模式组件）
+│   ├── selfupdate/              # 独立自助升级通道
+│   ├── sensorline/              # 内核观测（eBPF Sensor）调度
+│   ├── taskrunner/              # 任务调度与并发控制
+│   ├── upgrade/                 # 升级执行、回滚与验签
+│   └── version/                 # 版本信息
 ├── scripts/
-│   ├── build-tar.sh          # 打包离线安装包
-│   ├── install.sh            # 一键安装
+│   ├── build-tar.sh             # 打包离线安装包
+│   ├── install.sh               # 一键安装
 │   ├── manage-agent.service     # systemd unit
-│   ├── fetch-plugins.sh      # 拉取/定位独立插件仓（tuxbuddy/manage-plugins，PLUGINS_VERSION 钉版本）
-│   └── uninstall.sh          # 一键卸载
+│   ├── fetch-plugins.sh         # 拉取/定位独立插件仓（tuxbuddy/manage-plugins，PLUGINS_VERSION 钉版本）
+│   ├── migrate-to-manage-agent.sh # 存量节点迁移
+│   └── uninstall.sh             # 一键卸载
 └── docs/
-    ├── agent-v3.md           # 架构与运行时模型
-    ├── config-apply.md       # 配置下发与生效回执口径（APPLIED / PENDING_RESTART / REJECTED）
-    └── deployment.md         # 部署与运维手册
+    ├── agent-v3.md              # 架构与运行时模型
+    ├── config-apply.md          # 配置下发与生效回执口径（历史设计记录）
+    ├── deployment.md            # 部署与运维手册
+    └── ...
 ```
 
 ## 配置要点
 
 - `etc/config.yaml.example` 示例涵盖：`heartbeat_interval_sec`、`data_dir`、`plugins_conf_dir`、`cgroup.*`、`log.*`、`control_plane.*`、`metrics.*`、`self_update.*` 等。
 - 配置加载走 `github.com/oekit/core/config`：`DefaultConfig()` 预填缺省值、YAML 显式值覆盖，并支持 `${VAR}` / `${VAR:default}` 环境变量展开；`-config` 缺省为 `etc/config.yaml`（部署脚本/Dockerfile/systemd 显式传 `/opt/manage-agent/config.yaml`）。
-- 生产环境下 **mTLS 证书必须由 asset-manager 签发**，不要使用示例证书。
+- 生产环境下 **控制面 TLS 证书由 manage-service 部署统一签发**，不要使用示例证书；`control_plane.ca_file` 指向控制面 CA，留空时自动探测 `<data_dir>/ca.crt`。
 - `cgroup` 相关参数（CPU / 内存上限）默认开启保守值，可按宿主机资源调高。
 
 ### 遥测与观测开关
@@ -167,54 +170,60 @@ Agent 按**操作系统家族**适配，不针对单一发行版写死逻辑：
 - 脚本形式的插件按解释器识别：`bash`、`dash`、busybox `sh` 的脚本超时后都能被正确停止。
 
 ## 构建
-### 方式一: 在控制平面所在机器构建，且无ca证书或需要重新生成ca证书
+
+打包脚本 `scripts/build-tar.sh` 通过环境变量把部署参数写入包内 `config.yaml`：
+
+| 变量 | 作用 |
+| --- | --- |
+| `CONTROL_PLANE_URL` | 写入 `control_plane.base_url`（如 `https://manage.example.com:18081`） |
+| `CONTROL_PLANE_REGISTER_TOKEN` | 写入 `control_plane.register_token`（一次性令牌或共享注册令牌） |
+| `CA_CERT` | 控制面 CA 证书路径，随包携带为 `ca.crt`（安装时落到 `/opt/manage-agent/data/ca.crt`） |
+| `STATIC` | `1` 时产出静态链接的二进制与插件，跨 glibc/musl 发行版通用 |
+
+### 方式一：在控制面所在机器构建（携带 CA 与控制面地址）
 ```bash
-# === 控制平面所在机器 ===
-
-# 1. 把控制平面对外地址写入 server 证书 SAN
-#    首次部署或新增对外地址（如绑公网 IP / 域名）时执行；CA 默认目录 /data/manage/ca
-sudo EXTRA_SAN="IP:<Gateway地址>" bash <旧系统-repo>/tms/deploy/scripts/init-ca.sh --force
-
-# 2. 重启 tms gateway / asset-manager 让新证书生效
-bash <旧系统-repo>/scripts/deploy.sh tms restart
-
-# 3. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
 cd manage-agent
-GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
+CONTROL_PLANE_URL=https://manage.example.com:18081 \
+CONTROL_PLANE_REGISTER_TOKEN=mrt_xxx \
+CA_CERT=/path/to/control-plane-ca.crt \
+bash scripts/build-tar.sh
 # 产物例如 ../bin/manage-agent-linux-amd64.tar.gz（arm64 构建机为 manage-agent-linux-arm64.tar.gz）
 ```
 
-### 方式二: 在控制平面所在机器构建，ca证书已生成
-```bash 
+### 方式二：已有控制面地址与 CA，直接打包
+```bash
 cd manage-agent
-GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
+CONTROL_PLANE_URL=https://manage.example.com:18081 \
+CA_CERT=./ca.crt \
+bash scripts/build-tar.sh
 ```
 
-### 方式三: 在其他机器构建
+### 方式三：在其他机器构建
 ```bash
-# 1. 将ca.crt放到/data/manage/ca/ca.crt, 如果没有，可参考方式一中的方式生成并导出
-mkdir -p /data/manage/ca/
-cp ca.crt /data/manage/ca/
+# 先把控制面 CA 拷到构建目录（文件名任意，用 CA_CERT 指定）
+cp /path/to/ca.crt ./ca.crt
 
-# 2. 在 agent 项目里打包安装包（GATEWAY_ADDR 指向 tms gateway 对外端口 8989）
 cd manage-agent
-GATEWAY_ADDR=<Gateway地址>:8989 bash scripts/build-tar.sh
-# 产物例如 ../bin/manage-agent-linux-amd64.tar.gz（arm64 构建机为 manage-agent-linux-arm64.tar.gz）
-
+CONTROL_PLANE_URL=https://manage.example.com:18081 \
+CA_CERT=./ca.crt \
+bash scripts/build-tar.sh
 ```
 
 ### 方式四: 静态链接包（受管节点含 Debian 系或老版本系统时推荐）
 方式一到方式三的产物会动态链接构建机的 glibc，无法运行在 glibc 更老的系统上（例如在 OpenCloudOS 9 上构建的包不能用于 CentOS 7）。`STATIC=1` 产出静态链接的 Agent 与插件，同一个包可运行在 x86_64 / arm64 的 glibc 与 musl 系统上，适合作混合发行版环境的统一交付包：
 
 ```bash
-# 1. 准备 CA 证书（同“方式三”）
-mkdir -p /data/manage/ca && cp ca.crt /data/manage/ca/
+# 1. 准备控制面 CA（同“方式三”）
+cp /path/to/ca.crt ./ca.crt
 
 # 2. 在 golang:<Go 版本>-alpine 容器内构建（musl 工具链下产物最干净）。
 #    产物固定输出到仓库的同级 bin/ 目录，因此把仓库的上级目录挂进容器。
+cd manage-agent
 docker run --rm -v "$(dirname "$PWD")":/work -w "/work/$(basename "$PWD")" \
-  -v /data/manage/ca:/data/manage/ca:ro \
-  -e GATEWAY_ADDR=<Gateway地址>:8989 -e STATIC=1 golang:1.25-alpine \
+  -v "$PWD/ca.crt:/work/$(basename "$PWD")/ca.crt:ro" \
+  -e CONTROL_PLANE_URL=https://manage.example.com:18081 \
+  -e CONTROL_PLANE_REGISTER_TOKEN=mrt_xxx \
+  -e CA_CERT=./ca.crt -e STATIC=1 golang:1.27-alpine \
   sh -c 'apk add --no-cache bash make gcc musl-dev && bash scripts/build-tar.sh'
 # 产物 ../bin/manage-agent-linux-<架构>.tar.gz，<架构> 跟随构建机 CPU（amd64 / arm64）
 ```
@@ -239,13 +248,13 @@ SYSINFO_COLLECTOR_DUMP=1 /opt/manage-agent/plugins/sysinfo_collector/sysinfo_col
 
 - [docs/agent-v3.md](./docs/agent-v3.md) — Agent v3 架构与运行时详解
 - [docs/deployment.md](./docs/deployment.md) — 离线安装、升级与运维手册
-- [docs/agent-v3.md](./docs/agent-v3.md#帧协议) — 帧协议与接入语义
+- [docs/config-apply.md](./docs/config-apply.md) — 配置下发与生效回执口径（历史设计记录）
 - [manage-plugins/sample/README.md](https://github.com/tuxbuddy/manage-plugins/blob/main/sample/README.md) - 插件开发指引（独立插件仓）
 - [manage-plugins/kernel-monitor/README.md](https://github.com/tuxbuddy/manage-plugins/blob/main/kernel-monitor/README.md) - kernel-monitor 采集开关表（#82 容器归属 / #85 网络设备深度补面）
 
-## HTTP 控制面模式新增能力（2026-12-06）
+## 运维与观测能力
 
-`control_plane.enabled: true` 时，除注册/心跳/仓库配置/命令执行外，新增：
+`control_plane.enabled: true` 时，除注册/心跳/仓库配置/命令执行/远程终端外，还支持：
 
 ```yaml
 control_plane:
