@@ -20,7 +20,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/edge"
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
-	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-plugins/protocol/agent"
 	"google.golang.org/protobuf/proto"
 )
 

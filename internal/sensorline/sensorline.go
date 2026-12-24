@@ -10,7 +10,7 @@
 //     只转本地日志/指标，不进控制面事件表）；
 //   - 其余行                   → 非 JSON / 其他 JSON 对象（诊断路径保留原文）。
 //
-// 数字一律以 json.Number 解析：契约校验器（internal/bpfevent）要求数值 token
+// 数字一律以 json.Number 解析：契约校验器（manage-plugins/bpfevent）要求数值 token
 // 保真（le/count 走 uint64 语义），且证据/直方图再序列化时不丢精度。
 package sensorline
 
@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	// SchemaID 是契约事件线格式版本（与 internal/bpfevent.SchemaID 同值）。
+	// SchemaID 是契约事件线格式版本（与 manage-plugins/bpfevent.SchemaID 同值）。
 	SchemaID = "bpf-event/v1"
 	// HistogramRecord 是直方图产物记录的 record 名。
 	HistogramRecord = "histogram"

@@ -18,7 +18,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/httpreport"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/version"
 )
 

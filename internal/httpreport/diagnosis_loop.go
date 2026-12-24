@@ -25,7 +25,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // runDiagnosisLoop 构造执行器并进入拉取循环（生产入口）。

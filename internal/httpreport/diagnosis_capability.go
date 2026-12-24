@@ -8,11 +8,11 @@ package httpreport
 // 「节点若不具备 required_capability，直接以 failed 回传，不得挂载探针」）：
 //
 //  1. 能力声明存在：真相源是 sensor 清单 capabilities.probes[].capability
-//     （plugins/ebpf-sensor/ebpf_sensor.yml #64，与控制面 required_capability
+//     （manage-plugins/ebpf-sensor/ebpf_sensor.yml #64，与控制面 required_capability
 //     契约名逐字一致，cmd/sensor/manifest_test.go 对账）；清单不可读时退化为
 //     内置契约表（四个诊断能力名，见 defaultDiagnosisCapabilities）；
 //  2. 探针租约未被他人占用：/run/system-monitor-probe/probe.lease（跨仓
-//     JSON 契约，plugins/ebpf-sensor internal/lease 同源）。占用口径对齐
+//     JSON 契约，manage-plugins/ebpf-sensor internal/lease 同源）。占用口径对齐
 //     system-monitor#50 —— 他人持有且未过期、持有者存活 ⇒ unsupported；
 //     本仓 sensor 自持（常驻探针同 owner 可续写）不构成冲突；
 //  3. 本地策略放行：既有 CheckAction("diagnosis.probe") / CheckTimeout 闸
@@ -38,7 +38,7 @@ import (
 )
 
 // probeLeaseDefaultPath 探针租约文件约定路径（跨仓契约
-// system-monitor docs/probe-ownership.md；与 plugins/ebpf-sensor
+// system-monitor docs/probe-ownership.md；与 manage-plugins/ebpf-sensor
 // internal/lease DefaultPath 同源——该包在插件模块 internal 下，主模块
 // 不可 import，这里按同一 JSON 契约只读消费）。
 const probeLeaseDefaultPath = "/run/system-monitor-probe/probe.lease"

@@ -22,12 +22,12 @@ import (
 	"github.com/oekit/logx"
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
-	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-plugins/protocol/agent"
 	"google.golang.org/protobuf/proto"
 )
 
 // buildTelemetryPayload 构造指定 DataType 的 zlib PluginData 载荷（与
-// plugins/sdk 的线上形态一致），Data 携带可识别的条目内容。
+// manage-plugins/sdk 的线上形态一致），Data 携带可识别的条目内容。
 func buildTelemetryPayload(t *testing.T, dt agent.DataType, entry string) []byte {
 	t.Helper()
 	pd := &agent.PluginData{

@@ -14,7 +14,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-plugins/protocol/agent"
 
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/timex"
@@ -26,7 +26,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 )
 

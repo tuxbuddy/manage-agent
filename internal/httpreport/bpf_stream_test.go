@@ -20,7 +20,7 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
 	"github.com/tuxbuddy/manage-agent/internal/sensorline"
-	"github.com/tuxbuddy/manage-agent/plugins/protocol/agent"
+	"github.com/tuxbuddy/manage-plugins/protocol/agent"
 )
 
 type recordingSink struct {

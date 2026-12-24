@@ -13,7 +13,7 @@ import (
 	ekitmetrics "github.com/oekit/metrics"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // --- 离线探测（Tracker） ---

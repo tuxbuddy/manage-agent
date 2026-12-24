@@ -8,8 +8,8 @@
 
 ## 仓库结构与运行时标识
 
-- **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；子模块 `.../plugins/{sdk,os-monitor,sysinfo-collector,protocol}`，插件通过 `replace` 引用本地 sdk 与 protocol。
-- **协议自维护**：帧编解码在 `internal/protocol`，protobuf 契约（`.proto` 与生成代码）在 `plugins/protocol`，仓内自洽，不依赖任何外部模块。
+- **模块划分**：主模块 `github.com/tuxbuddy/manage-agent`；插件（SDK / protocol / bpfevent / policy / 内置插件）已拆到独立仓库 [tuxbuddy/manage-plugins](https://github.com/tuxbuddy/manage-plugins)，宿主通过 Go modules 依赖其共享库（钉发布版本），插件二进制与清单按 `PLUGINS_VERSION`（缺省 `v0.1.0`）从该仓构建。
+- **协议自维护**：帧编解码在 `internal/protocol`；protobuf 契约（`.proto` 与生成代码）在插件仓 `manage-plugins/protocol`，宿主与插件经模块版本共享同一份契约。
 - **运行时标识**：二进制名 `manage-agent`、安装目录 `/opt/manage-agent`、systemd 单元 `manage-agent.service`、数据目录 `/opt/manage-agent/data`。
 - **存量节点升级**：从旧版安装就地迁移用 `scripts/migrate-to-manage-agent.sh`——它会停用旧单元、搬迁安装目录并改写配置路径，agent 身份与证书保持不变，控制面上仍是同一个节点。
 - **多发行版适配**：Debian/RHEL 两系采集、cgroup v1/v2、dash/busybox 脚本插件、静态构建，明细见 `docs/deployment.md`。
@@ -127,7 +127,7 @@ agent/
 │   ├── build-tar.sh          # 打包离线安装包
 │   ├── install.sh            # 一键安装
 │   ├── manage-agent.service     # systemd unit
-│   ├── sync-bpf-event-vectors.sh # 同步 system-monitor 的 BPF 事件黄金向量（契约漂移门禁用）
+│   ├── fetch-plugins.sh      # 拉取/定位独立插件仓（tuxbuddy/manage-plugins，PLUGINS_VERSION 钉版本）
 │   └── uninstall.sh          # 一键卸载
 └── docs/
     ├── agent-v3.md           # 架构与运行时模型
@@ -240,8 +240,8 @@ SYSINFO_COLLECTOR_DUMP=1 /opt/manage-agent/plugins/sysinfo_collector/sysinfo_col
 - [docs/agent-v3.md](./docs/agent-v3.md) — Agent v3 架构与运行时详解
 - [docs/deployment.md](./docs/deployment.md) — 离线安装、升级与运维手册
 - [docs/agent-v3.md](./docs/agent-v3.md#帧协议) — 帧协议与接入语义
-- [plugins/sample/README.md](./plugins/sample/README.md) - 插件开发指引
-- [plugins/kernel-monitor/README.md](./plugins/kernel-monitor/README.md) - kernel-monitor 采集开关表（#82 容器归属 / #85 网络设备深度补面）
+- [manage-plugins/sample/README.md](https://github.com/tuxbuddy/manage-plugins/blob/main/sample/README.md) - 插件开发指引（独立插件仓）
+- [manage-plugins/kernel-monitor/README.md](https://github.com/tuxbuddy/manage-plugins/blob/main/kernel-monitor/README.md) - kernel-monitor 采集开关表（#82 容器归属 / #85 网络设备深度补面）
 
 ## HTTP 控制面模式新增能力（2026-12-06）
 

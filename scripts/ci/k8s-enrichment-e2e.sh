@@ -7,7 +7,7 @@
 #   2. 构建 linux 版 sensor 并装进 kind 节点（节点是 privileged 容器，
 #      BPF/CRI socket 与真实节点同构）；
 #   3. 节点内跑 sensor（-probe irq,reclaim —— irq 的 wakeup/migrations 与
-#      容器富化标签，见 plugins/ebpf-sensor/internal/probes/irq）；
+#      容器富化标签，见 manage-plugins/ebpf-sensor/internal/probes/irq）；
 #   4. 判据 1：长生命周期测试 pod → 断言事件 labels 出现
 #      container_id(64-hex)/namespace/pod_name/pod_uid；
 #   5. 判据 2：短生命周期测试 pod（负缓存补全窗口内命中）→ 同样断言；
@@ -142,7 +142,7 @@ if [ "$DRY_RUN" = "1" ]; then
     cat <<EOF
 [k8s-e2e] dry-run 执行计划（集群名: ${CLUSTER}）:
   1. 前置检查: docker / kubectl / kind（缺失 → SKIP，K8S_E2E_STRICT=1 → FAIL）
-  2. 构建: CGO_ENABLED=0 GOOS=linux GOARCH=<host> go build ./cmd/sensor（plugins/ebpf-sensor 独立 module）
+  2. 构建: CGO_ENABLED=0 GOOS=linux GOARCH=<host> go build ./cmd/sensor（manage-plugins/ebpf-sensor 独立 module）
   3. kind create cluster --name $CLUSTER --wait 120s（已存在则复用）
   4. docker cp ebpf_sensor → ${CLUSTER}-control-plane:/usr/local/bin/
   5. 节点内启动: ebpf_sensor -probe irq,reclaim -interval 15s -ttl 900s（JSON Lines → /tmp/sensor.out）
@@ -208,7 +208,8 @@ case "$ARCH" in
     *) fail "不支持的架构: $ARCH" ;;
 esac
 log "构建 ebpf_sensor (linux/$GOARCH, CGO_ENABLED=0)"
-(cd "$ROOT/plugins/ebpf-sensor" && \
+PLUGINS_DIR="$(bash "$ROOT/scripts/fetch-plugins.sh")"
+(cd "$PLUGINS_DIR/ebpf-sensor" && \
     CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -trimpath \
         -o "$SENSOR_HOST_PATH" ./cmd/sensor)
 [ -x "$SENSOR_HOST_PATH" ] || fail "sensor 构建产物不可执行"

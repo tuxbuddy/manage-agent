@@ -11,7 +11,7 @@ import (
 	"time"
 
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
-	"github.com/tuxbuddy/manage-agent/plugins/sdk"
+	"github.com/tuxbuddy/manage-plugins/sdk"
 )
 
 const maxInventoryPackages = 20000

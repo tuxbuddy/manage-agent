@@ -9,45 +9,46 @@ LDFLAGS := -X github.com/tuxbuddy/manage-agent/internal/version.Version=$(VERSIO
 BINDIR ?= ../bin
 BIN    := manage-agent
 
+# 插件已拆到独立仓库 tuxbuddy/manage-plugins（SDK/协议/共享库/内置插件独立迭代）。
+# build 目标会把插件仓按根 tag pin 构建，并把产物并入本仓 $(BINDIR)：
+#   PLUGINS_DIR     本地插件仓检出路径（缺省 ../manage-plugins；不存在时自动浅克隆）
+#   PLUGINS_VERSION 自动克隆时钉住的插件仓根 tag（升级插件时改这里）
+PLUGINS_DIR     ?= ../manage-plugins
+PLUGINS_VERSION ?= v0.1.0
+
 # STATIC=1 时产出静态链接的 agent：不依赖构建机的 libc，同一个二进制可运行在
 # glibc（OpenCloudOS / CentOS / Ubuntu / Debian）与 musl（Alpine）系统上。
-# agent 本体因依赖 sqlite 需要 cgo，用 -extldflags -static 静态链接；两个采集
-# 插件不使用 cgo，直接以 CGO_ENABLED=0 构建为纯 Go 静态程序。
+# agent 本体因依赖 sqlite 需要 cgo，用 -extldflags -static 静态链接；插件产物
+# 由插件仓 Makefile 以纯 Go 静态（CGO_ENABLED=0）构建。
 # 在 musl 工具链下构建（例如 golang:<版本>-alpine 容器）结果最干净。
 # 默认（STATIC=0）保持原行为，产物依赖构建机的 libc。
 STATIC ?= 0
 AGENT_TAGS    :=
 AGENT_LDFLAGS :=
-PLUGIN_CGO    :=
 ifeq ($(STATIC),1)
 AGENT_TAGS    := -tags osusergo,netgo
 AGENT_LDFLAGS := -extldflags -static
-PLUGIN_CGO    := CGO_ENABLED=0
 endif
 
-.PHONY: build test vet clean
+.PHONY: build build-agent fetch-plugins build-plugins test test-plugins vet clean test-race test-cover
 
-build:
+build: build-agent build-plugins
+
+build-agent:
 	@mkdir -p $(BINDIR)
 	CGO_ENABLED=1 go build -trimpath $(AGENT_TAGS) -ldflags "$(LDFLAGS) $(AGENT_LDFLAGS)" -o $(BINDIR)/$(BIN) ./cmd/$(BIN)
-	$(PLUGIN_CGO) ./plugins/os-monitor/build.sh
-	$(PLUGIN_CGO) ./plugins/sysinfo-collector/build.sh
-	$(PLUGIN_CGO) ./plugins/kernel-monitor/build.sh
-	# kmsg-monitor（#89）/ exporter-bridge（#97）新插件：骨架同款 build.sh
-	# 产 bin/plugins/<bin>/ + bin/plugin-conf/<清单>.yml，随 tar 包分发。
-	$(PLUGIN_CGO) ./plugins/kmsg-monitor/build.sh
-	$(PLUGIN_CGO) ./plugins/exporter-bridge/build.sh
-	# relay（r31）：通用多跳中继 daemon 插件（默认关，配置由控制台下发）。
-	$(PLUGIN_CGO) ./plugins/relay/build.sh
-	# vuln-scanner（#123）：漏洞深扫插件（默认关，trivy 可选组件由
-	# scripts/fetch-trivy.sh 按需落位）。
-	$(PLUGIN_CGO) ./plugins/vuln-scanner/build.sh
-	# baseline-scanner（#126）：安全基线扫描插件（默认关，Lynis 可选组件由
-	# scripts/fetch-lynis.sh 按需落位）。
-	$(PLUGIN_CGO) ./plugins/baseline-scanner/build.sh
+
+fetch-plugins:
+	@PLUGINS_DIR="$(PLUGINS_DIR)" PLUGINS_VERSION="$(PLUGINS_VERSION)" bash ./scripts/fetch-plugins.sh >/dev/null
+
+build-plugins: fetch-plugins
+	$(MAKE) -C "$(PLUGINS_DIR)" build BIN_ROOT="$(abspath $(BINDIR))"
 
 test:
 	go test ./... -short
+
+test-plugins:
+	@DIR="$$(PLUGINS_DIR="$(PLUGINS_DIR)" PLUGINS_VERSION="$(PLUGINS_VERSION)" bash ./scripts/fetch-plugins.sh)" && $(MAKE) -C "$$DIR" test
 
 vet:
 	go vet ./...

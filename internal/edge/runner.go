@@ -15,7 +15,7 @@ import (
 	"github.com/oekit/pkg/stringx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-agent/internal/policy"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // 计划结果载荷的边界（防止一条快照撑爆 spool/上传预算）。

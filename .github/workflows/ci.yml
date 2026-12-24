@@ -24,26 +24,8 @@ jobs:
       - name: Tests
         run: go test ./... -count=1
 
-  # 契约漂移门禁：vendored 黄金向量必须与 system-monitor main 一致。
-  # 契约变更后若不同步，两侧就会各写各的 —— 这道门禁把漂移变成红灯而不是隐患。
-  contract-vectors:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Sync golden vectors from system-monitor main
-        run: ./scripts/sync-bpf-event-vectors.sh main
-      - name: Vendored vectors must match upstream main
-        run: git diff --exit-code -- internal/bpfevent/testdata/bpf-event-vectors.json
-      - name: SOURCE.md must record the vendored sha256
-        run: |
-          recorded=$(awk -F'|' '/sha256/ {gsub(/[ \t]/,"",$3); print $3}' internal/bpfevent/testdata/SOURCE.md)
-          actual=$(sha256sum internal/bpfevent/testdata/bpf-event-vectors.json | awk '{print $1}')
-          if [ "$recorded" != "$actual" ]; then
-            echo "SOURCE.md 记录的 sha256 与实际文件不一致：recorded=$recorded actual=$actual"
-            exit 1
-          fi
-          echo "sha256 对账通过：$actual"
+  # 注：plugins/* 子模块已拆到独立仓库 tuxbuddy/manage-plugins（自带模块矩阵 /
+  # 契约向量 / bpf2go 漂移门禁）；本仓只校验宿主自身与对共享库版本化依赖的编译。
 
   race:
     runs-on: ubuntu-latest
@@ -56,38 +38,6 @@ jobs:
           cache: true
       - name: Race detector
         run: go test -race ./internal/plugin ./internal/httpreport ./internal/config ./internal/heartbeat ./internal/taskrunner ./internal/upgrade ./cmd/manage-agent -count=1
-
-  # plugins/* 是独立 Go module：根目录 go build/test ./... 的通配符会自动
-  # 跳过带独立 go.mod 的子目录（manage-agent#25）——改坏插件代码时根目录
-  # CI 照样全绿。这里用 matrix 逐个覆盖所有插件子模块：build / vet /
-  # test -race，外加 linux/arm64 交叉编译检查。
-  # 注意：新增插件子模块时必须同步加进下面的 module 列表。
-  plugins:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [protocol, sdk, os-monitor, sysinfo-collector, sample, ebpf-sensor, disk-health, kernel-monitor, exporter-bridge, kmsg-monitor, relay, vuln-scanner, baseline-scanner]
-    defaults:
-      run:
-        working-directory: plugins/${{ matrix.module }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: plugins/${{ matrix.module }}/go.mod
-          cache-dependency-path: plugins/${{ matrix.module }}/go.sum
-      - name: Build
-        run: go build ./...
-      - name: Vet
-        run: go vet ./...
-      - name: Tests (race)
-        run: go test -race ./... -count=1
-      # linux/arm64 是产品目标平台（含国产 ARM 服务器）：每个子模块都做
-      # CGO_ENABLED=0 交叉编译检查，保证 GOOS/GOARCH 边界不回退。
-      - name: Cross-compile linux/arm64 (CGO_ENABLED=0)
-        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
 
   # ARM64/AMD64 编译矩阵（manage-agent#30）：root 模块带 cgo 依赖
   # （ongoing-tasks 的 SQLite），用交叉工具链静态链接（netgo + -static），
@@ -123,6 +73,8 @@ jobs:
   # （容器无 systemd，用显式 shim 并标注）→ 配置渲染 → agent 启动（解析
   # 证明）→ httpreport register/heartbeat 打桩控制面 → os-monitor 插件
   # run_on_boot 经 SDK → agent → 控制面回传插件数据。
+  # 插件源码来自 tuxbuddy/manage-plugins（scripts/fetch-plugins.sh 按
+  # PLUGINS_VERSION 自动克隆到 ../manage-plugins）。
   # 缺能力的环境显式 skip/fail 并标注原因（compat-smoke.sh 能力探测段），
   # 不静默通过。国产发行版（openEuler / OpenCloudOS）镜像可拉取性由 CI
   # 实测：pull 失败 = 该腿显式红。ARM64 真机端到端档需要真机，见本单
