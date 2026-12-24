@@ -9,7 +9,7 @@
 #
 # 环境变量：
 #   PLUGINS_DIR      插件仓检出路径（缺省 <本仓父目录>/manage-plugins）；存在即复用
-#   PLUGINS_VERSION  目录不存在时按该根 tag 浅克隆（缺省 v0.1.0，随宿主版本钉住）
+#   PLUGINS_VERSION  目录不存在时按该根 tag 浅克隆（缺省 v0.2.0，随宿主版本钉住）
 #   PLUGINS_REPO     克隆源（缺省 https://github.com/tuxbuddy/manage-plugins.git）
 #
 # 离线环境：预先在本地放好 manage-plugins 检出并通过 PLUGINS_DIR 指过去即可，
@@ -18,7 +18,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PLUGINS_DIR="${PLUGINS_DIR:-$ROOT/../manage-plugins}"
-PLUGINS_VERSION="${PLUGINS_VERSION:-v0.1.0}"
+PLUGINS_VERSION="${PLUGINS_VERSION:-v0.2.0}"
 PLUGINS_REPO="${PLUGINS_REPO:-https://github.com/tuxbuddy/manage-plugins.git}"
 
 if [ ! -f "$PLUGINS_DIR/Makefile" ]; then

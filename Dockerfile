@@ -9,7 +9,7 @@ RUN go mod download
 # 插件已拆到独立仓库 tuxbuddy/manage-plugins：按根 tag pin 拉插件源码
 # （共享库 sdk/protocol/bpfevent/policy 由 go.mod 声明的发布版本经 Go module
 # proxy 解析）。升级插件时同步调整 PLUGINS_VERSION。
-ARG PLUGINS_VERSION=v0.1.0
+ARG PLUGINS_VERSION=v0.2.0
 RUN mkdir -p /build/manage-plugins \
  && curl -fsSL "https://github.com/tuxbuddy/manage-plugins/archive/refs/tags/${PLUGINS_VERSION}.tar.gz" \
     | tar -xz -C /build/manage-plugins --strip-components=1
