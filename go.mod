@@ -2,6 +2,8 @@ module github.com/tuxbuddy/manage-agent
 
 go 1.27.0
 
+toolchain go1.27.5
+
 require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/oekit/concurrency v0.55.0

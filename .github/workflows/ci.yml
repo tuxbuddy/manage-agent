@@ -8,6 +8,21 @@ permissions:
   contents: read
 
 jobs:
+  # oekit/oagentkit 版本漂移门禁（TuxBuddy#45，模板同 manage-service#27）：
+  # go.mod 与 scripts/oekit-version-matrix.txt 钉版矩阵不一致（或 toolchain
+  # 行漂移）即红。升级 oekit 同 PR 改矩阵。
+  deps-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: oekit version matrix drift check
+        run: bash scripts/check-oekit-drift.sh
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20

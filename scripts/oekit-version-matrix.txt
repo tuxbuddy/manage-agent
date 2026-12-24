@@ -1,0 +1,16 @@
+# 团队 oekit/oagentkit 采用矩阵 —— 依赖钉版的单一事实源（TuxBuddy#45，模板同 manage-service#27）。
+#
+# 用法：scripts/check-oekit-drift.sh 逐行比对 go.mod 的 require（direct+indirect）
+# 与本文件，任何漂移（版本不一致 / go.mod 有矩阵没有的 oekit 模块 / 矩阵有过期条目）
+# 即 CI 红。升级 oekit 必须同 PR 更新本文件，升级 PR 需附 CI 绿 + 关键用例证据。
+#
+# 行格式：
+#   toolchain <go toolchain 版本>        —— go.mod 必须声明的 toolchain 行
+#   <module> <version>                   —— go.mod require 中的 oekit/oagentkit 模块
+# 注释与空行忽略。矩阵来源：组织版本矩阵（与 manage-service / 兄弟仓 go.mod 当前采用组合对齐）。
+toolchain go1.27.5
+github.com/oekit/concurrency v0.55.0
+github.com/oekit/core v0.25.0
+github.com/oekit/logx v0.19.0
+github.com/oekit/metrics v0.8.0
+github.com/oekit/pkg v0.88.1
