@@ -53,8 +53,8 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
-	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/sensorline"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 const (

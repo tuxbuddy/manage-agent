@@ -17,8 +17,8 @@ import (
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
-	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // exitProcess 便于测试替换。

@@ -22,10 +22,10 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/selfupdate"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
+	"github.com/tuxbuddy/manage-plugins/policy"
 	"gopkg.in/yaml.v3"
 )
 

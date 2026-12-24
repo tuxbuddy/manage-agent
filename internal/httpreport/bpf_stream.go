@@ -11,9 +11,9 @@ import (
 	"github.com/oekit/logx"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/tuxbuddy/manage-plugins/bpfevent"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/sensorline"
+	"github.com/tuxbuddy/manage-plugins/bpfevent"
 	"github.com/tuxbuddy/manage-plugins/protocol/agent"
 )
 

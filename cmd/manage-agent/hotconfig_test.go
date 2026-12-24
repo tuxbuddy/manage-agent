@@ -9,8 +9,8 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
-	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 // newHotTestApplier 造一个带默认配置的应用器与运行时状态。

@@ -26,8 +26,8 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/plugin"
-	"github.com/tuxbuddy/manage-plugins/policy"
 	"github.com/tuxbuddy/manage-agent/internal/taskrunner"
+	"github.com/tuxbuddy/manage-plugins/policy"
 )
 
 const (
