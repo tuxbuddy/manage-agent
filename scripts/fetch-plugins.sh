@@ -22,7 +22,7 @@ PLUGINS_VERSION="${PLUGINS_VERSION:-v0.2.0}"
 PLUGINS_REPO="${PLUGINS_REPO:-https://github.com/tuxbuddy/manage-plugins.git}"
 
 if [ ! -f "$PLUGINS_DIR/Makefile" ]; then
-    echo "[fetch-plugins] 未找到插件仓（$PLUGINS_DIR），按 $PLUGINS_VERSION 克隆 $PLUGINS_REPO" >&2
+    echo "[fetch-plugins] 未找到插件仓（${PLUGINS_DIR}），按 $PLUGINS_VERSION 克隆 $PLUGINS_REPO" >&2
     git clone --quiet --depth 1 --branch "$PLUGINS_VERSION" "$PLUGINS_REPO" "$PLUGINS_DIR" >&2
 fi
 

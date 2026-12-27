@@ -42,7 +42,7 @@ if systemctl list-unit-files 2>/dev/null | grep -q '^ocm-agent\.service'; then
     systemctl disable ocm-agent || true
 fi
 if [ -f "$OLD_UNIT" ]; then
-    log "移除旧单元文件 $OLD_UNIT（备份为 $OLD_UNIT.bak）"
+    log "移除旧单元文件 ${OLD_UNIT}（备份为 $OLD_UNIT.bak）"
     mv "$OLD_UNIT" "$OLD_UNIT.bak"
 fi
 
