@@ -1,0 +1,925 @@
+{
+  "checks": {
+    "isolated": true,
+    "shutdown": true,
+    "reported": true,
+    "collector": true,
+    "identified": true,
+    "full_samples": true,
+    "rate_accounted": true,
+    "attempts": true,
+    "acknowledged": true,
+    "relay": true,
+    "interruption": true,
+    "pressure": true,
+    "drained": true,
+    "replay": true,
+    "sequence": true,
+    "metrics": true,
+    "ingestion": true,
+    "events": true,
+    "sensor_off": true,
+    "sensor_process": true,
+    "sensor_breaker": true,
+    "veto": true
+  },
+  "phases": {
+    "collect": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 0.1742,
+      "max_5m_pct": 0.175,
+      "windows": 3,
+      "cpu_pass": true,
+      "rss_peak_mib": 33.445,
+      "rss_pass": true,
+      "rss_median_mib": 31.613,
+      "rss_end_mib": 33.445,
+      "cgroup_peak_sample_mib": 16.363,
+      "cgroup_lifetime_peak_mib": 16.621,
+      "disk_peak_bytes": 74233,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 0,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 56,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 12423,
+          "parent": 12397,
+          "started": 73502,
+          "samples": 63,
+          "peak_mib": 22.961,
+          "avg_pct": 0.1645,
+          "max_5m_pct": 0.1667
+        },
+        {
+          "name": "os_monitor",
+          "pid": 12478,
+          "parent": 12423,
+          "started": 73608,
+          "samples": 63,
+          "peak_mib": 10.621,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        }
+      ],
+      "start_s": 1.26135
+    },
+    "idle": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 0.1735,
+      "max_5m_pct": 0.174,
+      "windows": 3,
+      "cpu_pass": true,
+      "rss_peak_mib": 41.031,
+      "rss_pass": true,
+      "rss_median_mib": 39.281,
+      "rss_end_mib": 41.031,
+      "cgroup_peak_sample_mib": 17.945,
+      "cgroup_lifetime_peak_mib": 18.02,
+      "disk_peak_bytes": 74232,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 0,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 60,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 22.531,
+          "avg_pct": 0.1613,
+          "max_5m_pct": 0.1633
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 10.551,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 8.02,
+          "avg_pct": 0.0,
+          "max_5m_pct": 0.0
+        }
+      ],
+      "start_s": 1.40091
+    },
+    "light": {
+      "samples": 63,
+      "duration_s": 310.002,
+      "cpu_mean_pct": 0.376,
+      "max_5m_pct": 0.3764,
+      "windows": 3,
+      "cpu_pass": true,
+      "rss_peak_mib": 46.645,
+      "rss_pass": true,
+      "rss_median_mib": 46.266,
+      "rss_end_mib": 46.504,
+      "cgroup_peak_sample_mib": 23.66,
+      "cgroup_lifetime_peak_mib": 23.707,
+      "disk_peak_bytes": 74232,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 620,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 61,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 22.82,
+          "avg_pct": 0.1581,
+          "max_5m_pct": 0.16
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 10.926,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 13.145,
+          "avg_pct": 0.2065,
+          "max_5m_pct": 0.21
+        }
+      ],
+      "start_s": 311.40493
+    },
+    "active": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 1.1287,
+      "max_5m_pct": 1.1299,
+      "windows": 3,
+      "cpu_pass": false,
+      "rss_peak_mib": 46.852,
+      "rss_pass": true,
+      "rss_median_mib": 46.602,
+      "rss_end_mib": 46.75,
+      "cgroup_peak_sample_mib": 23.512,
+      "cgroup_lifetime_peak_mib": 23.762,
+      "disk_peak_bytes": 74232,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 3093,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 60,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 22.781,
+          "avg_pct": 0.1516,
+          "max_5m_pct": 0.1567
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 11.039,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 13.242,
+          "avg_pct": 0.9677,
+          "max_5m_pct": 0.9667
+        }
+      ],
+      "start_s": 621.41058
+    },
+    "outage": {
+      "samples": 63,
+      "duration_s": 309.997,
+      "cpu_mean_pct": 1.1749,
+      "max_5m_pct": 1.1757,
+      "windows": 3,
+      "cpu_pass": false,
+      "rss_peak_mib": 47.539,
+      "rss_pass": true,
+      "rss_median_mib": 46.863,
+      "rss_end_mib": 47.25,
+      "cgroup_peak_sample_mib": 24.309,
+      "cgroup_lifetime_peak_mib": 24.34,
+      "disk_peak_bytes": 79051,
+      "disk_allocated_peak": 188416,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 23,
+        "artifacts": 0
+      },
+      "spool_peak": 24,
+      "spool_bytes_peak": 4819,
+      "backlog_end": 24,
+      "traffic_ok": 3095,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 5,
+        "other_drops": 0,
+        "spooled": 24,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 61,
+        "upload_attempt_errors": 87
+      },
+      "http": {
+        "heartbeat_ok": 61,
+        "plugin_http_ok": 0,
+        "sysinfo_collector": 0,
+        "os_monitor": 0,
+        "forced_503": 148
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 22.82,
+          "avg_pct": 0.2,
+          "max_5m_pct": 0.2
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 11.414,
+          "avg_pct": 0.0097,
+          "max_5m_pct": 0.01
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 13.355,
+          "avg_pct": 0.9678,
+          "max_5m_pct": 0.9733
+        }
+      ],
+      "start_s": 931.42005
+    },
+    "pressure": {
+      "samples": 63,
+      "duration_s": 309.933,
+      "cpu_mean_pct": 1.3091,
+      "max_5m_pct": 1.3095,
+      "windows": 3,
+      "cpu_pass": false,
+      "rss_peak_mib": 48.141,
+      "rss_pass": true,
+      "rss_median_mib": 47.301,
+      "rss_end_mib": 47.371,
+      "cgroup_peak_sample_mib": 24.934,
+      "cgroup_lifetime_peak_mib": 24.934,
+      "disk_peak_bytes": 87180,
+      "disk_allocated_peak": 352256,
+      "queue_peak": {
+        "metrics": 256,
+        "events": 512,
+        "artifacts": 0
+      },
+      "spool_peak": 64,
+      "spool_bytes_peak": 12948,
+      "backlog_end": 631,
+      "traffic_ok": 3096,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 123,
+        "upload_loss": 103,
+        "other_drops": 0,
+        "spooled": 270,
+        "evicted": 230,
+        "replay_ok": 0,
+        "replay_failed": 62,
+        "upload_attempt_errors": 620
+      },
+      "http": {
+        "heartbeat_ok": 61,
+        "plugin_http_ok": 0,
+        "sysinfo_collector": 0,
+        "os_monitor": 0,
+        "forced_503": 682
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 23.711,
+          "avg_pct": 0.3259,
+          "max_5m_pct": 0.33
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 11.406,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 13.273,
+          "avg_pct": 0.9744,
+          "max_5m_pct": 0.9736
+        }
+      ],
+      "start_s": 1241.48905
+    },
+    "recovery": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 1.2846,
+      "max_5m_pct": 1.2898,
+      "windows": 3,
+      "cpu_pass": false,
+      "rss_peak_mib": 47.746,
+      "rss_pass": true,
+      "rss_median_mib": 47.578,
+      "rss_end_mib": 47.422,
+      "cgroup_peak_sample_mib": 24.312,
+      "cgroup_lifetime_peak_mib": 24.934,
+      "disk_peak_bytes": 87123,
+      "disk_allocated_peak": 352256,
+      "queue_peak": {
+        "metrics": 158,
+        "events": 409,
+        "artifacts": 0
+      },
+      "spool_peak": 64,
+      "spool_bytes_peak": 12891,
+      "backlog_end": 0,
+      "traffic_ok": 3095,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 64,
+        "replay_failed": 11,
+        "upload_attempt_errors": 100
+      },
+      "http": {
+        "heartbeat_ok": 60,
+        "plugin_http_ok": 639,
+        "sysinfo_collector": 0,
+        "os_monitor": 11,
+        "forced_503": 0,
+        "upstream_errors": 112,
+        "status_429": 112,
+        "limited_metrics": 33,
+        "limited_events": 77,
+        "limited_plugin": 1,
+        "limited_other": 1
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 23.191,
+          "avg_pct": 0.3032,
+          "max_5m_pct": 0.3067
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 11.406,
+          "avg_pct": 0.0065,
+          "max_5m_pct": 0.0067
+        },
+        {
+          "name": "relay",
+          "pid": 13105,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 13.148,
+          "avg_pct": 0.971,
+          "max_5m_pct": 0.97
+        }
+      ],
+      "start_s": 1551.42765,
+      "drained_s": {
+        "first": 70.0,
+        "confirmed": 80.0
+      }
+    },
+    "resumed": {
+      "samples": 13,
+      "duration_s": 60.0,
+      "cpu_mean_pct": 1.1408,
+      "max_5m_pct": null,
+      "windows": 0,
+      "cpu_pass": null,
+      "rss_peak_mib": 47.289,
+      "rss_pass": true,
+      "rss_median_mib": 47.289,
+      "rss_end_mib": 47.289,
+      "cgroup_peak_sample_mib": 23.887,
+      "cgroup_lifetime_peak_mib": 27.133,
+      "disk_peak_bytes": 74232,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 600,
+      "traffic_failed": 12,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 12,
+        "plugin_http_ok": 1,
+        "sysinfo_collector": 0,
+        "os_monitor": 1,
+        "forced_503": 0,
+        "upstream_errors": 0,
+        "status_429": 0,
+        "limited_metrics": 0,
+        "limited_events": 0,
+        "limited_plugin": 0,
+        "limited_other": 0
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 13,
+          "peak_mib": 22.867,
+          "avg_pct": 0.1667,
+          "max_5m_pct": null
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 13,
+          "peak_mib": 11.406,
+          "avg_pct": 0.0,
+          "max_5m_pct": null
+        },
+        {
+          "name": "relay",
+          "pid": 30062,
+          "parent": 13027,
+          "started": 291409,
+          "samples": 13,
+          "peak_mib": 13.016,
+          "avg_pct": 0.9667,
+          "max_5m_pct": null
+        }
+      ],
+      "start_s": 1862.73053
+    },
+    "cooldown": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 0.1704,
+      "max_5m_pct": 0.1711,
+      "windows": 3,
+      "cpu_pass": true,
+      "rss_peak_mib": 47.414,
+      "rss_pass": true,
+      "rss_median_mib": 45.133,
+      "rss_end_mib": 44.309,
+      "cgroup_peak_sample_mib": 24.016,
+      "cgroup_lifetime_peak_mib": 27.133,
+      "disk_peak_bytes": 74232,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 0,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 61,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5,
+        "forced_503": 0,
+        "upstream_errors": 0,
+        "status_429": 0,
+        "limited_metrics": 0,
+        "limited_events": 0,
+        "limited_plugin": 0,
+        "limited_other": 0
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 13027,
+          "parent": 13002,
+          "started": 105154,
+          "samples": 63,
+          "peak_mib": 23.117,
+          "avg_pct": 0.1548,
+          "max_5m_pct": 0.16
+        },
+        {
+          "name": "os_monitor",
+          "pid": 13091,
+          "parent": 13027,
+          "started": 105261,
+          "samples": 63,
+          "peak_mib": 11.406,
+          "avg_pct": 0.0097,
+          "max_5m_pct": 0.01
+        },
+        {
+          "name": "relay",
+          "pid": 30062,
+          "parent": 13027,
+          "started": 291409,
+          "samples": 63,
+          "peak_mib": 13.016,
+          "avg_pct": 0.0032,
+          "max_5m_pct": 0.0033
+        }
+      ],
+      "start_s": 1922.73351,
+      "back_to_idle_rss_s": null,
+      "back_to_budget_rss_s": {
+        "first": 0.0,
+        "confirmed": 10.0
+      }
+    },
+    "sensor": {
+      "samples": 63,
+      "duration_s": 310.0,
+      "cpu_mean_pct": 0.1786,
+      "max_5m_pct": 0.1785,
+      "windows": 3,
+      "cpu_pass": true,
+      "rss_peak_mib": 44.871,
+      "rss_pass": true,
+      "rss_median_mib": 43.277,
+      "rss_end_mib": 44.871,
+      "cgroup_peak_sample_mib": 19.117,
+      "cgroup_lifetime_peak_mib": 19.25,
+      "disk_peak_bytes": 74233,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 0,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 61,
+        "plugin_http_ok": 5,
+        "sysinfo_collector": 0,
+        "os_monitor": 5
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 31244,
+          "parent": 31217,
+          "started": 328530,
+          "samples": 63,
+          "peak_mib": 22.703,
+          "avg_pct": 0.1645,
+          "max_5m_pct": 0.1667
+        },
+        {
+          "name": "os_monitor",
+          "pid": 31304,
+          "parent": 31244,
+          "started": 328637,
+          "samples": 63,
+          "peak_mib": 10.465,
+          "avg_pct": 0.0032,
+          "max_5m_pct": 0.0033
+        },
+        {
+          "name": "relay",
+          "pid": 31313,
+          "parent": 31244,
+          "started": 328637,
+          "samples": 63,
+          "peak_mib": 7.891,
+          "avg_pct": 0.0,
+          "max_5m_pct": 0.0
+        },
+        {
+          "name": "security_sensor",
+          "pid": 31314,
+          "parent": 31244,
+          "started": 328637,
+          "samples": 63,
+          "peak_mib": 3.812,
+          "avg_pct": 0.0,
+          "max_5m_pct": 0.0
+        }
+      ],
+      "start_s": 1.3952
+    },
+    "breaker": {
+      "samples": 7,
+      "duration_s": 30.0,
+      "cpu_mean_pct": 0.186,
+      "max_5m_pct": null,
+      "windows": 0,
+      "cpu_pass": null,
+      "rss_peak_mib": 41.184,
+      "rss_pass": true,
+      "rss_median_mib": 41.059,
+      "rss_end_mib": 40.902,
+      "cgroup_peak_sample_mib": 18.191,
+      "cgroup_lifetime_peak_mib": 22.602,
+      "disk_peak_bytes": 74233,
+      "disk_allocated_peak": 90112,
+      "queue_peak": {
+        "metrics": 0,
+        "events": 0,
+        "artifacts": 0
+      },
+      "spool_peak": 0,
+      "spool_bytes_peak": 0,
+      "backlog_end": 0,
+      "traffic_ok": 0,
+      "traffic_failed": 0,
+      "changes": {
+        "overflow": 0,
+        "upload_loss": 0,
+        "other_drops": 0,
+        "spooled": 0,
+        "evicted": 0,
+        "replay_ok": 0,
+        "replay_failed": 0,
+        "upload_attempt_errors": 0
+      },
+      "http": {
+        "heartbeat_ok": 12,
+        "plugin_http_ok": 1,
+        "sysinfo_collector": 0,
+        "os_monitor": 1
+      },
+      "processes": [
+        {
+          "name": "manage-agent",
+          "pid": 31244,
+          "parent": 31217,
+          "started": 328530,
+          "samples": 7,
+          "peak_mib": 22.703,
+          "avg_pct": 0.1667,
+          "max_5m_pct": null
+        },
+        {
+          "name": "os_monitor",
+          "pid": 31304,
+          "parent": 31244,
+          "started": 328637,
+          "samples": 7,
+          "peak_mib": 10.59,
+          "avg_pct": 0.0667,
+          "max_5m_pct": null
+        },
+        {
+          "name": "relay",
+          "pid": 31313,
+          "parent": 31244,
+          "started": 328637,
+          "samples": 7,
+          "peak_mib": 7.891,
+          "avg_pct": 0.0,
+          "max_5m_pct": null
+        }
+      ],
+      "start_s": 344.74853
+    }
+  },
+  "cumulative": {
+    "overflow": 123,
+    "upload_loss": 108,
+    "other_drops": 0,
+    "spooled": 294,
+    "evicted": 230,
+    "replay_ok": 64,
+    "replay_failed": 134,
+    "upload_attempt_errors": 807
+  },
+  "missing_fixture": {
+    "events": 230,
+    "metrics": 226
+  },
+  "no_upstream_errors": false,
+  "non_fixture_metrics_dropped": 5,
+  "http": {
+    "heartbeat_ok": 437,
+    "plugin_http_ok": 674,
+    "sysinfo_collector": 14,
+    "os_monitor": 32,
+    "forced_503": 830,
+    "upstream_errors": 112,
+    "status_429": 112,
+    "limited_metrics": 33,
+    "limited_events": 77,
+    "limited_plugin": 1,
+    "limited_other": 1
+  },
+  "over_cpu": [
+    "active",
+    "outage",
+    "pressure",
+    "recovery"
+  ],
+  "over_rss": [],
+  "no_5m_window": [
+    "resumed",
+    "breaker"
+  ]
+}

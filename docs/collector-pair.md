@@ -12,6 +12,8 @@
 
 候选宿主通过 Go 模块选择 protocol/v0.2.0（`b32677a`）、sdk/v0.1.0、bpfevent/v0.1.0、policy/v0.1.0（后三者均为 `de7eca9eaac43f907aef920acca95bb67b6cdd18`）。这里要区分宿主的模块版本、插件的相对替换和套接字握手版本。两代握手都只接受 1。
 
+同一候选加入中继后的资源开销、受控断报、积压和重启结果见 [B02 实测](reports/b02/README.md)。可选安全插件单独计量。
+
 ## 从干净源码复跑
 
 准备含对应标签与提交的三个 Git 仓库。旧宿主来源和采集器发行压缩包摘要见 [stable.json](https://github.com/tuxbuddy/deploy/blob/e4bae0b/releases/stable.json)，候选见 [candidate.json](https://github.com/tuxbuddy/deploy/blob/e4bae0b/releases/candidate.json)。将 deploy 检出到 e4bae0b。脚本固定两份清单的 SHA-256，核验每个标签、提交及 git archive 的摘要，在全新目录展开。以后清单升级时先复核差异。它不会从旁边的工作树链接模块。

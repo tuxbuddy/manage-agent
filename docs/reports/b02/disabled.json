@@ -1,0 +1,14 @@
+{
+  "binary": "1255f47e6d563d4cc6e7f1aae27a77cda3422dfc3452a628f19803944066b037",
+  "manifest": "1864e5de6501fe03e3128861dc82ef7c89ad9fac5bd566f308ad9411b19a4670",
+  "effective_manifest": "8e31efa0d08b49da27dec8f9ddeb63d6de93dfd40a48f74ac426c637e97126f4",
+  "image": "sha256:e9828e4aeabb69c33cfc1dca9622e8996b9a3de0d7d31d7914d9e6637ad2e549",
+  "layer": "sha256:9a47fce9f53680ba207d0536d94f1ed4c16d65db13dc6cea7af8daed9fd072b0",
+  "network": "none",
+  "observed_seconds": 5,
+  "running": true,
+  "stdout_bytes": 0,
+  "stderr_lines": 1,
+  "disabled_message": true,
+  "exit": 0
+}
