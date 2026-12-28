@@ -1,0 +1,12 @@
+=== RUN   TestB02Contract
+    b02_contract_test.go:23: data_type=41 tier=events
+    b02_contract_test.go:23: data_type=46 tier=metrics
+--- PASS: TestB02Contract (0.00s)
+PASS
+ok  	github.com/tuxbuddy/manage-agent/internal/httpreport	0.705s
+=== RUN   TestB02Contract
+    b02_contract_test.go:27: legacy timestamp rejected, corrected histogram decoded
+    b02_contract_test.go:33: data_type=46 unsupported by candidate
+--- PASS: TestB02Contract (0.00s)
+PASS
+ok  	github.com/tuxbuddy/manage-service/internal/app/plugindata	0.608s

@@ -1,0 +1,43 @@
+{
+  "project": 3,
+  "agent": 3,
+  "init": 29617,
+  "cgroup": "4f6007073fc2",
+  "sensor_crashes": [
+    {
+      "pid": 29690,
+      "new_pid": 30218,
+      "restart_sec": 1.064
+    },
+    {
+      "pid": 30218,
+      "new_pid": 30254,
+      "restart_sec": 2.074
+    },
+    {
+      "pid": 30254,
+      "new_pid": 30295,
+      "restart_sec": 4.057
+    },
+    {
+      "pid": 30295,
+      "new_pid": 30340,
+      "restart_sec": 8.055
+    },
+    {
+      "pid": 30340,
+      "breaker": true,
+      "absent_sec": 18.107
+    }
+  ],
+  "http": {
+    "heartbeat_ok": 77,
+    "plugin_http_ok": 20,
+    "sysinfo_collector": 14,
+    "os_monitor": 6
+  },
+  "ok": 0,
+  "failed": 0,
+  "exit": 0,
+  "empty": true
+}

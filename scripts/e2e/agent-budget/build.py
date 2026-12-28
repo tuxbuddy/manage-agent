@@ -23,6 +23,24 @@ def run(*args, **opts):
     subprocess.run(args, check=True, **opts)
 
 
+def local_engine():
+    endpoint = subprocess.check_output(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], text=True, timeout=15)
+    if os.environ.get("DOCKER_HOST") or not endpoint.strip().startswith("unix://"):
+        raise RuntimeError("local Docker socket required")
+
+
+def verify_inputs(root, meta):
+    tree = root / "pair"
+    actual = {str(p.relative_to(tree)): hashlib.sha256(p.read_bytes()).hexdigest() for p in tree.rglob("*")
+              if p.is_file() and p != tree / "evidence.json"}
+    if not actual or actual != meta["sha256"]:
+        raise ValueError("agent, plugin or manifest changed since build")
+    for name, key in [("service", "service"), ("service.yaml", "template")]:
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != meta[key]:
+            raise ValueError(f"{name} changed since build")
+
+
 def fetch(url, dest, expected):
     run("curl", "-fsSL", "--retry", "4", "--max-time", "300", "-o", dest, url)
     if hashlib.sha256(dest.read_bytes()).hexdigest() != expected:
@@ -34,6 +52,7 @@ def main(out):
         raise SystemExit("native Linux arm64 required")
     if not os.environ.get("CC"):
         raise SystemExit("set CC to a Linux arm64 musl compiler")
+    local_engine()
     out.mkdir(parents=True, exist_ok=False)
     run("docker", "pull", "--platform", "linux/arm64", ALPINE)
     with tempfile.TemporaryDirectory() as temp:

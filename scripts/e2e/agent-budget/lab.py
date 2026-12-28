@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from build import ALPINE
+from build import ALPINE, local_engine, verify_inputs
 from fixture import Echo, Gateway, Observed, RelayTraffic, send_batch
 from meter import Meter, get, metrics
 
@@ -358,11 +358,12 @@ def main():
     os.umask(0o077)
     require(os.uname().sysname == "Linux" and os.uname().machine == "aarch64", "requires Linux arm64")
     require(os.getuid() != 0, "use a non-root user with a local Docker daemon")
-    require(not os.environ.get("DOCKER_HOST"), "local engine only")
+    local_engine()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     build = args.build.resolve()
     meta = json.loads((build / "build.json").read_text())
+    verify_inputs(build, meta)
     meta.update(format_version=2, quick=args.quick, arch=os.uname().machine, kernel=os.uname().release,
                 cores=os.cpu_count(), ticks=os.sysconf("SC_CLK_TCK"), page_size=os.sysconf("SC_PAGE_SIZE"),
                 mem_kib=int(Path("/proc/meminfo").read_text().split()[1]),
