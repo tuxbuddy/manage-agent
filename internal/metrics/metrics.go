@@ -96,14 +96,14 @@ var (
 	MetricsPushDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "metrics_push_dropped_samples_total",
-		Help:      "主机指标待发队列因达到上限或节点身份变化而移除的样本总数，按原因划分。",
+		Help:      "主机指标待发队列因容量、注册身份变化、过期或损坏而移除的样本总数，按原因划分。",
 	}, []string{"reason"})
 
-	// MetricsPushPending 是上报失败暂存、待下轮重传的样本数。
+	// MetricsPushPending 是队列中尚未取得确认的样本数。
 	MetricsPushPending = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: Namespace,
 		Name:      "metrics_push_pending",
-		Help:      "上报失败暂存、待下一轮合并重传的样本数。",
+		Help:      "待确认的主机样本数，包括磁盘队列正在发送的批次。",
 	})
 
 	// InventoryUploadsTotal 是清单上报的尝试计数。

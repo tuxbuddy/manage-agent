@@ -121,7 +121,7 @@ spool_write_failed}`。bpf 直方图(41)/内核事件(42) 归 events 级。
 
 ### 本地持久化容量（issue #42）
 
-三套机制（任务结果磁盘 spool / 未确认小报文内存 LRU / 插件遥测磁盘 spool）
+四套机制（任务结果、未确认小报文、插件遥测、主机指标）
 的统一容量口径。拉取式：仅 scrape 时读 `heartbeat.SnapshotStats()` 快照；
 同一份数据随心跳 `persistence_stats` 块上报控制面（两处口径一致）。
 
@@ -134,8 +134,8 @@ spool_write_failed}`。bpf 直方图(41)/内核事件(42) 归 events 级。
 | `persistence_degraded` | gauge | `mechanism` | 降级态（1 = 如 spool 目录不可创建退化为内存） |
 | `persistence_watermark` | gauge | `mechanism` | 水位态（1 = 用量达阈值，缺省 80% 上限） |
 
-`mechanism ∈ {report_spool, pending_queue, telemetry_spool}`；
-`payload_type ∈ {report, small_data, events, artifacts}`（有界枚举）。
+`mechanism ∈ {report_spool, pending_queue, telemetry_spool, host_metrics}`；
+`payload_type ∈ {report, small_data, events, artifacts, samples}`（有界枚举）。
 水位告警是**事前**信号：达到 `persistence.watermark_percent` 即置位并打
 warn 日志，而不是等真丢数据才报。
 
@@ -182,16 +182,31 @@ other`（未知状态折叠 `other`，基数不外溢）。
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
 | `metrics_push_total` | counter | `result` | 主机和自身指标每次 HTTP 上报的结果。一次补传可分多批 |
-| `metrics_push_pending` | gauge | – | 上传失败后仍在内存中排队的样本数 |
-| `metrics_push_dropped_samples_total` | counter | `reason` | 从待发队列移除的样本数。`capacity` 表示容量不足，`agent_changed` 表示节点注册身份变更 |
+| `metrics_push_pending` | gauge | – | 待确认的样本数，包括已落盘且正在发送的批次 |
+| `metrics_push_dropped_samples_total` | counter | `reason` | 按丢弃原因分组。`capacity` 容量不足，`agent_changed` 归属改变，`expired` 超期，`corrupt` 批次损坏 |
 | `inventory_uploads_total` | counter | `result` | 清单上报尝试 |
 | `inventory_collection_duration_seconds` | histogram | – | 单轮采集+上报耗时（含 rpm -qa） |
 | `inventory_last_success_timestamp_seconds` | gauge | – | 最近成功时间（告警用） |
 | `process_top_k_push_total` | counter | `result` | 进程级 Top-K 快照上报控制面的结果（按快照粒度，缺省关闭时恒 0） |
 
-主机指标待发队列只保存在内存中，最多 10,000 条，进程退出后不会继续补传。恢复连接时每批最多 1,000 条，先尝试发送积压数据，只有返回的 `accepted` 等于发送样本数才算确认。上报结果不明确时保留该批的完整内容和顺序，下轮先原样重试。如果队列即将溢出且响应提前中断或缺少确认数量，丢弃前再原样尝试一次，等待约 2 秒并加入 15% 的随机抖动。收到明确拒收、认证错误等 HTTP 错误时不会追加这次尝试。持续失败超过上限后，优先移除这批以外最早的待发样本。注册 ID 变化时不会把旧样本发给新节点。
+#### 主机指标断线与重启
 
-仅当 HTTP 503 同时带业务码 `1007`、`X-Manage-Ingest: refused` 和 1 到 60 秒的整数 `Retry-After` 时，下一次主机上报至少等待指定时长。服务端此前若已成功提交，只有支持回执核对、收到完整主机采集批次且命中保存期限内的摘要，才会避免重复写入。核对丢弃计数时也要检查服务端实收时间范围。此处不涵盖插件、进程排行或离线计划。
+启用 `control_plane.enable_metrics` 后，Agent 默认先把主机样本写入 `<data_dir>/host-metrics/queue.sqlite`，再发送 HTTP 请求。目录仅供该 Agent 使用，权限为 0700，主文件为 0600。请挂载可跨重启保留的私有卷，给 SQLite 索引、日志和临时文件另留空间。存放的内容包括指标名、时间、标签和值，以及控制面地址、机器标识和注册 ID 的组合摘要。库中不保存令牌。按主机监测数据保护目录和备份，不要复制给其他节点。
+
+| `persistence.host_metrics` 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `disabled` | `false` | 设为 `true` 使用进程内队列，已有磁盘队列暂停读取 |
+| `max_entries` | 50,000 | 样本数，最多 500,000 |
+| `max_bytes` | 16 MiB | 已编码的样本字节，最多 256 MiB，不含 SQLite 占用 |
+| `retain_sec` | 86,400 | 按入队时刻计，最长一天。设为 0 也使用默认值 |
+| `replay_rate_per_sec` | 4 | 磁盘队列的发送速率，单位为批次每秒，最多 20 |
+
+每批最多 1,000 条。普通采集周期也会写盘。回执不确定时保留整批和原始时间，重启后先重发队首。服务返回成功且 `accepted` 等于发送条数才确认，带新增和去重统计的回执还需两项非负且总数相符。只有同时收到 HTTP 503、业务码 `1007`、`X-Manage-Ingest: refused` 和 1 到 60 秒的整数 `Retry-After`，才在本进程内按指定时间退避。退避中仍可收集新样本。
+
+- 容量用尽时保护可能已提交的队首，优先淘汰其后最早的未发批次。新批次连同队首仍装不下时只拒绝新批次。缩小上限后若单个队首已超限，会保留到确认或过期。过期清理发生在采集和补发时。控制面、机器标识或注册 ID 改变后，不向新身份发送旧数据。
+- 目录不可用或打开失败时，进程会降级到 10,000 条的内存队列，修复权限或磁盘后重启。运行中事务失败时保留原队列，并用内存临时接收本轮样本，后续周期重试写盘。内存内容在进程退出时丢失。检查 `degraded`、`watermark`、丢弃和淘汰数，先确认控制面已收到积压，再停用或降级。
+- 心跳 `persistence_stats` 中的 `host_metrics` 提供存储方式、待确认数、最早入队和本进程最近确认时间。时间为 Unix 秒。补传、丢弃、淘汰计数随进程重置。降级期间条数可包含内存样本，字节仅计磁盘中的已编码数据。旧客户端缺少该项时无法判断积压量。
+- 支持回执的服务对带节点标识、时间戳和标准主机指标的完整批次保留最近 16 个摘要，最长 24 小时。旧服务、超过窗口、不完整的自定义指标、外部存储写入与回执之间的中断仍可能产生重复。可按服务端实收时间范围与计数核对。插件、进程排行及离线计划独立处理。
 
 ### 自助升级
 

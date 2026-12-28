@@ -59,10 +59,7 @@ func (q *metricQueue) wait(ctx context.Context) error {
 
 type metricSend func(context.Context, uint64, []MetricSample) error
 
-func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSample, send metricSend) (dropped int, err error) {
-	if id == 0 {
-		return 0, nil
-	}
+func (q *metricQueue) bind(id uint64) (dropped int) {
 	if q.owner != id {
 		dropped = len(q.pending)
 		if dropped > 0 {
@@ -70,6 +67,27 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 		}
 		*q = metricQueue{owner: id}
 	}
+
+	return dropped
+}
+
+// Retain pending and fresh observations during an outage or Retry-After.
+// Keep the complete uncertain packet before evicting any unsent samples.
+func (q *metricQueue) retain(all []MetricSample) int {
+	excess := max(0, len(all)-maxPendingSamples)
+	if excess > 0 {
+		metrics.MetricsPushDropped.WithLabelValues("capacity").Add(float64(excess))
+		all = append(all[:q.uncertain], all[q.uncertain+excess:]...)
+	}
+	q.pending = append([]MetricSample(nil), all...)
+	return excess
+}
+
+func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSample, send metricSend) (dropped int, err error) {
+	if id == 0 {
+		return 0, nil
+	}
+	dropped = q.bind(id)
 	defer func() { metrics.MetricsPushPending.Set(float64(len(q.pending))) }()
 	if err = q.wait(ctx); err != nil {
 		return dropped, err
@@ -112,13 +130,8 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 					retried = true
 					continue
 				}
-				dropped += excess
-				metrics.MetricsPushDropped.WithLabelValues("capacity").Add(float64(excess))
-				// Drop the oldest unsent samples and preserve the complete
-				// ambiguous request. Keep the total at or below the cap.
-				all = append(all[:q.uncertain], all[q.uncertain+excess:]...)
 			}
-			q.pending = append([]MetricSample(nil), all...)
+			dropped += q.retain(all)
 			return dropped, err
 		}
 		metrics.MetricsPushTotal.WithLabelValues("success").Inc()

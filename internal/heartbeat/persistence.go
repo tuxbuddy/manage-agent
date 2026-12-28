@@ -9,7 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// 本地持久化三套机制的统一观测口径（manage-agent#42）。
+// 本地持久化四套机制的统一观测口径（manage-agent#42）。
 //
 // ReportSpool / PendingQueue / telemetrySpool 此前各自为政：容量口径不同、
 // 溢出静默、控制面看不到「丢了 N 条」。本文件是它们的共同观测出口：
@@ -29,7 +29,12 @@ import (
 // MechanismStats 是一套持久化机制在某一时刻的容量与丢弃快照。
 // JSON 字段即心跳 persistence_stats 块的线上形态，控制面按此查询。
 type MechanismStats struct {
-	// Mechanism 机制名（有界枚举）：report_spool | pending_queue | telemetry_spool。
+	// 仅 host_metrics 提供下列字段。条数按样本计，时间为 Unix 秒。
+	Storage       string `json:"storage,omitempty"`
+	OldestAt      int64  `json:"oldest_at,omitempty"`
+	LastAckAt     int64  `json:"last_ack_at,omitempty"`
+	ReplayedTotal int64  `json:"replayed_total,omitempty"`
+	// Mechanism 机制名（有界枚举）：report_spool | pending_queue | telemetry_spool | host_metrics。
 	Mechanism string `json:"mechanism"`
 	// LimitEntries / LimitBytes 是显式上限；0 表示该维度不限
 	// （如 PendingQueue 不限字节、telemetrySpool 缺省不限条数）。
@@ -63,6 +68,8 @@ const (
 	MechanismPendingQueue = "pending_queue"
 	// MechanismTelemetrySpool 是插件遥测磁盘 spool（httpreport.telemetrySpool）。
 	MechanismTelemetrySpool = "telemetry_spool"
+	// MechanismHostMetrics 是 HTTP 主机指标的上报队列。
+	MechanismHostMetrics = "host_metrics"
 
 	// DefaultWatermarkPercent 是水位阈值缺省值（用量达上限的 80% 即告警）。
 	// 配置 persistence.watermark_percent 可覆盖；越界值按本缺省处理。
@@ -182,7 +189,7 @@ func NormalizeWatermarkPercent(pct int) int {
 }
 
 // WatermarkHit 判断用量是否达到水位阈值。limit<=0（该维度不限）恒 false。
-// 三个机制共用同一判定，保证心跳 flag 与 /metrics gauge 口径一致。
+// 各机制共用同一判定，保证心跳 flag 与 /metrics gauge 口径一致。
 func WatermarkHit(used, limit int64, percent int) bool {
 	if limit <= 0 {
 		return false

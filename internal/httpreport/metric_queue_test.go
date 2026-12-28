@@ -285,6 +285,15 @@ func TestUploadMetricsRequiresCompleteAcknowledgement(t *testing.T) {
 	}{
 		{"", false}, {`{}`, false}, {`{"code":0,"data":null}`, false}, {`{"code":0,"data":{}}`, false},
 		{`{"code":0,"data":{"accepted":1}}`, false}, {`{"code":0,"data":{"accepted":3}}`, false},
+		{`{"data":{"accepted":2}}`, false},
+		{`{"code":null,"data":{"accepted":2}}`, false},
+		{`{"code":0,"data":{"accepted":2,"inserted":null,"deduplicated":null}}`, false},
+		{`{"code":0,"data":{"accepted":2,"replay_protected":true}}`, false},
+		{`{"code":0,"data":{"accepted":2,"inserted":1}}`, false},
+		{`{"code":0,"data":{"accepted":2,"deduplicated":1}}`, false},
+		{`{"code":0,"data":{"accepted":2,"inserted":1,"deduplicated":0}}`, false},
+		{`{"code":0,"data":{"accepted":2,"inserted":3,"deduplicated":-1}}`, false},
+		{`{"code":0,"data":{"accepted":2,"inserted":1,"deduplicated":1}}`, true},
 		{`{"code":0,"data":{"accepted":2}}`, true},
 		{`{"code":0,"data":{"accepted":2,"inserted":0,"deduplicated":2}}`, true},
 	} {
@@ -301,6 +310,13 @@ func TestUploadMetricsRequiresCompleteAcknowledgement(t *testing.T) {
 			n, err := q.submit(t.Context(), 2, queueSamples(0, 2), c.UploadMetrics)
 			if n != 0 || (err == nil) != tc.ok || (len(q.pending) == 0) != tc.ok {
 				t.Fatal(err, len(q.pending))
+			}
+			disk := openHostTest(t, t.TempDir(), config.HostMetricsConfig{})
+			n, err = hostCycle(t, disk, 2, queueSamples(0, 2), c.UploadMetrics)
+			depth, e := disk.store.depth(2)
+			if e != nil || n != 0 || (err == nil) != tc.ok || depth.count != disk.snapshot().UsedEntries ||
+				(tc.ok && depth.count != 0) || (!tc.ok && depth.count != 2) {
+				t.Fatal(err, e, depth, disk.snapshot())
 			}
 		})
 	}

@@ -174,12 +174,17 @@ type MetricSample struct {
 	TS     int64             `json:"ts"`
 }
 
+type metricReceipt struct {
+	Accepted     *int            `json:"accepted"`
+	Inserted     json.RawMessage `json:"inserted"`
+	Deduplicated json.RawMessage `json:"deduplicated"`
+	Protected    json.RawMessage `json:"replay_protected"`
+}
+
 // UploadMetrics 上报指标批次。
 func (c *Client) UploadMetrics(ctx context.Context, agentID uint64, samples []MetricSample) error {
 	path := fmt.Sprintf("/api/v1/agents/%d/metrics", agentID)
-	var ack struct {
-		Accepted *int `json:"accepted"`
-	}
+	var ack metricReceipt
 	if err := c.call(ctx, http.MethodPost, path, map[string]any{"samples": samples}, nil, &ack); err != nil {
 		return err
 	}
@@ -190,6 +195,16 @@ func (c *Client) UploadMetrics(ctx context.Context, agentID uint64, samples []Me
 	}
 	if *ack.Accepted != len(samples) {
 		return fmt.Errorf("unexpected metrics acknowledgement: accepted %d, sent %d", *ack.Accepted, len(samples))
+	}
+	// Older services only returned accepted. Newer services must account for
+	// the entire batch in the two non-negative receipt fields.
+	if ack.Inserted != nil || ack.Deduplicated != nil || ack.Protected != nil {
+		var inserted, deduplicated *int
+		if json.Unmarshal(ack.Inserted, &inserted) != nil || json.Unmarshal(ack.Deduplicated, &deduplicated) != nil ||
+			inserted == nil || deduplicated == nil || *inserted < 0 || *inserted > len(samples) ||
+			*deduplicated != len(samples)-*inserted {
+			return fmt.Errorf("inconsistent metrics receipt for %d samples", len(samples))
+		}
 	}
 	return nil
 }
@@ -272,7 +287,7 @@ func (c *Client) UploadArtifact(ctx context.Context, agentID uint64, name, filen
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("upload artifact: unexpected response: %s", truncate(string(raw), 200))
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.statusCode() != 0 {
 		return nil, fmt.Errorf("upload artifact: %s", env.Message)
 	}
 	var payload struct {

@@ -472,7 +472,15 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		log.Info("diagnosis task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {
-		go runMetricsLoop(runCtx, client, ids.id, cfg, log)
+		var persistence config.PersistenceConfig
+		if appCfg != nil {
+			persistence = appCfg.Persistence
+		}
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			runMetricsLoop(runCtx, client, ids.id, cfg, log, dataDir, identity.AgentUUID, persistence)
+		}()
 		log.Info("metrics collection enabled", "interval_sec", cfg.MetricsIntervalSec)
 	}
 	// 进程级 Top-K 快照（Epic#12 §1）：独立周期、独立开关，复用 metrics

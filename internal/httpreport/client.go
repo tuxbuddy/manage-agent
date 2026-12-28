@@ -509,8 +509,17 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 	return nil
 }
 
+// Some non-metric endpoints accept an empty successful response. Preserve
+// their old behavior while requiring an explicit zero on metric receipts.
+func (e envelope) statusCode() int {
+	if e.Code != nil {
+		return *e.Code
+	}
+	return 0
+}
+
 type envelope struct {
-	Code    int             `json:"code"`
+	Code    *int            `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
 }
@@ -590,13 +599,16 @@ func (c *Client) callWithClient(cl *http.Client, ctx context.Context, method, pa
 				truncate(string(raw), 200))
 		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.statusCode() != 0 {
 		message := env.Message
 		if message == "" {
 			message = resp.Status
 		}
-		return &httpStatusError{status: resp.StatusCode, metricRetryAt: metricRetryAt(resp, env.Code),
+		return &httpStatusError{status: resp.StatusCode, metricRetryAt: metricRetryAt(resp, env.statusCode()),
 			err: fmt.Errorf("%s %s: %s", method, path, message)}
+	}
+	if _, strict := out.(*metricReceipt); strict && env.Code == nil {
+		return fmt.Errorf("missing metrics response code: %w", io.ErrUnexpectedEOF)
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {

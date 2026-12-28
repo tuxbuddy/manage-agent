@@ -15,6 +15,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -144,15 +145,25 @@ func deliverOpsReport(ctx context.Context, ob *outbox.Store, client *Client,
 const maxPendingSamples = 10000
 
 func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, log logx.Logger,
+	cfg config.ControlPlaneConfig, log logx.Logger, dataDir, machineID string, persistence config.PersistenceConfig,
 ) {
 	interval := time.Duration(cfg.MetricsIntervalSec) * time.Second
 	if interval < 10*time.Second {
 		interval = 60 * time.Second
 	}
 	collector := &metricsCollector{hostRoot: ValidMetricsHostRoot(cfg.MetricsHostRoot, log)}
-	// 上传结果未知时，下个周期先原样重传该批次，再发送其余积压与新采样。
-	var queue metricQueue
+	interval = jitterInterval(interval)
+	queue, err := newHostMetrics(dataDir, client.baseURL, machineID, persistence)
+	if err != nil {
+		log.Warn("host metric queue unavailable, using memory until restart", logx.ErrKey, err)
+	}
+	defer queue.close()
+	if err := queue.restore(agentID()); err != nil {
+		log.Warn("cannot inspect persisted host metrics", logx.ErrKey, err)
+	}
+	high := false
+	heartbeat.RegisterStats(heartbeat.MechanismHostMetrics, queue.snapshot)
+	defer heartbeat.UnregisterStats(heartbeat.MechanismHostMetrics)
 	upload := func() {
 		id := agentID()
 		if id == 0 {
@@ -168,7 +179,12 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 				samples = append(samples, MetricSample{Metric: s.Name, Value: s.Value, TS: ts, Tags: tags})
 			}
 		}
-		dropped, err := queue.submit(ctx, id, samples, client.UploadMetrics)
+		dropped, err := queue.cycle(ctx, id, samples, agentID, client.UploadMetrics, time.Now().Add(interval))
+		st := queue.snapshot()
+		if !high && st.Watermark {
+			log.Warn("host metric queue reached high watermark", "samples", st.UsedEntries, "bytes", st.UsedBytes)
+		}
+		high = st.Watermark
 		if dropped > 0 && ctx.Err() == nil {
 			log.Warn("pending metric samples discarded", "count", dropped)
 		}
@@ -176,15 +192,14 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
 		}
 	}
-	upload()
-	ticker := time.NewTicker(jitterInterval(interval))
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
+		upload()
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			upload()
 		}
 	}
 }
