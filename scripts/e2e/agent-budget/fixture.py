@@ -162,6 +162,11 @@ class Gateway(BaseHTTPRequestHandler):
                 if not good:
                     seen.stats["upstream_errors"] += 1
                     seen.stats[f"status_{resp.status}"] += 1
+                    if resp.status == 429:
+                        ident = seen.frames.get(hashlib.sha256(body).digest()) if upload else None
+                        kind = (ident[0] if ident else "plugin") if upload else (
+                            "heartbeat" if self.path.endswith("/heartbeat") else "other")
+                        seen.stats[f"limited_{kind}"] += 1
                     if b"bad_observed_at" in data:
                         seen.stats["bad_observed_at"] += 1
                 elif upload:

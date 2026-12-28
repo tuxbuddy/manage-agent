@@ -326,10 +326,15 @@ expose: [{{name: echo, addr: "{self.bridge}:{self.echo.server_port}", allow_from
                 result["fixture"] = seen.summary()
                 after = self.histogram_counts()
                 result["ingest_delta"] = {k: v - baseline.get(k, 0) for k, v in after.items()}
-                print("control counts", result["ingest_delta"], flush=True)
+                outcomes = seen.snapshot()
+                print("control counts", result["ingest_delta"], outcomes, flush=True)
                 if self.quick:
-                    require(not seen.snapshot().get("upstream_errors"), "fixture rejected by candidate")
-                    require(result["ingest_delta"]["accepted"] == result["fixture"]["events"]["accepted"] > 0,
+                    # 429 is an observed outcome of replay under the stock agent rate limit.
+                    # Keep it in the failure totals. Reject any unrelated harness/ingestion error.
+                    require(outcomes.get("upstream_errors", 0) == outcomes.get("status_429", 0)
+                            and not outcomes.get("bad_observed_at"), "unexpected upstream response")
+                    accepted = result["fixture"]["events"]["accepted"]
+                    require(accepted > 0 and result["ingest_delta"] == dict(accepted=accepted, duplicate=0, stale=0),
                             "candidate did not ingest the fixture")
             else:
                 result["inner_disabled_log"] = "security_sensor.enabled=false" in docker("logs", cid)
