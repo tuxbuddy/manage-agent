@@ -1,0 +1,35 @@
+name: security-sensor
+# daemon 型常驻插件（照 ebpf-sensor 生命周期：agent 侧 SIGTERM 优雅 →
+# SIGKILL、退避 1s→60s、crashloop 熔断）。
+version: v1.0.0
+description: 运行时入侵检测（Falco tier A / auditd tier B / 显式降级 tier C），事件经 data_type=46 上送台账
+mode: daemon
+exec_path: /opt/manage-agent/plugins/security_sensor/security_sensor
+args:
+timeout: -1
+enable: false
+run_on_boot: true
+shutdown_grace_sec: 10
+# SDK 协议版本与能力声明（运行时检测非只读：进程级敏感，risk_level: high
+# 显式声明，接入面归 agent 审批口径——与诊断高危模板同源惯例）。
+sdk_version: 1
+capabilities:
+  name: linux.runtime.detect
+  version: v1
+  provider: manage-agent
+  risk_level: high
+  read_only: false
+  approval_required: false
+  requirements:
+    os: linux
+# 检测行为配置（security_sensor: 段，**enabled 默认 false** 双层门控内层）：
+# 开启后启动时 doctor 实测内核能力（BTF/auditd 组件/falco 二进制——实测不猜），
+# 按 auto 档位选择引擎（tier A falco / tier B auditd / tier C 显式降级+reason），
+# 事件以 security-event/v1 JSON Lines 走 stdout 契约通道（agent 管道
+# data_type=46 上送台账）。详见 README。
+security_sensor:
+  enabled: false
+  engine: auto
+  auditd_key: MANAGE_SENSOR
+  poll_interval_sec: 15
+  severity_floor: info
