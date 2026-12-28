@@ -25,7 +25,7 @@ def payload(tier, seq):
     # Same PluginData fields as the SDK. Only a synthetic scalar or histogram.
     if tier == "events":
         body = json.dumps(dict(schema="bpf-event/v1", kind="blockio.latency",
-                               observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                               observed_at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                unit="microseconds", resource_id=f"fixture-{seq}",
                                buckets=[dict(le=10, count=1), dict(le=50, count=2)],
                                labels=dict(comm="fixture"))).encode()
@@ -68,6 +68,7 @@ class RelayTraffic:
 
     def __init__(self):
         self.done = threading.Event()
+        self.period = .1
 
     @staticmethod
     def request(ip):
@@ -89,7 +90,7 @@ class RelayTraffic:
                     self.ok += 1
                 except (OSError, http.client.HTTPException, ValueError):
                     self.failed += 1
-            self.done.wait(max(.01, .1 - (time.monotonic() - started)))
+            self.done.wait(max(.01, self.period - (time.monotonic() - started)))
 
 
 ECHO = b"e" * 16384
@@ -160,6 +161,9 @@ class Gateway(BaseHTTPRequestHandler):
                     good = False
                 if not good:
                     seen.stats["upstream_errors"] += 1
+                    seen.stats[f"status_{resp.status}"] += 1
+                    if b"bad_observed_at" in data:
+                        seen.stats["bad_observed_at"] += 1
                 elif upload:
                     seen.stats["plugin_http_ok"] += 1
                     ident = seen.frames.get(hashlib.sha256(body).digest())

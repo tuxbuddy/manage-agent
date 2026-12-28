@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -222,7 +223,25 @@ class Lab:
                                  "/data:rw,size=384m,mode=1777", "-v", f"{binaries}/service:/app:ro",
                                  "-v", f"{binaries}/service.yaml:/etc/manage/config.yaml:ro"], ["/app"])
         self.api = Control(ip, password)
+        self.meter_token = env["METRICS_TOKEN"]
         self.echo = endpoint(stack, self.bridge, Echo)
+
+    def histogram_counts(self):
+        c = http.client.HTTPConnection(self.api.ip, 18080, timeout=10)
+        counts = dict(accepted=0, duplicate=0, stale=0)
+        try:
+            c.request("GET", "/metrics", headers={"Authorization": "Bearer " + self.meter_token})
+            response = c.getresponse()
+            require(response.status == 200, "no control-plane metrics")
+            for line in response.read().decode().splitlines():
+                if line.startswith("bpf_telemetry_items_total{") and 'type="histogram"' in line:
+                    match = re.search(r'result="([a-z_]+)"', line)
+                    require(match is not None, "no result label")
+                    key = match[1]
+                    counts[key] = counts.get(key, 0) + int(float(line.split()[-1]))
+        finally:
+            c.close()
+        return counts
 
     def container(self, stack, tag, opts, args):
         name = self.name + "-" + tag
@@ -284,10 +303,14 @@ expose: [{{name: echo, addr: "{self.bridge}:{self.echo.server_port}", allow_from
                 result["denials"] = [self.api.deny(project, aid, action) for action in ("enable", "stop")]
                 require(not one_pid(meter, "security_sensor"), "sensor started despite denial")
             elif n == 2:
+                traffic.period = .5
                 traffic.active = True
+                run("light")
+                traffic.period = .1
                 run("active")
                 require(traffic.ok > 0, "no relay traffic")
                 sock = root / "var/chan.sock"
+                baseline = self.histogram_counts()
                 seen.fail = True
                 run("outage", prime=lambda: send_batch(sock, 24, 0, seen))
                 run("pressure", prime=lambda: send_batch(sock, 680, 380, seen))
@@ -298,8 +321,18 @@ expose: [{{name: echo, addr: "{self.bridge}:{self.echo.server_port}", allow_from
                 wait("echo after restart", lambda: RelayTraffic.request(ip) or True, 40)
                 result["relay_restart"]["echo_sec"] = round(time.monotonic() - before, 3)
                 run("resumed", 8 if self.quick else 60)
+                traffic.active = False
+                run("cooldown")
                 result["fixture"] = seen.summary()
+                after = self.histogram_counts()
+                result["ingest_delta"] = {k: v - baseline.get(k, 0) for k, v in after.items()}
+                print("control counts", result["ingest_delta"], flush=True)
+                if self.quick:
+                    require(not seen.snapshot().get("upstream_errors"), "fixture rejected by candidate")
+                    require(result["ingest_delta"]["accepted"] == result["fixture"]["events"]["accepted"] > 0,
+                            "candidate did not ingest the fixture")
             else:
+                result["inner_disabled_log"] = "security_sensor.enabled=false" in docker("logs", cid)
                 result["sensor_crashes"] = [crash(cid, meter, "security_sensor", i == 4) for i in range(5)]
                 run("breaker", 5 if self.quick else 30)
             result.update(http=seen.snapshot(), ok=traffic.ok, failed=traffic.failed)
@@ -325,7 +358,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     build = args.build.resolve()
     meta = json.loads((build / "build.json").read_text())
-    meta.update(quick=args.quick, arch=os.uname().machine, kernel=os.uname().release,
+    meta.update(format_version=2, quick=args.quick, arch=os.uname().machine, kernel=os.uname().release,
                 cores=os.cpu_count(), ticks=os.sysconf("SC_CLK_TCK"), page_size=os.sysconf("SC_PAGE_SIZE"),
                 mem_kib=int(Path("/proc/meminfo").read_text().split()[1]),
                 docker=docker("version", "-f", "{{.Server.Version}}"), utc=time.strftime("%FT%TZ", time.gmtime()))
