@@ -202,7 +202,7 @@ func TestPluginReporterEventsSpooledAndReplayed(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
@@ -272,7 +272,7 @@ func TestPluginReporter_EventsNotStarvedByMetrics(t *testing.T) {
 			default:
 			}
 		}
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
@@ -315,7 +315,7 @@ func TestPluginReporterStatsDroppedCounters(t *testing.T) {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})

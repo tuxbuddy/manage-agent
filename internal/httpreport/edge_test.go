@@ -172,7 +172,7 @@ func TestReplay_RateLimitedPacing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
 		uploaded.Add(1)
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer srv.Close()
 
@@ -287,7 +287,7 @@ func TestEdgeOfflinePlan_EndToEnd(t *testing.T) {
 			return
 		}
 		planUploads.Add(1)
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer srv.Close()
 

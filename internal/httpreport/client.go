@@ -482,19 +482,29 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 		return err
 	}
 	c.recordReach(true)
-	var env envelope
-	if len(resp.Body) > 0 {
-		if err := json.Unmarshal(resp.Body, &env); err != nil {
-			return fmt.Errorf("upload plugin data: unexpected response (HTTP %d): %s",
-				resp.StatusCode, truncate(string(resp.Body), 200))
-		}
+	// A gateway may finish a request with an empty or unrelated 2xx.
+	// Only the service's explicit receipt settles a queued event. A zero
+	// count is legitimate when the original response was lost after commit.
+	var ack struct {
+		Code    *int   `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			OK   bool `json:"ok"`
+			Rows *int `json:"rows"`
+		} `json:"data"`
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || env.Code != 0 {
-		message := env.Message
+	if err := json.Unmarshal(resp.Body, &ack); err != nil || ack.Code == nil {
+		return fmt.Errorf("upload plugin data: missing receipt (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || *ack.Code != 0 {
+		message := ack.Message
 		if message == "" {
 			message = fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		return fmt.Errorf("upload plugin data: %s", message)
+	}
+	if !ack.Data.OK || ack.Data.Rows == nil || *ack.Data.Rows < 0 {
+		return errors.New("upload plugin data: incomplete receipt")
 	}
 	return nil
 }

@@ -113,6 +113,12 @@ metrics_push / topk_push / artifact_download / artifact_upload / other`（新增
 `tier ∈ {metrics, events, artifacts}`；`reason ∈ {queue_overflow, upload_failed,
 spool_write_failed}`。bpf 直方图(41)/内核事件(42) 归 events 级。
 
+**如何判断插件补传已完成**
+
+`POST /api/v1/agents/{id}/plugin-data` 只有在 HTTP 成功、业务码为 0、`data.ok` 为真且 `data.rows` 是非负整数时才算收到确认。提交成功后若响应丢失，重试命中去重，`rows=0` 也是有效确认。空的 200、网关页面和不完整的回执会触发失败处理。替换网关时需原样转发后端响应体。
+
+排查时对照 `telemetry_replayed_total` 和 `telemetry_spool_items`。启用落盘的事件和附件在补传未确认时保留文件，下次继续尝试。目录不可写、队列超限或超过保留期仍可能丢失，需同时查看降级与淘汰计数。内存批次和其他上报接口各自有独立的确认机制。
+
 ### 本地持久化容量（issue #42）
 
 三套机制（任务结果磁盘 spool / 未确认小报文内存 LRU / 插件遥测磁盘 spool）
