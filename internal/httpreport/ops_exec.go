@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1022,35 +1024,204 @@ func executeProgram(ctx context.Context, workDir, name string, args []string, en
 	}
 }
 
+const (
+	// rawArtifactMaxBytes bounds control-plane directed task artifacts. The
+	// largest expected item is an agent upgrade binary, far below this cap.
+	rawArtifactMaxBytes int64 = 512 << 20
+	// rawArtifactDownloadTimeout is the total wall-clock limit for one raw URL
+	// download. Caller task contexts normally impose a stricter deadline.
+	rawArtifactDownloadTimeout = 15 * time.Minute
+)
+
+var errArtifactTooLarge = errors.New("artifact exceeds maximum download size")
+
+// rawArtifactHTTPClient reuses one guarded transport across raw URL
+// downloads. Metadata addresses are rejected at URL validation, redirect
+// validation, and dial time so DNS changes cannot bypass the host check.
+var rawArtifactHTTPClient = newRawArtifactHTTPClient()
+
+func newRawArtifactHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialer.Control = func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return fmt.Errorf("validate artifact dial target: %w", err)
+		}
+		if zone := strings.IndexByte(host, '%'); zone >= 0 {
+			host = host[:zone]
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return fmt.Errorf("artifact download refused unresolved dial address %q", address)
+		}
+		if forbiddenMetadataIP(ip) {
+			return fmt.Errorf("artifact download refused metadata address %s", ip)
+		}
+		return nil
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   rawArtifactDownloadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("artifact download stopped after 10 redirects")
+			}
+			_, err := validateRawArtifactURL(req.URL.String())
+			return err
+		},
+	}
+}
+
 func downloadTaskArtifact(ctx context.Context, client *Client, agentID, artifactID uint64,
 	rawURL, target string,
 ) error {
-	file, err := os.Create(target)
-	if err != nil {
-		return err
+	return downloadTaskArtifactWithLimit(ctx, client, agentID, artifactID, rawURL, target, rawArtifactMaxBytes)
+}
+
+func downloadTaskArtifactWithLimit(ctx context.Context, client *Client, agentID, artifactID uint64,
+	rawURL, target string, maxBytes int64,
+) error {
+	if maxBytes <= 0 {
+		return fmt.Errorf("invalid artifact size limit: %d", maxBytes)
 	}
-	defer file.Close()
+
+	var rawReq *http.Request
 	if artifactID > 0 {
-		return client.DownloadArtifact(ctx, agentID, artifactID, file)
+		if client == nil {
+			return errors.New("artifact download requires a control-plane client")
+		}
+	} else {
+		validatedURL, err := validateRawArtifactURL(rawURL)
+		if err != nil {
+			return err
+		}
+		rawReq, err = http.NewRequestWithContext(ctx, http.MethodGet, validatedURL.String(), nil)
+		if err != nil {
+			return fmt.Errorf("build artifact request: %w", err)
+		}
 	}
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return errors.New("artifact_id or url is required")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = file.Close()
+			_ = os.Remove(target)
+		}
+	}()
+
+	writer := &artifactLimitWriter{writer: file, remaining: maxBytes, limit: maxBytes}
+	if artifactID > 0 {
+		err = client.DownloadArtifact(ctx, agentID, artifactID, writer)
+	} else {
+		var resp *http.Response
+		resp, err = rawArtifactHTTPClient.Do(rawReq)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				err = fmt.Errorf("download: HTTP %d", resp.StatusCode)
+			} else if resp.ContentLength > maxBytes {
+				err = fmt.Errorf("%w of %d bytes (content-length %d)", errArtifactTooLarge, maxBytes, resp.ContentLength)
+			} else {
+				_, err = io.Copy(writer, resp.Body)
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("download: HTTP %d", resp.StatusCode)
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close artifact file: %w", err)
 	}
-	_, err = io.Copy(file, resp.Body)
-	return err
+	succeeded = true
+	return nil
+}
+
+type artifactLimitWriter struct {
+	writer    io.Writer
+	remaining int64
+	limit     int64
+}
+
+func (w *artifactLimitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, fmt.Errorf("%w of %d bytes", errArtifactTooLarge, w.limit)
+	}
+	n, err := w.writer.Write(p)
+	w.remaining -= int64(n)
+	return n, err
+}
+
+func validateRawArtifactURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("artifact_id or url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid artifact URL: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("artifact URL scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("artifact URL host is required")
+	}
+	if u.User != nil {
+		return nil, errors.New("artifact URL must not contain userinfo")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if forbiddenMetadataHostname(host) {
+		return nil, fmt.Errorf("artifact URL refused metadata host %q", u.Hostname())
+	}
+	ipHost := host
+	if zone := strings.IndexByte(ipHost, '%'); zone >= 0 {
+		ipHost = ipHost[:zone]
+	}
+	if ip := net.ParseIP(ipHost); ip != nil && forbiddenMetadataIP(ip) {
+		return nil, fmt.Errorf("artifact URL refused metadata address %s", ip)
+	}
+	return u, nil
+}
+
+func forbiddenMetadataHostname(host string) bool {
+	switch host {
+	case "metadata.google.internal", "metadata.goog", "instance-data.ec2.internal":
+		return true
+	default:
+		return false
+	}
+}
+
+func forbiddenMetadataIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Alibaba Cloud and Azure host metadata services on these addresses;
+		// link-local 169.254.0.0/16 is covered above.
+		return v4.Equal(net.IPv4(100, 100, 100, 200)) || v4.Equal(net.IPv4(168, 63, 129, 16))
+	}
+	// AWS IMDS over IPv6.
+	return ip.Equal(net.ParseIP("fd00:ec2::254"))
 }
 
 func verifySHA256(path, expected string) error {
