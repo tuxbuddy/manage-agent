@@ -175,12 +175,17 @@ other`（未知状态折叠 `other`，基数不外溢）。
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
-| `metrics_push_total` | counter | `result` | 主机+自样本上报控制面的结果 |
-| `metrics_push_pending` | gauge | – | 上传失败暂存、待下轮合并重传的样本数 |
+| `metrics_push_total` | counter | `result` | 主机和自身指标每次 HTTP 上报的结果。一次补传可分多批 |
+| `metrics_push_pending` | gauge | – | 上传失败后仍在内存中排队的样本数 |
+| `metrics_push_dropped_samples_total` | counter | `reason` | 从待发队列移除的样本数。`capacity` 表示容量不足，`agent_changed` 表示节点注册身份变更 |
 | `inventory_uploads_total` | counter | `result` | 清单上报尝试 |
 | `inventory_collection_duration_seconds` | histogram | – | 单轮采集+上报耗时（含 rpm -qa） |
 | `inventory_last_success_timestamp_seconds` | gauge | – | 最近成功时间（告警用） |
 | `process_top_k_push_total` | counter | `result` | 进程级 Top-K 快照上报控制面的结果（按快照粒度，缺省关闭时恒 0） |
+
+主机指标待发队列只保存在内存中，最多 10,000 条，进程退出后不会继续补传。恢复连接时每批最多 1,000 条，先尝试发送积压数据，首次失败即停止本轮发送。上报结果不明确时保留该批的完整内容和顺序，下轮先原样重试。持续失败超过上限后，优先移除这批以外最早的待发样本。注册 ID 变化时不会把旧样本发给新节点。
+
+仅当 HTTP 503 同时带业务码 `1007`、`X-Manage-Ingest: refused` 和 1 到 60 秒的整数 `Retry-After` 时，下一次主机上报至少等待指定时长。服务端此前若已成功提交，只有支持回执核对、收到完整主机采集批次且命中保存期限内的摘要，才会避免重复写入。核对丢弃计数时也要检查服务端实收时间范围。此处不涵盖插件、进程排行或离线计划。
 
 ### 自助升级
 

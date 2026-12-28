@@ -140,7 +140,7 @@ func deliverOpsReport(ctx context.Context, ob *outbox.Store, client *Client,
 	}
 }
 
-// maxPendingSamples 限制失败重传的样本积压，控制面长时间不可用时丢最旧。
+// maxPendingSamples 限制失败重传的样本积压，控制面长时间不可用时保留整批结果未知的请求，优先丢弃最旧的待发样本。
 const maxPendingSamples = 10000
 
 func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
@@ -151,8 +151,8 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 		interval = 60 * time.Second
 	}
 	collector := &metricsCollector{hostRoot: ValidMetricsHostRoot(cfg.MetricsHostRoot, log)}
-	// 上传失败时保留本批次，下个周期与新采样合并重传；此前单次失败整批静默丢失。
-	var pending []MetricSample
+	// 上传结果未知时，下个周期先原样重传该批次，再发送其余积压与新采样。
+	var queue metricQueue
 	upload := func() {
 		id := agentID()
 		if id == 0 {
@@ -168,26 +168,13 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 				samples = append(samples, MetricSample{Metric: s.Name, Value: s.Value, TS: ts, Tags: tags})
 			}
 		}
-		if len(pending) > 0 {
-			samples = append(pending, samples...)
-			pending = nil
+		dropped, err := queue.submit(ctx, id, samples, client.UploadMetrics)
+		if dropped > 0 && ctx.Err() == nil {
+			log.Warn("pending metric samples discarded", "count", dropped)
 		}
-		if len(samples) == 0 {
-			return
+		if err != nil && ctx.Err() == nil {
+			log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
 		}
-		if len(samples) > maxPendingSamples {
-			samples = samples[len(samples)-maxPendingSamples:]
-		}
-		if err := client.UploadMetrics(ctx, id, samples); err != nil {
-			if ctx.Err() == nil {
-				log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
-			}
-			metrics.MetricsPushTotal.WithLabelValues("error").Inc()
-			pending = append([]MetricSample(nil), samples...)
-		} else {
-			metrics.MetricsPushTotal.WithLabelValues("success").Inc()
-		}
-		metrics.MetricsPushPending.Set(float64(len(pending)))
 	}
 	upload()
 	ticker := time.NewTicker(jitterInterval(interval))
