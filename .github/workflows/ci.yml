@@ -8,6 +8,41 @@ permissions:
   contents: read
 
 jobs:
+  # One-off isolated #127 measurement. Removed before merging.
+  budget:
+    if: github.event_name == 'pull_request' && github.head_ref == 'test/b02-relay' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 85
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build fixed A06 inputs
+        run: |
+          python3 -m pip install --no-deps --target "$RUNNER_TEMP/compiler" ziglang==0.14.1
+          export CC="$RUNNER_TEMP/zig-cc"
+          printf '%s\n' '#!/bin/sh' 'exec "$RUNNER_TEMP/compiler/ziglang/zig" cc -target aarch64-linux-musl "$@"' > "$CC"
+          chmod +x "$CC"
+          python3 scripts/e2e/agent-budget/build.py "$RUNNER_TEMP/lab"
+      - name: Short check
+        run: python3 scripts/e2e/agent-budget/lab.py "$RUNNER_TEMP/lab" "$RUNNER_TEMP/quick" --quick
+      - name: Steady phases
+        run: python3 scripts/e2e/agent-budget/lab.py "$RUNNER_TEMP/lab" "$RUNNER_TEMP/proof"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: proof-agent
+          path: ${{ runner.temp }}/proof
+          retention-days: 2
+          if-no-files-found: warn
+
   # oekit/oagentkit 版本漂移门禁（TuxBuddy#45，模板同 manage-service#27）：
   # go.mod 与 scripts/oekit-version-matrix.txt 钉版矩阵不一致（或 toolchain
   # 行漂移）即红。升级 oekit 同 PR 改矩阵。
