@@ -177,7 +177,21 @@ type MetricSample struct {
 // UploadMetrics 上报指标批次。
 func (c *Client) UploadMetrics(ctx context.Context, agentID uint64, samples []MetricSample) error {
 	path := fmt.Sprintf("/api/v1/agents/%d/metrics", agentID)
-	return c.call(ctx, http.MethodPost, path, map[string]any{"samples": samples}, nil, nil)
+	var ack struct {
+		Accepted *int `json:"accepted"`
+	}
+	if err := c.call(ctx, http.MethodPost, path, map[string]any{"samples": samples}, nil, &ack); err != nil {
+		return err
+	}
+	// A proxy can terminate with a 2xx and no service envelope. Only
+	// acknowledge a whole packet, including any prior receipt matches.
+	if ack.Accepted == nil {
+		return fmt.Errorf("missing metrics acknowledgement: %w", io.ErrUnexpectedEOF)
+	}
+	if *ack.Accepted != len(samples) {
+		return fmt.Errorf("unexpected metrics acknowledgement: accepted %d, sent %d", *ack.Accepted, len(samples))
+	}
+	return nil
 }
 
 // DownloadArtifact 下载控制面物料到本地文件。

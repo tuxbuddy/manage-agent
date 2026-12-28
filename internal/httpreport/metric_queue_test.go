@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -213,5 +214,94 @@ func TestMetricQueueExplicitRefusalKeepsNewest(t *testing.T) {
 	n, err := q.submit(t.Context(), 7, queueSamples(0, maxPendingSamples+21), refused)
 	if n != 21 || err == nil || q.uncertain != 0 || !reflect.DeepEqual(q.pending, queueSamples(21, maxPendingSamples)) {
 		t.Fatal("unexpected eviction for uncommitted receipt")
+	}
+}
+
+// The request may already be in the database when the connection closes.
+// Repeating it once on overflow must either preserve all samples or stop
+// at the existing capacity with the unresolved request intact.
+func TestMetricQueueOverflowInterruptedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail int
+		end  error
+	}{
+		{"first", 1, io.EOF}, {"repeated", 2, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := metricQueue{owner: 5, pending: queueSamples(0, maxPendingSamples)}
+			started := time.Now()
+			var first, received []MetricSample
+			calls := 0
+			n, err := q.submit(t.Context(), 5, queueSamples(maxPendingSamples, 21), func(_ context.Context, _ uint64, s []MetricSample) error {
+				calls++
+				if calls == 1 {
+					first = append(first, s...)
+				}
+				if calls == 2 && (!reflect.DeepEqual(first, s) || time.Since(started) < time.Second) {
+					t.Fatal("changed or immediate retry")
+				}
+				if calls <= tc.fail {
+					return fmt.Errorf("post: %w", tc.end)
+				}
+				received = append(received, s...)
+				return nil
+			})
+			if tc.fail == 1 {
+				if n != 0 || err != nil || len(q.pending) != 0 || !reflect.DeepEqual(received, queueSamples(0, maxPendingSamples+21)) {
+					t.Fatal("avoidable drop on interrupted response")
+				}
+			} else if calls != 2 || n != 21 || !errors.Is(err, tc.end) || len(q.pending) != maxPendingSamples || !reflect.DeepEqual(first, q.pending[:len(first)]) {
+				t.Fatal("unbounded retry or split packet", calls, n, err)
+			}
+		})
+	}
+}
+
+func TestMetricQueueInterruptedReplyBelowLimitAndCancel(t *testing.T) {
+	q := metricQueue{}
+	calls := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	send := func(context.Context, uint64, []MetricSample) error {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return io.EOF
+	}
+	if n, err := q.submit(ctx, 2, queueSamples(0, 21), send); n != 0 || !errors.Is(err, io.EOF) || calls != 1 || len(q.pending) != 21 {
+		t.Fatal("unexpected extra attempt below capacity")
+	}
+	if n, err := q.submit(ctx, 2, queueSamples(21, maxPendingSamples), send); n != 21 || !errors.Is(err, io.EOF) || calls != 2 || len(q.pending) != maxPendingSamples {
+		t.Fatal("unexpected attempt after cancellation")
+	}
+}
+
+func TestUploadMetricsRequiresCompleteAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{"", false}, {`{}`, false}, {`{"code":0,"data":null}`, false}, {`{"code":0,"data":{}}`, false},
+		{`{"code":0,"data":{"accepted":1}}`, false}, {`{"code":0,"data":{"accepted":3}}`, false},
+		{`{"code":0,"data":{"accepted":2}}`, true},
+		{`{"code":0,"data":{"accepted":2,"inserted":0,"deduplicated":2}}`, true},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c, err := NewClient(config.ControlPlaneConfig{BaseURL: srv.URL, AgentToken: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := metricQueue{}
+			n, err := q.submit(t.Context(), 2, queueSamples(0, 2), c.UploadMetrics)
+			if n != 0 || (err == nil) != tc.ok || (len(q.pending) == 0) != tc.ok {
+				t.Fatal(err, len(q.pending))
+			}
+		})
 	}
 }

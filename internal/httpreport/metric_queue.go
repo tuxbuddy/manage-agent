@@ -3,6 +3,7 @@ package httpreport
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -75,7 +76,8 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 	}
 	q.retryAt = time.Time{}
 	// Give the entire retained backlog a chance to drain before evicting
-	// anything. Never send a second packet after a failed attempt.
+	// anything. A failed packet always blocks later packets.
+	retried := false
 	all := append(q.pending, fresh...)
 	for len(all) > 0 {
 		n := len(all)
@@ -100,6 +102,16 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 				q.uncertain = n
 			}
 			if excess := len(all) - maxPendingSamples; excess > 0 {
+				// Only when we would otherwise have to discard samples and
+				// the response ended early, make one bounded, jittered
+				// attempt to settle exactly this packet before eviction.
+				// No extra attempt on backpressure, authorization, or other
+				// status errors. Never busy-loop on a persistent outage.
+				if !retried && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) &&
+					sleepAfter(ctx, jitterInterval(2*time.Second)) {
+					retried = true
+					continue
+				}
 				dropped += excess
 				metrics.MetricsPushDropped.WithLabelValues("capacity").Add(float64(excess))
 				// Drop the oldest unsent samples and preserve the complete
