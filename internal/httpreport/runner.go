@@ -512,8 +512,11 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	// 心跳之后。
 	hbCtx, hbCancel := context.WithCancel(runCtx)
 	defer hbCancel()
-	heartbeat := func() {
-		if err := client.Heartbeat(hbCtx, ids.id(), version); err != nil {
+	heartbeat := func(next time.Time) {
+		err := sendHeartbeat(hbCtx, next, ids.id, func(ctx context.Context, id uint64) error {
+			return client.Heartbeat(ctx, id, version)
+		})
+		if err != nil {
 			if hbCtx.Err() != nil {
 				return // 停机中：不再刷日志、不再触发重注册
 			}
@@ -524,15 +527,16 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		}
 	}
 	go func() {
-		heartbeat()
-		ticker := time.NewTicker(jitterInterval(interval))
+		period := jitterInterval(interval)
+		heartbeat(time.Now().Add(period))
+		ticker := time.NewTicker(period)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-hbCtx.Done():
 				return
-			case <-ticker.C:
-				heartbeat()
+			case scheduled := <-ticker.C:
+				heartbeat(scheduled.Add(period))
 			}
 		}
 	}()

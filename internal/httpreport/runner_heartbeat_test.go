@@ -84,3 +84,66 @@ func TestRun_QuitNotBlockedByStuckHeartbeat(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A heartbeat rejected before dispatch must not wait an entire 60s reporting
+// period. A second refusal must not turn into a fast retry loop.
+func TestRun_HeartbeatRefusalRecovery(t *testing.T) {
+	dir := t.TempDir()
+	if err := saveState(filepath.Join(dir, "http-agent-state.json"), State{AgentID: 21, AgentToken: "tok"}); err != nil {
+		t.Fatal(err)
+	}
+	arrivals := make(chan time.Time, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			select {
+			case arrivals <- time.Now():
+			default:
+			}
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("X-Manage-Heartbeat", "refused")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":1007,"message":"temporarily busy"}`))
+		case strings.Contains(r.URL.Path, "/repository-configs"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := config.ControlPlaneConfig{BaseURL: srv.URL, PluginSocket: filepath.Join(dir, "chan.sock"), HeartbeatIntervalSec: 60}
+	quit := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- Run(quit, cfg, &config.Config{}, dir, "test", logx.Nop(), nil, nil) }()
+	defer func() {
+		close(quit)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("heartbeat did not stop")
+		}
+	}()
+	arrival := func(why string) time.Time {
+		t.Helper()
+		select {
+		case when := <-arrivals:
+			return when
+		case <-time.After(5 * time.Second):
+			t.Fatal(why)
+		}
+		return time.Time{}
+	}
+	first := arrival("first heartbeat not sent")
+	second := arrival("explicit refusal did not trigger a fresh heartbeat")
+	if second.Sub(first) < time.Second {
+		t.Fatal("sent before Retry-After")
+	}
+	select {
+	case <-arrivals:
+		t.Fatal("second refusal triggered another immediate attempt")
+	case <-time.After(2 * time.Second):
+	}
+}

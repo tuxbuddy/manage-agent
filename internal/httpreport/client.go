@@ -528,9 +528,10 @@ type envelope struct {
 // 细分处理（#115：终端通道按 429 做指数退避）。错误文本与历史格式一致，
 // isAuthError 等按字符串匹配的调用方不受影响。
 type httpStatusError struct {
-	metricRetryAt time.Time
-	status        int
-	err           error
+	metricRetryAt  time.Time
+	heartbeatRetry time.Duration
+	status         int
+	err            error
 }
 
 func (e *httpStatusError) Error() string { return e.err.Error() }
@@ -605,7 +606,8 @@ func (c *Client) callWithClient(cl *http.Client, ctx context.Context, method, pa
 			message = resp.Status
 		}
 		return &httpStatusError{status: resp.StatusCode, metricRetryAt: metricRetryAt(resp, env.statusCode()),
-			err: fmt.Errorf("%s %s: %s", method, path, message)}
+			heartbeatRetry: heartbeatRetryAfter(resp, env.statusCode()),
+			err:            fmt.Errorf("%s %s: %s", method, path, message)}
 	}
 	if _, strict := out.(*metricReceipt); strict && env.Code == nil {
 		return fmt.Errorf("missing metrics response code: %w", io.ErrUnexpectedEOF)
