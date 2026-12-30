@@ -69,7 +69,7 @@ func TestPluginReporterSkipsUnregisteredAgent(t *testing.T) {
 	var called atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called.Store(true)
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})
@@ -93,7 +93,7 @@ func TestPluginReporterDropsOldestOnOverflow(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release // 第一条上传挂起，阻塞上传循环，让队列填满
 		uploads.Add(1)
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})

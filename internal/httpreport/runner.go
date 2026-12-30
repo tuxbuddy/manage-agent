@@ -472,7 +472,15 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		log.Info("diagnosis task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 	}
 	if cfg.EnableMetrics {
-		go runMetricsLoop(runCtx, client, ids.id, cfg, log)
+		var persistence config.PersistenceConfig
+		if appCfg != nil {
+			persistence = appCfg.Persistence
+		}
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			runMetricsLoop(runCtx, client, ids.id, cfg, log, dataDir, identity.AgentUUID, persistence)
+		}()
 		log.Info("metrics collection enabled", "interval_sec", cfg.MetricsIntervalSec)
 	}
 	// 进程级 Top-K 快照（Epic#12 §1）：独立周期、独立开关，复用 metrics
@@ -504,8 +512,11 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 	// 心跳之后。
 	hbCtx, hbCancel := context.WithCancel(runCtx)
 	defer hbCancel()
-	heartbeat := func() {
-		if err := client.Heartbeat(hbCtx, ids.id(), version); err != nil {
+	heartbeat := func(next time.Time) {
+		err := sendHeartbeat(hbCtx, next, ids.id, func(ctx context.Context, id uint64) error {
+			return client.Heartbeat(ctx, id, version)
+		})
+		if err != nil {
 			if hbCtx.Err() != nil {
 				return // 停机中：不再刷日志、不再触发重注册
 			}
@@ -516,15 +527,16 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		}
 	}
 	go func() {
-		heartbeat()
-		ticker := time.NewTicker(jitterInterval(interval))
+		period := jitterInterval(interval)
+		heartbeat(time.Now().Add(period))
+		ticker := time.NewTicker(period)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-hbCtx.Done():
 				return
-			case <-ticker.C:
-				heartbeat()
+			case scheduled := <-ticker.C:
+				heartbeat(scheduled.Add(period))
 			}
 		}
 	}()

@@ -173,6 +173,9 @@ func TestAgentDefaultConfig_TaskrunnerZero(t *testing.T) {
 func TestDefaultConfig_Persistence(t *testing.T) {
 	cfg := DefaultConfig()
 	p := cfg.Persistence
+	if want := (HostMetricsConfig{MaxEntries: 50000, MaxBytes: 16 << 20, RetainSec: 86400, ReplayRatePerSec: 4}); p.HostMetrics != want {
+		t.Errorf("HostMetrics = %+v", p.HostMetrics)
+	}
 	if p.ReportSpool.MaxEntries != 10000 {
 		t.Errorf("ReportSpool.MaxEntries = %d, want 10000", p.ReportSpool.MaxEntries)
 	}
@@ -209,6 +212,12 @@ func TestLoadConfig_Persistence(t *testing.T) {
 	content := `
 gateway_addrs: ["127.0.0.1:8989"]
 persistence:
+  host_metrics:
+    disabled: true
+    max_entries: 800
+    max_bytes: 300000000
+    retain_sec: 90000
+    replay_rate_per_sec: 30
   report_spool:
     max_entries: 500
     max_bytes: 1048576
@@ -230,6 +239,9 @@ persistence:
 		t.Fatalf("Load: %v", err)
 	}
 	p := cfg.Persistence
+	if want := (HostMetricsConfig{Disabled: true, MaxEntries: 800, MaxBytes: 256 << 20, RetainSec: 86400, ReplayRatePerSec: 20}); p.HostMetrics.Normalized() != want {
+		t.Errorf("HostMetrics normalization = %+v", p.HostMetrics.Normalized())
+	}
 	if p.ReportSpool.MaxEntries != 500 || p.ReportSpool.MaxBytes != 1048576 || p.ReportSpool.RetainSec != 3600 {
 		t.Errorf("ReportSpool = %+v", p.ReportSpool)
 	}

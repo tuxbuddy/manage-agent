@@ -58,15 +58,23 @@ policy:
   deny_paths:
     - "/etc/shadow"
 
-# 本地持久化三套机制的统一容量口径（issue #42）：上限、保留期与水位阈值
+# 本地持久化四套机制的统一容量口径（issue #42）：上限、保留期与水位阈值
 # 集中声明于此，运行态观测随心跳 persistence_stats 块上报（控制面可查询
 # 「节点 X 的 telemetry spool 已丢 N 条」），并暴露为
 # manage_agent_persistence_* 指标（/metrics 抓取面）。
-# 保留期语义统一：retain_sec=0（缺省）= 不按时间淘汰（仅靠容量与补发
+# 任务结果、小报文与插件遥测的 retain_sec=0（缺省）= 不按时间淘汰（仅靠容量与补发
 # 删除，保持历史行为）；>0 时超期条目在下一次写入/清扫时清除并计入
 # dropped/evicted 计数。水位达到 watermark_percent（缺省 80%）时打 warn
 # 日志并在心跳/指标置位——真丢数据之前控制面就能看到「接近上限」。
 persistence:
+  # 主机指标，随 control_plane.enable_metrics 启用。每批先写私有目录
+  # <data_dir>/host-metrics，再发给控制面。该目录需跨重启保留。
+  host_metrics:
+    disabled: false              # true 仅内存，退出丢失，保留原磁盘文件
+    max_entries: 50000           # 样本数
+    max_bytes: 16777216          # 已编码样本 16 MiB，SQLite 文件需要额外空间
+    retain_sec: 86400            # 最长 24 小时，0 也取默认 24 小时
+    replay_rate_per_sec: 4       # 补传批次/秒
   # 任务结果磁盘 spool（taskrunner.ReportSpool）：超限淘汰最旧；
   # 单条超过 max_bytes 时拒绝写入并计数（不写爆磁盘）。
   report_spool:

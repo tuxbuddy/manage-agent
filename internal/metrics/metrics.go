@@ -93,11 +93,17 @@ var (
 		Help:      "进程级 Top-K 快照上报控制面的累计次数，按结果划分。",
 	}, []string{"result"})
 
-	// MetricsPushPending 是上报失败暂存、待下轮重传的样本数。
+	MetricsPushDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "metrics_push_dropped_samples_total",
+		Help:      "主机指标待发队列因容量、注册身份变化、过期或损坏而移除的样本总数，按原因划分。",
+	}, []string{"reason"})
+
+	// MetricsPushPending 是队列中尚未取得确认的样本数。
 	MetricsPushPending = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: Namespace,
 		Name:      "metrics_push_pending",
-		Help:      "上报失败暂存、待下一轮合并重传的样本数。",
+		Help:      "待确认的主机样本数，包括磁盘队列正在发送的批次。",
 	})
 
 	// InventoryUploadsTotal 是清单上报的尝试计数。
@@ -296,7 +302,7 @@ func allCollectors() []prometheus.Collector {
 		CPRequests, CPDuration,
 		CommandsTotal, CommandDuration, CommandsRunning,
 		OpsTasksTotal, OpsTaskDuration,
-		MetricsPushTotal, MetricsPushPending,
+		MetricsPushTotal, MetricsPushPending, MetricsPushDropped,
 		ProcessTopKPushTotal,
 		InventoryUploadsTotal, InventoryDuration, InventoryLastSuccess,
 		SelfupdateRoundsTotal, SelfupdateUpdatesTotal,
