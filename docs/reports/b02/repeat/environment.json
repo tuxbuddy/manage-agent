@@ -1,0 +1,59 @@
+{
+  "components": {
+    "manage-agent": "3fd5fa4e7f36489c665470d687939839525467a5",
+    "manage-plugins": "b32677ab576eef64aec79cc4867ed03dc6e16a34"
+  },
+  "modules": {
+    "manage-agent": [
+      "path\tgithub.com/tuxbuddy/manage-agent/cmd/manage-agent",
+      "mod\tgithub.com/tuxbuddy/manage-agent\t(devel)",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/bpfevent\tv0.1.0\th1:6Ig/XeJz7Efwv5zlREdJzU9PNFGlUnigJpCc84HUCwc=",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/policy\tv0.1.0\th1:2jnkA9teypoaCdBkmxvbXK1pPd/fi+fzxGKu7djkn50=",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/protocol\tv0.2.0\th1:H4JYReKlOrujcV1AgH9DhKp6vvnDO0sE5eQ7P7dmovc=",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/sdk\tv0.1.0\th1:jRrhMJkINWmKlpHxgwK5NIXcM3/Io4Zy97dT/wRcH8Y="
+    ],
+    "os_monitor": [
+      "path\tgithub.com/tuxbuddy/manage-plugins/os-monitor",
+      "mod\tgithub.com/tuxbuddy/manage-plugins/os-monitor\t(devel)",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/bpfevent\tv0.1.0",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/protocol\tv0.1.0",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/sdk\tv0.1.0"
+    ],
+    "sysinfo_collector": [
+      "path\tgithub.com/tuxbuddy/manage-plugins/sysinfo-collector",
+      "mod\tgithub.com/tuxbuddy/manage-plugins/sysinfo-collector\t(devel)",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/protocol\tv0.1.0",
+      "dep\tgithub.com/tuxbuddy/manage-plugins/sdk\tv0.1.0"
+    ]
+  },
+  "sha256": {
+    "manage-agent": "b910cbd8cfbedbc67de92efdce6a72e6bde504f6fa8185b7cc3df79ed366aedb",
+    "plugin-conf/os_monitor.yml": "c7bd6115449bbe900be03c5c53b6a80a01e08a58bbe1f15adeffaf31041b6f65",
+    "plugin-conf/sysinfo_collector.yml": "65e685a0cc9626bf299178021144c87c0dd5a7a19b2298b5ee17fce8e7b9e9a3",
+    "plugins/os_monitor/app.conf.yml": "5be76ea68a64dcbc2df38fcd581542fa0203843a958400d1e36b1748fd13880e",
+    "plugins/os_monitor/os_monitor": "db9dd1d27d6cc70358dbca63c0d81df56a459ef23827870a5435f79d439b51f0",
+    "plugins/sysinfo_collector/sysinfo_collector": "3caff3fcacccb4111e486b38bd9073cc7ba820611db0b8ebab661509887367df",
+    "plugin-conf/security_sensor.yml": "1864e5de6501fe03e3128861dc82ef7c89ad9fac5bd566f308ad9411b19a4670",
+    "plugin-conf/relay.yaml": "458205290bf07f8bb579e5c9380ca9dd216cbd5af90a149943ff2fdfbbd98cf5",
+    "plugins/security_sensor/security_sensor.conf.yml": "50ded508fa96d3e56293741251f8b6ae4c260715cec851f23881ea10abeccc14",
+    "plugins/security_sensor/security_sensor": "1255f47e6d563d4cc6e7f1aae27a77cda3422dfc3452a628f19803944066b037",
+    "plugins/relay/relay": "5233903efb25777f1db58d29e62ec08c4a97ded00f84db37717c6ddb7cb2263a"
+  },
+  "service": "2136bd0f5760d6e714a3832e940eff9075fc9f8621ac64d2f0d70d83a94f0018",
+  "template": "03bb0d210641de3d0fbdaf9104c2172717f887055024e764d161f6f4617e6802",
+  "deploy": "58896d547b145e16489c1433e360a6ddfc3dc32e",
+  "sensor": "f4f5bb3f46bee6a3d950fdfa3d1f3497836746e1",
+  "base": "alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a",
+  "go": "go version go1.27.5 linux/arm64",
+  "compiler": "clang version 19.1.7 (https://github.com/ziglang/zig-bootstrap de1b01a8c1dddf75a560123ac1c2ab182b4830da)",
+  "format_version": 2,
+  "quick": false,
+  "arch": "aarch64",
+  "kernel": "7.0.0-1020-azure",
+  "cores": 4,
+  "ticks": 100,
+  "page_size": 4096,
+  "mem_kib": 16324036,
+  "docker": "28.0.4",
+  "utc": "2026-12-28T05:49:00Z"
+}

@@ -41,15 +41,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 OUTPUT_DIR="$PROJECT_ROOT/../bin"
 PACKAGE_DIR="$OUTPUT_DIR/manage-agent-package"
+cleanup_package_dir() {
+    rm -rf "$PACKAGE_DIR"
+}
+trap cleanup_package_dir EXIT
 CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-}"
 CONTROL_PLANE_REGISTER_TOKEN="${CONTROL_PLANE_REGISTER_TOKEN:-}"
 CA_CERT="${CA_CERT:-}"
 STATIC="${STATIC:-0}"
-
-# Escape sed replacement metacharacters (delimiter is |).
-sed_escape() {
-    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
-}
 
 # --- Pre-flight checks ---
 if ! command -v make &>/dev/null; then
@@ -78,7 +77,8 @@ rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 
 cp "$OUTPUT_DIR/manage-agent" "$PACKAGE_DIR/"
-cp "$SCRIPT_DIR/../etc/config.yaml.example" "$PACKAGE_DIR/config.yaml"
+bash "$SCRIPT_DIR/render-agent-config.sh" "$SCRIPT_DIR/../etc/config.yaml.example" \
+    "$PACKAGE_DIR/config.yaml" "$CONTROL_PLANE_URL" "$CONTROL_PLANE_REGISTER_TOKEN"
 cp "$SCRIPT_DIR/install.sh" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/uninstall.sh" "$PACKAGE_DIR/"
 cp "$SCRIPT_DIR/manage-agent.service" "$PACKAGE_DIR/"
@@ -87,8 +87,6 @@ cp -R "$OUTPUT_DIR/plugins" "$PACKAGE_DIR"
 
 # Write the control-plane URL/token into config.yaml.
 if [ -n "$CONTROL_PLANE_URL" ]; then
-    ESCAPED_URL="$(sed_escape "$CONTROL_PLANE_URL")"
-    sed -i "s|base_url: \"https://manage.example.com:18081\"|base_url: \"${ESCAPED_URL}\"|" "$PACKAGE_DIR/config.yaml"
     echo "  config.yaml: control_plane.base_url set to \"${CONTROL_PLANE_URL}\""
 else
     echo ""
@@ -100,8 +98,6 @@ else
 fi
 
 if [ -n "$CONTROL_PLANE_REGISTER_TOKEN" ]; then
-    ESCAPED_TOKEN="$(sed_escape "$CONTROL_PLANE_REGISTER_TOKEN")"
-    sed -i "s|register_token: \"\"|register_token: \"${ESCAPED_TOKEN}\"|" "$PACKAGE_DIR/config.yaml"
     echo "  config.yaml: control_plane.register_token set"
 else
     echo "  ⚠  CONTROL_PLANE_REGISTER_TOKEN 未设置，安装后需在 config.yaml 中填写注册令牌。"
@@ -152,6 +148,5 @@ chmod +x "$PACKAGE_DIR/install.sh" "$PACKAGE_DIR/uninstall.sh"
 
 cd "$OUTPUT_DIR"
 tar czf "$PACKAGE_NAME" -C manage-agent-package .
-rm -rf "$PACKAGE_DIR"
 
 echo "Package created: $OUTPUT_DIR/$PACKAGE_NAME"

@@ -1,0 +1,179 @@
+{
+  "fixture": "c06-samples/v1",
+  "data_type": 46,
+  "source": "security-sensor",
+  "version": "v1.0.0",
+  "nodes": {
+    "node-a": {
+      "project": "ops",
+      "tier": "A",
+      "engine": "falco",
+      "reason": "BTF and engine present"
+    },
+    "node-b": {
+      "project": "ops",
+      "tier": "B",
+      "engine": "auditd",
+      "reason": "audit tools and daemon present"
+    },
+    "node-c": {
+      "project": "other",
+      "tier": "A",
+      "engine": "falco",
+      "reason": "BTF and engine present"
+    },
+    "node-d": {
+      "project": "ops",
+      "tier": "C",
+      "engine": "none",
+      "reason": "engine missing"
+    }
+  },
+  "deliveries": [
+    {
+      "event_id": "S101",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:00:31Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "high",
+        "observed_at": "2026-12-20T10:00:30Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S102",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:00:40Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.beta",
+        "severity": "low",
+        "observed_at": "2026-12-20T10:00:38Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S103",
+      "node": "node-b",
+      "received_at": "2026-12-20T10:00:43Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.gamma",
+        "severity": "medium",
+        "observed_at": "2026-12-20T10:00:40Z",
+        "engine": "auditd"
+      }
+    },
+    {
+      "event_id": "S101",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:00:49Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "high",
+        "observed_at": "2026-12-20T10:00:30Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S104",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:05Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "critical",
+        "observed_at": "2026-12-20T10:00:05Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S105",
+      "node": "node-c",
+      "received_at": "2026-12-20T10:01:07Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.delta",
+        "severity": "high",
+        "observed_at": "2026-12-20T10:01:05Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S104",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:12Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "critical",
+        "observed_at": "2026-12-20T10:00:05Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S106",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:21Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "urgent",
+        "observed_at": "2026-12-20T10:01:20Z",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S107",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:23Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.beta",
+        "severity": "low",
+        "observed_at": "unknown",
+        "engine": "falco"
+      }
+    },
+    {
+      "event_id": "S108",
+      "node": "node-b",
+      "received_at": "2026-12-20T10:01:27Z",
+      "event": {
+        "schema": "unknown",
+        "kind": "fixture.gamma",
+        "severity": "low",
+        "observed_at": "2026-12-20T10:01:25Z",
+        "engine": "auditd"
+      }
+    },
+    {
+      "event_id": "S109",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:29Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "high",
+        "observed_at": "2026-12-20T10:01:28Z",
+        "engine": "falco",
+        "resource_id": "node-c"
+      }
+    },
+    {
+      "event_id": "S101",
+      "node": "node-a",
+      "received_at": "2026-12-20T10:01:35Z",
+      "event": {
+        "schema": "security-event/v1",
+        "kind": "fixture.alpha",
+        "severity": "low",
+        "observed_at": "2026-12-20T10:00:30Z",
+        "engine": "falco"
+      }
+    }
+  ]
+}

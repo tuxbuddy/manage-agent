@@ -48,6 +48,10 @@ jobs:
         run: go vet ./...
       - name: Tests
         run: go test ./... -count=1
+      - name: Recalculate C06 idle windows without running engines
+        run: python3 -B -m unittest discover -s scripts/e2e/agent-budget -p test_c06_meter.py
+      - name: Package config rendering tests
+        run: bash scripts/ci/test-render-agent-config.sh
 
   # 注：plugins/* 子模块已拆到独立仓库 tuxbuddy/manage-plugins（自带模块矩阵 /
   # 契约向量 / bpf2go 漂移门禁）；本仓只校验宿主自身与对共享库版本化依赖的编译。
