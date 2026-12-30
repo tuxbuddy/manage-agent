@@ -10,22 +10,27 @@ import (
 	"github.com/oekit/pkg/timex"
 )
 
-// A 503 alone is ambiguous. Only the heartbeat admission gate can say that
-// dispatch never happened. Neither an upload receipt nor a proxy error counts.
-func heartbeatRetryAfter(resp *http.Response, code int) time.Duration {
+// Refusals are endpoint-specific. Duplicate or contradictory fields leave
+// the request outcome unknown, even when the first header looks valid.
+func admissionDelay(resp *http.Response, code int, header string, limit uint64) time.Duration {
 	if resp.StatusCode != http.StatusServiceUnavailable || code != 1007 {
 		return 0
 	}
-	marker := resp.Header.Values("X-Manage-Heartbeat")
+	marker := resp.Header.Values(header)
 	wait := resp.Header.Values("Retry-After")
-	if len(marker) != 1 || marker[0] != "refused" || len(wait) != 1 {
+	if len(marker) != 1 || marker[0] != "refused" || len(wait) != 1 ||
+		len(resp.Header.Values("X-Manage-Heartbeat"))+len(resp.Header.Values("X-Manage-Ingest")) != 1 {
 		return 0
 	}
 	seconds, err := strconv.ParseUint(wait[0], 10, 8)
-	if err != nil || seconds == 0 || seconds > 5 {
+	if err != nil || seconds == 0 || seconds > limit {
 		return 0
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+func heartbeatRetryAfter(resp *http.Response, code int) time.Duration {
+	return admissionDelay(resp, code, "X-Manage-Heartbeat", 5)
 }
 
 // sendHeartbeat allows one fresh observation between scheduled ticks. Leave

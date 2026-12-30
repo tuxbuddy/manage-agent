@@ -3,6 +3,7 @@ package httpreport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -204,6 +205,12 @@ func (c *Client) UploadMetrics(ctx context.Context, agentID uint64, samples []Me
 			inserted == nil || deduplicated == nil || *inserted < 0 || *inserted > len(samples) ||
 			*deduplicated != len(samples)-*inserted {
 			return fmt.Errorf("inconsistent metrics receipt for %d samples", len(samples))
+		}
+		if ack.Protected != nil {
+			var protected *bool
+			if json.Unmarshal(ack.Protected, &protected) != nil || protected == nil || (!*protected && *deduplicated > 0) {
+				return errors.New("inconsistent metrics replay flag")
+			}
 		}
 	}
 	return nil

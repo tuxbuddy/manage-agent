@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
@@ -29,14 +28,11 @@ type metricQueue struct {
 // committed. Do not treat other 503s or response timeouts as an explicit
 // refusal. Waiting is bounded and never blocks heartbeat or plugin traffic.
 func metricRetryAt(resp *http.Response, code int) time.Time {
-	if resp.StatusCode != http.StatusServiceUnavailable || code != 1007 || resp.Header.Get("X-Manage-Ingest") != "refused" {
+	delay := admissionDelay(resp, code, "X-Manage-Ingest", 60)
+	if delay == 0 {
 		return time.Time{}
 	}
-	seconds, err := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 32)
-	if err != nil || seconds == 0 || seconds > 60 {
-		return time.Time{}
-	}
-	return time.Now().Add(time.Duration(seconds) * time.Second)
+	return time.Now().Add(delay)
 }
 
 func (q *metricQueue) wait(ctx context.Context) error {
@@ -90,6 +86,11 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 	dropped = q.bind(id)
 	defer func() { metrics.MetricsPushPending.Set(float64(len(q.pending))) }()
 	if err = q.wait(ctx); err != nil {
+		// No packet was sent. Keep this observation behind any uncertain
+		// prefix and account for capacity evictions even during shutdown.
+		if len(fresh) > 0 {
+			dropped += q.retain(append(q.pending, fresh...))
+		}
 		return dropped, err
 	}
 	q.retryAt = time.Time{}
@@ -98,6 +99,10 @@ func (q *metricQueue) submit(ctx context.Context, id uint64, fresh []MetricSampl
 	retried := false
 	all := append(q.pending, fresh...)
 	for len(all) > 0 {
+		if err = ctx.Err(); err != nil {
+			dropped += q.retain(all)
+			return dropped, err
+		}
 		n := len(all)
 		switch {
 		case q.uncertain > 0:

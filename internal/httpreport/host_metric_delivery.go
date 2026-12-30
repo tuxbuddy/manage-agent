@@ -51,6 +51,10 @@ func (q *hostMetrics) restore(id uint64) error {
 	d, err := q.store.depth(id)
 	q.stats.UsedEntries, q.stats.UsedBytes, q.stats.OldestAt = d.count, d.bytes, d.oldest
 	q.stats.Degraded = err != nil
+	if q.owner != id {
+		q.stats.LastAckAt = 0
+		q.stats.LastUpload = nil
+	}
 	q.owner = id
 	q.publish()
 	return err
@@ -64,11 +68,18 @@ func (q *hostMetrics) close() {
 
 func (q *hostMetrics) publish() {
 	st := q.stats
-	st.UsedEntries += int64(len(q.memory.pending))
+	st.ScopeAgentID = q.owner
+	// A successful disk append may publish before a leftover memory
+	// backlog is rebound. Never expose it in another agent's snapshot.
+	pending := q.memory.pending
+	if q.memory.owner != q.owner {
+		pending = nil
+	}
+	st.UsedEntries += int64(len(pending))
 	st.Watermark = heartbeat.WatermarkHit(st.UsedEntries, st.LimitEntries, q.watermark) ||
 		heartbeat.WatermarkHit(st.UsedBytes, st.LimitBytes, q.watermark)
-	if len(q.memory.pending) > 0 {
-		if ts := q.memory.pending[0].TS; st.OldestAt == 0 || ts < st.OldestAt {
+	if len(pending) > 0 {
+		if ts := pending[0].TS; st.OldestAt == 0 || ts < st.OldestAt {
 			st.OldestAt = ts
 		}
 	}
@@ -91,15 +102,22 @@ func (q *hostMetrics) fallback(ctx context.Context, id uint64, fresh []MetricSam
 	if q.memory.owner != id {
 		before = 0
 	}
-	dropped, err := q.memory.submit(ctx, id, fresh, send)
+	// Each successful request is final, even if a later packet in this
+	// cycle fails. Only rows already queued at entry are replays.
+	countReplay := func(ctx context.Context, agent uint64, rows []MetricSample) error {
+		if err := send(ctx, agent, rows); err != nil {
+			return err
+		}
+		replayed := min(before, len(rows))
+		q.stats.ReplayedTotal += int64(replayed)
+		before -= replayed
+		return nil
+	}
+	dropped, err := q.memory.submit(ctx, id, fresh, countReplay)
 	// Backpressure applies to the same endpoint across storage transitions.
 	q.retryAt = q.memory.retryAt
 	q.memory.retryAt = time.Time{}
 	q.stats.DroppedTotal += int64(dropped)
-	if err == nil && len(fresh)+before > 0 {
-		q.stats.LastAckAt = time.Now().Unix()
-		q.stats.ReplayedTotal += int64(before)
-	}
 	return dropped, err
 }
 
@@ -119,13 +137,27 @@ func (q *hostMetrics) cycle(ctx context.Context, id uint64, fresh []MetricSample
 		q.owner = id
 		q.retryAt = time.Time{}
 		q.stats.LastAckAt = 0
+		q.stats.LastUpload = nil
 	}
 	sendPacket := send
 	send = func(ctx context.Context, agent uint64, rows []MetricSample) error {
 		if current() != agent {
 			return errors.New("agent identity changed before metric delivery")
 		}
-		return sendPacket(ctx, agent, rows)
+		err := sendPacket(ctx, agent, rows)
+		// Allocate once per attempt. Published snapshots may still reference
+		// the previous value on the heartbeat goroutine.
+		result := &heartbeat.UploadOutcome{At: time.Now().Unix(), Samples: len(rows), Outcome: "unknown"}
+		var status *httpStatusError
+		switch {
+		case err == nil:
+			result.Outcome = "acknowledged"
+			q.stats.LastAckAt = result.At
+		case errors.As(err, &status) && !status.metricRetryAt.IsZero():
+			result.Outcome = "refused"
+		}
+		q.stats.LastUpload = result
+		return err
 	}
 	if q.store == nil {
 		return q.fallback(ctx, id, fresh, send)
@@ -187,7 +219,6 @@ func (q *hostMetrics) cycle(ctx context.Context, id uint64, fresh []MetricSample
 				return lost, err
 			}
 			metrics.MetricsPushTotal.WithLabelValues("success").Inc()
-			q.stats.LastAckAt = time.Now().Unix()
 			sent = true
 		}
 		oldest, err := q.store.remove(id, p)

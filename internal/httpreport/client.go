@@ -390,7 +390,7 @@ func (c *Client) FetchCRLIfModified(ctx context.Context) ([]byte, bool, error) {
 
 // Heartbeat 刷新节点心跳。
 //
-// 心跳体除 agent_version 外，还携带 heartbeat.Fields() 的观测块
+// 心跳体除 agent_version 外，还携带 heartbeat.FieldsForAgent 的观测块
 // （#42 的 persistence_stats、#43 的 edge 离线窗口）：JSON 多余字段对
 // 服务端绑定（仅 agent_id/agent_version）向前兼容，控制面后续按需消费。
 func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion string) error {
@@ -399,7 +399,7 @@ func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion str
 		"agent_version":    agentVersion,
 		"terminal_enabled": c.terminalEnabled.Load(), // #115，manage-service#96 消费
 	}
-	for k, v := range heartbeat.Fields() {
+	for k, v := range heartbeat.FieldsForAgent(agentID) {
 		body[k] = v
 	}
 	return c.call(ctx, http.MethodPost, path, body, nil, nil)
@@ -509,6 +509,36 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 	return nil
 }
 
+// uniqueReceiptObject runs only on service receipts and refusal envelopes.
+// encoding/json normally accepts the last value of a duplicate field, also
+// for escaped names and case aliases. A retry needs a single decision.
+func uniqueReceiptObject(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return false
+	}
+	keys := make(map[string]bool, 6)
+	for dec.More() {
+		t, err := dec.Token()
+		key, ok := t.(string)
+		if err != nil || !ok {
+			return false
+		}
+		key = strings.ToUpper(key)
+		if keys[key] {
+			return false
+		}
+		keys[key] = true
+		var field json.RawMessage
+		if dec.Decode(&field) != nil {
+			return false
+		}
+	}
+	// json.Unmarshal has already validated the full envelope.
+	end, err := dec.Token()
+	return err == nil && end == json.Delim('}')
+}
+
 // Some non-metric endpoints accept an empty successful response. Preserve
 // their old behavior while requiring an explicit zero on metric receipts.
 func (e envelope) statusCode() int {
@@ -589,9 +619,13 @@ func (c *Client) callWithClient(cl *http.Client, ctx context.Context, method, pa
 	// 收到响应即视为可达：401/业务错误是「连得上但被拒」，不算离线。
 	c.recordReach(true)
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const replyLimit = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, replyLimit+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > replyLimit {
+		return fmt.Errorf("%s %s: response exceeds limit (HTTP %d)", method, path, resp.StatusCode)
 	}
 	var env envelope
 	if len(raw) > 0 {
@@ -605,12 +639,23 @@ func (c *Client) callWithClient(cl *http.Client, ctx context.Context, method, pa
 		if message == "" {
 			message = resp.Status
 		}
-		return &httpStatusError{status: resp.StatusCode, metricRetryAt: metricRetryAt(resp, env.statusCode()),
-			heartbeatRetry: heartbeatRetryAfter(resp, env.statusCode()),
-			err:            fmt.Errorf("%s %s: %s", method, path, message)}
+		failure := &httpStatusError{status: resp.StatusCode, err: fmt.Errorf("%s %s: %s", method, path, message)}
+		// An explicit admission refusal cannot also report a write.
+		if resp.StatusCode == http.StatusServiceUnavailable && env.statusCode() == 1007 &&
+			(len(env.Data) == 0 || string(env.Data) == "null") && uniqueReceiptObject(raw) {
+			failure.metricRetryAt = metricRetryAt(resp, env.statusCode())
+			failure.heartbeatRetry = heartbeatRetryAfter(resp, env.statusCode())
+		}
+		return failure
 	}
-	if _, strict := out.(*metricReceipt); strict && env.Code == nil {
-		return fmt.Errorf("missing metrics response code: %w", io.ErrUnexpectedEOF)
+	if _, strict := out.(*metricReceipt); strict {
+		if env.Code == nil {
+			return fmt.Errorf("missing metrics response code: %w", io.ErrUnexpectedEOF)
+		}
+		if len(resp.Header.Values("X-Manage-Ingest")) > 0 || len(resp.Header.Values("X-Manage-Heartbeat")) > 0 ||
+			!uniqueReceiptObject(raw) || !uniqueReceiptObject(env.Data) {
+			return errors.New("ambiguous metrics acknowledgement")
+		}
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {

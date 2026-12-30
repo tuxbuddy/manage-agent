@@ -296,6 +296,9 @@ func TestUploadMetricsRequiresCompleteAcknowledgement(t *testing.T) {
 		{`{"code":0,"data":{"accepted":2,"inserted":1,"deduplicated":1}}`, true},
 		{`{"code":0,"data":{"accepted":2}}`, true},
 		{`{"code":0,"data":{"accepted":2,"inserted":0,"deduplicated":2}}`, true},
+		{`{"code":0,"data":{"accepted":2,"inserted":2,"deduplicated":0,"replay_protected":false}}`, true},
+		{`{"code":0,"data":{"accepted":2,"inserted":0,"deduplicated":2,"replay_protected":true}}`, true},
+		{`{"code":0,"data":{"accepted":2,"future":{"accepted":5}},"meta":["n"]}`, true},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
