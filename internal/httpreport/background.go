@@ -15,6 +15,7 @@ import (
 
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	dc "github.com/tuxbuddy/manage-agent/internal/datachan/server"
+	"github.com/tuxbuddy/manage-agent/internal/heartbeat"
 	"github.com/tuxbuddy/manage-agent/internal/metrics"
 	"github.com/tuxbuddy/manage-agent/internal/outbox"
 	"github.com/tuxbuddy/manage-agent/internal/upgrade"
@@ -140,19 +141,29 @@ func deliverOpsReport(ctx context.Context, ob *outbox.Store, client *Client,
 	}
 }
 
-// maxPendingSamples 限制失败重传的样本积压，控制面长时间不可用时丢最旧。
+// maxPendingSamples 限制失败重传的样本积压，控制面长时间不可用时保留整批结果未知的请求，优先丢弃最旧的待发样本。
 const maxPendingSamples = 10000
 
 func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
-	cfg config.ControlPlaneConfig, log logx.Logger,
+	cfg config.ControlPlaneConfig, log logx.Logger, dataDir, machineID string, persistence config.PersistenceConfig,
 ) {
 	interval := time.Duration(cfg.MetricsIntervalSec) * time.Second
 	if interval < 10*time.Second {
 		interval = 60 * time.Second
 	}
 	collector := &metricsCollector{hostRoot: ValidMetricsHostRoot(cfg.MetricsHostRoot, log)}
-	// 上传失败时保留本批次，下个周期与新采样合并重传；此前单次失败整批静默丢失。
-	var pending []MetricSample
+	interval = jitterInterval(interval)
+	queue, err := newHostMetrics(dataDir, client.baseURL, machineID, persistence)
+	if err != nil {
+		log.Warn("host metric queue unavailable, using memory until restart", logx.ErrKey, err)
+	}
+	defer queue.close()
+	if err := queue.restore(agentID()); err != nil {
+		log.Warn("cannot inspect persisted host metrics", logx.ErrKey, err)
+	}
+	high := false
+	heartbeat.RegisterStats(heartbeat.MechanismHostMetrics, queue.snapshot)
+	defer heartbeat.UnregisterStats(heartbeat.MechanismHostMetrics)
 	upload := func() {
 		id := agentID()
 		if id == 0 {
@@ -168,36 +179,27 @@ func runMetricsLoop(ctx context.Context, client *Client, agentID func() uint64,
 				samples = append(samples, MetricSample{Metric: s.Name, Value: s.Value, TS: ts, Tags: tags})
 			}
 		}
-		if len(pending) > 0 {
-			samples = append(pending, samples...)
-			pending = nil
+		dropped, err := queue.cycle(ctx, id, samples, agentID, client.UploadMetrics, time.Now().Add(interval))
+		st := queue.snapshot()
+		if !high && st.Watermark {
+			log.Warn("host metric queue reached high watermark", "samples", st.UsedEntries, "bytes", st.UsedBytes)
 		}
-		if len(samples) == 0 {
-			return
+		high = st.Watermark
+		if dropped > 0 && ctx.Err() == nil {
+			log.Warn("pending metric samples discarded", "count", dropped)
 		}
-		if len(samples) > maxPendingSamples {
-			samples = samples[len(samples)-maxPendingSamples:]
+		if err != nil && ctx.Err() == nil {
+			log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
 		}
-		if err := client.UploadMetrics(ctx, id, samples); err != nil {
-			if ctx.Err() == nil {
-				log.Warn("upload metrics failed; will retry next tick", logx.ErrKey, err)
-			}
-			metrics.MetricsPushTotal.WithLabelValues("error").Inc()
-			pending = append([]MetricSample(nil), samples...)
-		} else {
-			metrics.MetricsPushTotal.WithLabelValues("success").Inc()
-		}
-		metrics.MetricsPushPending.Set(float64(len(pending)))
 	}
-	upload()
-	ticker := time.NewTicker(jitterInterval(interval))
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
+		upload()
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			upload()
 		}
 	}
 }

@@ -259,7 +259,7 @@ func TestBPFStreamEventsTierSpoolAndReplay(t *testing.T) {
 		mu.Lock()
 		uploaded = append(uploaded, raw)
 		mu.Unlock()
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true,"rows":1}}`))
 	}))
 	defer server.Close()
 	client, err := NewClient(config.ControlPlaneConfig{BaseURL: server.URL})

@@ -82,16 +82,18 @@ type K8sNodeAPIConfig struct {
 	CAFile string `yaml:"ca_file" json:"ca_file,omitempty"`
 }
 
-// PersistenceConfig 集中声明节点侧三套本地持久化/排队机制的容量、保留期与
+// PersistenceConfig 集中声明节点侧本地持久化/排队机制的容量、保留期与
 // 水位阈值（manage-agent#42）。三套机制此前各自为政：ReportSpool 无上限、
 // PendingQueue 上限硬编码、telemetrySpool 的 256MB 散落在 control_plane 节。
 // 本节是它们唯一的声明入口（与 #28 的声明式风格对齐），运行态观测见
 // 心跳 persistence_stats 块与 manage_agent_persistence_* 指标。
 //
-// 保留期语义统一为：retain_sec=0（缺省）= 不按时间淘汰，仅靠容量与补发
+// 原有三个机制的 retain_sec=0（缺省）不按时间淘汰，仅靠容量与补发
 // 删除——保持三套机制的历史行为；>0 时超期条目在下一次写入/清扫时被清除
 // 并计入 dropped_total。
 type PersistenceConfig struct {
+	// HostMetrics 是主机指标写前队列。保留期不超过服务端回执的 24 小时。
+	HostMetrics HostMetricsConfig `yaml:"host_metrics" json:"host_metrics"`
 	// ReportSpool 是任务结果磁盘 spool（taskrunner.ReportSpool）。
 	ReportSpool ReportSpoolConfig `yaml:"report_spool" json:"report_spool"`
 	// TelemetrySpool 是插件遥测磁盘 spool（httpreport.telemetrySpool）。
@@ -99,6 +101,40 @@ type PersistenceConfig struct {
 	// WatermarkPercent 是遥测 spool 用量水位告警阈值（%）；<=0 取 80
 	// （httpreport TelemetrySpoolLimits 消费）。
 	WatermarkPercent int `yaml:"watermark_percent" json:"watermark_percent"`
+}
+
+// HostMetricsConfig 只影响 HTTP 主机指标，不改变插件及任务的补发。
+type HostMetricsConfig struct {
+	// Disabled 显式退回原有的 10,000 条进程内缓存。
+	Disabled bool `yaml:"disabled" json:"disabled"`
+	// MaxEntries 按样本数计，默认 50,000。MaxBytes 按已编码的样本计，默认 16 MiB。
+	MaxEntries int64 `yaml:"max_entries" json:"max_entries"`
+	MaxBytes   int64 `yaml:"max_bytes" json:"max_bytes"`
+	// RetainSec 默认 24 小时。ReplayRatePerSec 为每秒最多补发的请求数，默认 4。
+	RetainSec        int64 `yaml:"retain_sec" json:"retain_sec"`
+	ReplayRatePerSec int   `yaml:"replay_rate_per_sec" json:"replay_rate_per_sec"`
+}
+
+// Normalized supplies safe defaults even for configurations loaded without
+// DefaultConfig. A packet must not outlive the service receipt window.
+func (c HostMetricsConfig) Normalized() HostMetricsConfig {
+	if c.MaxEntries <= 0 {
+		c.MaxEntries = 50000
+	}
+	if c.MaxBytes <= 0 {
+		c.MaxBytes = 16 << 20
+	}
+	if c.RetainSec <= 0 {
+		c.RetainSec = 86400
+	}
+	if c.ReplayRatePerSec <= 0 {
+		c.ReplayRatePerSec = 4
+	}
+	c.MaxEntries = min(c.MaxEntries, 500000)
+	c.MaxBytes = min(c.MaxBytes, 256<<20)
+	c.RetainSec = min(c.RetainSec, 86400)
+	c.ReplayRatePerSec = min(c.ReplayRatePerSec, 20)
+	return c
 }
 
 // ReportSpoolConfig 是任务结果 spool 的容量与保留期。
@@ -546,6 +582,7 @@ func DefaultConfig() *Config {
 			Host:    true,
 		},
 		Persistence: PersistenceConfig{
+			HostMetrics: HostMetricsConfig{}.Normalized(),
 			// ReportSpool 上限是 #42 新增的缺省（此前无上限）：
 			// 10000 条 / 256MB，超限淘汰最旧。
 			ReportSpool: ReportSpoolConfig{
