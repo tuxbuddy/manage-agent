@@ -2,6 +2,8 @@ package httpreport
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"math/rand"
 	"sync/atomic"
@@ -58,8 +60,9 @@ type TelemetryOptions struct {
 
 // pendingReport 是队列中的一条插件数据。
 type pendingReport struct {
-	data   []byte
-	taskID uint64
+	data      []byte
+	taskID    uint64
+	recipient uint64
 }
 
 // PluginReporter 把 Unix socket 收到的插件原始数据分级转发到 manage-service。
@@ -215,32 +218,24 @@ func NewPluginReporter(ctx context.Context, client *Client, agentID func() uint6
 
 // Report 实现 datachan/server.Reporter：按 DataType 分级入队，不做同步上传。
 func (r *PluginReporter) Report(data []byte, taskID uint64) error {
-	if len(data) == 0 || r.agentID() == 0 {
-		return nil
-	}
-	item := pendingReport{data: data, taskID: taskID}
-	switch classifyTelemetry(data) {
-	case tierEvents:
-		r.enqueue(r.eventQ, item, tierEvents)
-	case tierArtifacts:
-		r.enqueue(r.artifactQ, item, tierArtifacts)
-	default:
-		r.enqueue(r.metricQ, item, tierMetrics)
-	}
-	return nil
+	return r.ReportAsTier(data, taskID, "")
 }
 
 // ReportAsTier 按调用方给定的层级入队（#122）：bpf stream 批次在打包时
 // 已知 data_type，带外传入层级省掉「自己压缩 → 又立刻解压解析一遍」的
 // 重复开销。tier 传空时回落 classifyTelemetry。
 func (r *PluginReporter) ReportAsTier(data []byte, taskID uint64, tier telemetryTier) error {
-	if len(data) == 0 || r.agentID() == 0 {
+	if len(data) == 0 {
+		return nil
+	}
+	id := r.agentID()
+	if id == 0 {
 		return nil
 	}
 	if tier == "" {
-		return r.Report(data, taskID)
+		tier = classifyTelemetry(data)
 	}
-	item := pendingReport{data: data, taskID: taskID}
+	item := pendingReport{data: data, taskID: taskID, recipient: id}
 	switch tier {
 	case tierEvents:
 		r.enqueue(r.eventQ, item, tierEvents)
@@ -333,13 +328,23 @@ func (r *PluginReporter) uploadOne(ctx context.Context, tier telemetryTier, item
 	deadline := time.Now().Add(r.uploadDeadline)
 	var err error
 	started := time.Now()
+	// Each queued measurement is a separate delivery even when its bytes
+	// are identical to the last one. Only immediate retries share this ID.
+	var upload string
+	if tier == tierMetrics {
+		var id [16]byte
+		if _, err := crand.Read(id[:]); err != nil {
+			return false
+		}
+		upload = hex.EncodeToString(id[:])
+	}
 	for attempt := 0; attempt < r.uploadAttempts; attempt++ {
 		id := r.agentID()
-		if id == 0 {
+		if id == 0 || (upload != "" && id != item.recipient) {
 			return false
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
-		err = r.client.UploadPluginData(callCtx, id, item.data)
+		err = r.client.uploadPluginData(callCtx, id, item.data, upload)
 		cancel()
 		if err == nil {
 			elapsed := time.Since(started)
@@ -358,8 +363,9 @@ func (r *PluginReporter) uploadOne(ctx context.Context, tier telemetryTier, item
 				"tier", string(tier),
 				"attempt", attempt+1, logx.ErrKey, err)
 		}
-		// 已到最后一次尝试：不再为下一次重试等待。
-		if attempt+1 >= r.uploadAttempts {
+		// The service has associated this ID with another body or project.
+		// Do not change the ID and turn a conflict into a new delivery.
+		if errors.Is(err, errPluginUploadConflict) || attempt+1 >= r.uploadAttempts {
 			break
 		}
 		remaining := time.Until(deadline)
