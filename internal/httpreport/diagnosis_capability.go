@@ -34,7 +34,7 @@ import (
 	"syscall"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	ekitconfig "github.com/oekit/core/config"
 )
 
 // probeLeaseDefaultPath 探针租约文件约定路径（跨仓契约
@@ -82,7 +82,10 @@ func (e *diagnosisExecutor) localCapabilitySet() (map[string]bool, string) {
 				continue
 			}
 			var doc sensorManifest
-			if err := yaml.Unmarshal(data, &doc); err != nil {
+			// 统一 oekit config 解码（ma#143）：解析失败必须显式日志——
+			// 静默 continue 会丢失能力声明（诊断面退化到内置表且无痕迹）。
+			if err := ekitconfig.Unmarshal(data, &doc); err != nil {
+				e.log.Error("sensor manifest unmarshal failed", "file", name, "err", err)
 				continue
 			}
 			set := make(map[string]bool, len(doc.Capabilities.Probes))

@@ -20,6 +20,8 @@ import (
 	"github.com/tuxbuddy/manage-agent/internal/config"
 	"github.com/tuxbuddy/manage-plugins/sdk"
 	"gopkg.in/yaml.v3"
+
+	ekitconfig "github.com/oekit/core/config"
 )
 
 // RunningPlugin 表示一个正在运行中的插件实例，包含插件配置、
@@ -147,8 +149,10 @@ func NewPluginManager(config *config.Config, log logx.Logger) (*Manager, error) 
 			log.Error("read plugin file failed", "plugin", plugin.Name, logx.ErrKey, err)
 			continue
 		}
-		err = yaml.Unmarshal(content, plugin)
-		if err != nil {
+		// 统一 oekit config 解码（ma#143）：${VAR} 展开 + 统一错误面；
+		// 刻意不启用严格键面（lenient）——存量清单可能带站点自定义键，
+		// 转严格会让带旧键的清单在启动扫描时被整体跳过。
+		if err := ekitconfig.Unmarshal(content, plugin); err != nil {
 			log.Error("plugin unmarshal failed", "plugin", plugin.Name, logx.ErrKey, err)
 			continue
 		}
@@ -447,7 +451,8 @@ func (m *Manager) Reload(name string) error {
 		return fmt.Errorf("read plugin config: %w", err)
 	}
 	fresh := &Plugin{log: m.log}
-	if err := yaml.Unmarshal(content, fresh); err != nil {
+	// 统一 oekit config 解码（ma#143，lenient 口径同启动扫描）。
+	if err := ekitconfig.Unmarshal(content, fresh); err != nil {
 		return fmt.Errorf("parse plugin config: %w", err)
 	}
 	fresh.SourcePath = sourcePath
@@ -764,6 +769,12 @@ func persistEnabled(path string, enabled bool) error {
 	out, err := yaml.Marshal(&doc)
 	if err != nil {
 		return err
+	}
+	// 写前完整解码校验走 oekit config（ma#143）：Node 翻转只保证结构，
+	// 这里确认回写产物仍是可解码的合法清单（enable 翻转不得破坏键面形态）。
+	var check Plugin
+	if err := ekitconfig.Unmarshal(out, &check); err != nil {
+		return fmt.Errorf("post-edit manifest invalid: %w", err)
 	}
 	return os.WriteFile(path, out, info.Mode().Perm())
 }

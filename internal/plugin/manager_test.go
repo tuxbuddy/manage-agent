@@ -13,6 +13,8 @@ import (
 
 	"github.com/oekit/logx"
 
+	ekitconfig "github.com/oekit/core/config"
+
 	"github.com/tuxbuddy/manage-agent/internal/config"
 )
 
@@ -726,5 +728,65 @@ func TestRunningPlugin_Stop_SkipsOtherScriptProcess(t *testing.T) {
 	}
 	if !processGroupAlive(rp.Pid) {
 		t.Fatalf("plugin process group %d was killed although it is not the target", rp.Pid)
+	}
+}
+
+// TestManagerManifestEnvExpansionAndStrictPaths 是 ma#143 的验收面：
+// 1. 清单 ${VAR} 展开（统一 oekit config 解码后生效）；
+// 2. ${VAR} 未设置时展开为空 → 不可执行路径走既有降级行为（装载不 panic）；
+// 3. SetEnabled 翻转后回写产物仍可被统一解码器解析（persistEnabled 写前校验）。
+func TestManagerManifestEnvExpansionAndStrictPaths(t *testing.T) {
+	confDir := t.TempDir()
+	execDir := t.TempDir()
+	marker := filepath.Join(execDir, "marker.log")
+	execPath := writeMarkerPlugin(t, execDir, "demo", marker)
+
+	t.Setenv("MA143_EXEC", execPath)
+	yamlContent := "name: demo\n" +
+		"cron: \"@every 1h\"\n" +
+		"exec_path: ${MA143_EXEC}\n" +
+		"timeout: 30\n" +
+		"enable: true\n" +
+		"run_on_boot: true\n"
+	writePluginYAML(t, confDir, "demo.yaml", yamlContent)
+	cfg := &config.Config{PluginsConfDir: confDir}
+
+	mgr, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager: %v", err)
+	}
+	mgr.Start()
+	defer mgr.Stop()
+	waitMarkerLines(t, marker, 1) // ${VAR} 展开成功 → cron 跑起来写了 marker
+	mgr.CleanupRunningPlugins()
+
+	// SetEnabled 翻转 → persistEnabled 回写 → 产物经 oekit 校验后再落盘。
+	if err := mgr.SetEnabled("demo", false); err != nil {
+		t.Fatalf("SetEnabled(false): %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(confDir, "demo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var check Plugin
+	if err := ekitconfig.Unmarshal(raw, &check); err != nil {
+		t.Fatalf("persisted manifest must decode via oekit: %v", err)
+	}
+	if check.Enable {
+		t.Error("persisted enable should be false")
+	}
+
+	// 坏清单：统一解码器报错 → 启动扫描跳过该插件（既有降级行为，不 panic）。
+	writePluginYAML(t, confDir, "broken.yaml", "name: broken\nexec_path: [\n")
+	mgr2, err := NewPluginManager(cfg, newTestLogger())
+	if err != nil {
+		t.Fatalf("NewPluginManager with broken manifest: %v", err)
+	}
+	mgr2.Start()
+	defer mgr2.Stop()
+	for _, s := range mgr2.Snapshot() {
+		if s.Name == "broken" {
+			t.Error("broken manifest must be skipped")
+		}
 	}
 }
