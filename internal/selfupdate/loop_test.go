@@ -123,6 +123,10 @@ func newLoopFixture(t *testing.T, version, signMode string) *loopFixture {
 
 func (f *loopFixture) loopConfig(t *testing.T, currentVersion string, fs FileSystem) LoopConfig {
 	t.Helper()
+	// 模拟被升级的主机，不继承运行测试的容器标记。容器用例显式传入自己的文件系统。
+	if fs == nil {
+		fs = fakeFS{}
+	}
 	return LoopConfig{
 		Enabled:            true,
 		ManifestURL:        f.srv.URL + "/manifest.json",
@@ -192,6 +196,14 @@ func TestLoop_UpgradeSuccess(t *testing.T) {
 		if !hasEvent(events, want) {
 			t.Fatalf("missing journal event %q in %+v", want, events)
 		}
+	}
+}
+
+func TestLoop_ContainerCheckUsesHostByDefault(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	loop := NewLoop(LoopConfig{Enabled: true, Dir: t.TempDir()}, nil)
+	if !DetectContainer(loop.fs) {
+		t.Fatal("default filesystem must retain container detection")
 	}
 }
 
