@@ -456,8 +456,14 @@ func (c *Client) Ack(ctx context.Context, agentID, distributionID uint64, status
 	}, nil, nil)
 }
 
+var errPluginUploadConflict = errors.New("plugin upload rejected: ID already bound to different content or project")
+
 // UploadPluginData 把插件原始（已 zlib 压缩的 PluginData）上报到控制面。
-func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []byte) (err error) {
+func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []byte) error {
+	return c.uploadPluginData(ctx, agentID, data, "")
+}
+
+func (c *Client) uploadPluginData(ctx context.Context, agentID uint64, data []byte, upload string) (err error) {
 	if len(data) == 0 {
 		return errors.New("empty plugin payload")
 	}
@@ -472,6 +478,9 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 		Body:   data,
 		Header: func(h http.Header) {
 			h.Set("Content-Type", "application/octet-stream")
+			if upload != "" {
+				h.Set("X-Manage-Plugin-Upload", upload)
+			}
 			if c.agentTokenValue() != "" {
 				h.Set("X-Agent-Token", c.agentTokenValue())
 			}
@@ -495,6 +504,9 @@ func (c *Client) UploadPluginData(ctx context.Context, agentID uint64, data []by
 	}
 	if err := json.Unmarshal(resp.Body, &ack); err != nil || ack.Code == nil {
 		return fmt.Errorf("upload plugin data: missing receipt (HTTP %d)", resp.StatusCode)
+	}
+	if upload != "" && resp.StatusCode == http.StatusConflict && *ack.Code == 1005 {
+		return errPluginUploadConflict
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || *ack.Code != 0 {
 		message := ack.Message
