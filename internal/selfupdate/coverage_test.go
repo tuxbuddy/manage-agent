@@ -229,7 +229,7 @@ func TestLoop_ExpiredCacheIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	l := NewLoop(LoopConfig{Enabled: true, ManifestURL: "https://127.0.0.1:1/manifest.json",
+	l := NewLoop(LoopConfig{Enabled: true, FS: fakeFS{}, ManifestURL: "https://127.0.0.1:1/manifest.json",
 		Channel: "stable", Dir: dir, ExecPath: filepath.Join(dir, "agent"), PrevPath: filepath.Join(dir, "agent.prev")}, nil)
 	if err := l.RunOnce(context.Background()); err == nil {
 		t.Fatal("expected expired cache to be rejected")
@@ -237,7 +237,7 @@ func TestLoop_ExpiredCacheIsRejected(t *testing.T) {
 }
 
 func TestLoop_MissingManifestURL(t *testing.T) {
-	l := NewLoop(LoopConfig{Enabled: true, Dir: t.TempDir()}, nil)
+	l := NewLoop(LoopConfig{Enabled: true, FS: fakeFS{}, Dir: t.TempDir()}, nil)
 	if err := l.RunOnce(context.Background()); err == nil {
 		t.Fatal("expected error for missing manifest url")
 	}
