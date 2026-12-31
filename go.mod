@@ -6,11 +6,11 @@ toolchain go1.27.5
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.55
-	github.com/oekit/concurrency v0.55.7
-	github.com/oekit/core v0.25.5
-	github.com/oekit/logx v0.20.1
+	github.com/oekit/concurrency v0.55.8
+	github.com/oekit/core v0.25.6
+	github.com/oekit/logx v0.20.2
 	github.com/oekit/metrics v0.8.4
-	github.com/oekit/pkg v0.94.3
+	github.com/oekit/pkg v0.94.4
 	github.com/prometheus/client_golang v1.25.0
 	github.com/tuxbuddy/manage-plugins/bpfevent v0.1.0
 	github.com/tuxbuddy/manage-plugins/policy v0.1.0
