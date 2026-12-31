@@ -54,6 +54,10 @@ type Client struct {
 	// 上报（terminal_enabled 字段，manage-service#96 消费）。
 	terminalEnabled atomic.Bool
 
+	// fileManagerEnabled 是 enable_file_manager 的实际生效状态，随心跳上报
+	// （file_manager_enabled 字段；未上报该字段的旧 agent 视为不支持）。
+	fileManagerEnabled atomic.Bool
+
 	// crlETag / crlLastModified 是 CRL 条件请求验证器（#122：CRL 很少变化，
 	// 此前每 30s 固定全量下载最大 1MB 且无抖动）。仅 CRL 刷新 goroutine
 	// 读写，无需加锁。
@@ -110,6 +114,11 @@ func NewClient(cfg config.ControlPlaneConfig) (*Client, error) {
 // SetTerminalEnabled 更新 enable_terminal 的实际生效状态（随心跳上报）。
 func (c *Client) SetTerminalEnabled(enabled bool) {
 	c.terminalEnabled.Store(enabled)
+}
+
+// SetFileManagerEnabled 更新文件管理 worker 的实际生效状态（随心跳上报）。
+func (c *Client) SetFileManagerEnabled(enabled bool) {
+	c.fileManagerEnabled.Store(enabled)
 }
 
 // switchingTransport 是稳定外壳 + 可原子替换的底层 *http.Transport。
@@ -396,8 +405,9 @@ func (c *Client) FetchCRLIfModified(ctx context.Context) ([]byte, bool, error) {
 func (c *Client) Heartbeat(ctx context.Context, agentID uint64, agentVersion string) error {
 	path := fmt.Sprintf("/api/v1/agents/%d/heartbeat", agentID)
 	body := map[string]any{
-		"agent_version":    agentVersion,
-		"terminal_enabled": c.terminalEnabled.Load(), // #115，manage-service#96 消费
+		"agent_version":        agentVersion,
+		"terminal_enabled":     c.terminalEnabled.Load(),    // #115，manage-service#96 消费
+		"file_manager_enabled": c.fileManagerEnabled.Load(), // 文件管理只读能力位
 	}
 	for k, v := range heartbeat.FieldsForAgent(agentID) {
 		body[k] = v

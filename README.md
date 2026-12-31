@@ -33,6 +33,13 @@
   持久 shell 进程（`/bin/bash` 优先），轮询周期 `terminal_poll_interval_ms`（缺省 300ms）。
   会话式 shell（行级），不支持 vim/top 等全屏交互程序；控制面 30 分钟无活动自动关闭会话，
   输入/输出与会话记录保留 7 天。
+- **主机文件管理（只读）**：`GET /api/v1/agents/:id/file-work` 拉取文件请求，
+  `POST .../file-result` 回传小结果（list/stat/read）或下载分块。默认**关闭**，需要
+  `enable_file_manager: true`；只支持 `list` / `stat` / `read` / `download`，没有写路径。
+  `file_root` 指定读取落地根（裸机 `"/"`；容器内挂载宿主根到 `/host` 后填 `"/host"`），
+  请求路径按宿主机绝对路径语义解析；符号链接逐段重落地，内置拒绝清单
+  （`/proc` `/sys` `/dev` `/var/lib/kubelet` `/var/lib/docker` `/var/lib/containerd`）
+  不可移除，可用 `file_deny_paths` 追加；下载单文件默认上限 64 MiB（硬上限 512 MiB）。
 - **身份持久化**：`<data_dir>/http-agent-state.json` 保存 agent_id 与令牌；证书默认写到
   `<data_dir>/client.crt|client.key`，重启后直接复用，不再重复注册。
 
@@ -50,6 +57,12 @@ control_plane:
   execute_commands: false            # 远程命令执行默认关闭；确认控制面鉴权后再开启
   enable_terminal: false             # 远程终端（会话式 shell）；需 execute_commands 同时为 true
   terminal_poll_interval_ms: 300     # 终端输入/输出轮询周期（毫秒，最小 100）
+  enable_file_manager: false         # 主机文件管理（只读 list/stat/read/download），默认关闭
+  file_root: "/"                     # 读取落地根：裸机 "/"；k8s 挂宿主根到 /host 后填 "/host"
+  file_deny_paths: []                # 追加拒绝路径前缀（内置 /proc /sys /dev /var/lib/kubelet 等不可移除）
+  file_poll_interval_ms: 1000        # 文件请求轮询周期（毫秒，最小 200）
+  file_idle_poll_interval_ms: 3000   # 无请求时的空闲轮询周期（毫秒）
+  file_download_max_bytes: 67108864  # 单文件下载上限（缺省 64 MiB，硬上限 512 MiB）
   command_poll_interval_sec: 5       # 命令任务轮询周期（最小 2 秒）
   command_workers: 2                 # 并发执行数（1~8）
   # command_work_dir: /opt/manage-agent/data

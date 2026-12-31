@@ -301,6 +301,25 @@ type ControlPlaneConfig struct {
 	// 服务端 TERMINAL_LONG_POLL_ENABLED 同步打开，否则服务端忽略该参数、
 	// 行为退化为短轮询 + 自适应间隔）。缺省 false。
 	TerminalLongPoll bool `yaml:"terminal_long_poll" json:"terminal_long_poll,omitempty"`
+	// EnableFileManager 为 true 时开启只读文件管理 worker（轮询 file-work，
+	// 执行 list / stat / read / download 四种只读操作）。默认关闭：
+	// 在线读取宿主机文件属于敏感能力，需按节点显式开启。
+	EnableFileManager bool `yaml:"enable_file_manager" json:"enable_file_manager,omitempty"`
+	// FileRoot 是文件管理的路径根：裸机 / systemd 填 "/"；k8s 容器把宿主根
+	// 挂到 /host 后填 "/host"。留空回退 "/"。所有读取都限制在该根之内，
+	// 符号链接按该根重新落地（绝对链接不按容器根解析）。
+	FileRoot string `yaml:"file_root" json:"file_root,omitempty"`
+	// FileDenyPaths 追加拒绝路径（宿主机逻辑路径前缀，如 "/var/log/private"），
+	// 与内置拒绝清单（/proc /sys /dev /var/lib/kubelet /var/lib/docker
+	// /var/lib/containerd）合并；内置项不可通过配置移除。
+	FileDenyPaths []string `yaml:"file_deny_paths" json:"file_deny_paths,omitempty"`
+	// FilePollIntervalMs 文件工作轮询周期（毫秒）；缺省 1000，最小 200。
+	FilePollIntervalMs int `yaml:"file_poll_interval_ms" json:"file_poll_interval_ms,omitempty"`
+	// FileIdlePollIntervalMs 上一轮没有文件请求时的空闲轮询周期（毫秒）；
+	// 缺省 3000。
+	FileIdlePollIntervalMs int `yaml:"file_idle_poll_interval_ms" json:"file_idle_poll_interval_ms,omitempty"`
+	// FileDownloadMaxBytes 单文件下载上限（字节）；缺省 64 MiB，硬上限 512 MiB。
+	FileDownloadMaxBytes int64 `yaml:"file_download_max_bytes" json:"file_download_max_bytes,omitempty"`
 	// CommandHostRoot 非空时命令 chroot 到该目录后执行，通常填容器里挂载的
 	// 宿主机根（k8s DaemonSet 为 /host）。为空则在容器内执行（上游默认行为）。
 	// 主机排障类命令（df / tail /var/log / journalctl）只有切到宿主机根才有意义。
@@ -550,6 +569,10 @@ func DefaultConfig() *Config {
 			// 空闲轮询周期缺省 2000ms（#115 决策点 D1 采纳建议值）：空闲快轮询
 			// 没有业务价值，直接改默认值并把空闲请求量降到 1/6.7。
 			TerminalIdlePollIntervalMs: 2000,
+			FileRoot:                   "/",
+			FilePollIntervalMs:         1000,
+			FileIdlePollIntervalMs:     3000,
+			FileDownloadMaxBytes:       64 << 20,
 			OpsPollIntervalSec:         10,
 			OpsApplyRoot:               "/",
 			// 结果 Outbox 默认开启：结果先落盘再回传，断线/重启后补发。

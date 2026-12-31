@@ -155,6 +155,16 @@ control_plane:
   terminal_poll_interval_ms: 300          # 活跃会话时的轮询间隔（最小 100）
   terminal_idle_poll_interval_ms: 2000    # 无会话时的空闲轮询间隔；显式 0 = 跟随上一项（旧行为）
   terminal_long_poll: false               # 服务端 TERMINAL_LONG_POLL_ENABLED 开启时一并开启
+  # 主机文件管理（只读）：list / stat / read / download，没有写路径。默认关闭；
+  # 开启后心跳上报 file_manager_enabled=true，控制台才放行该节点的文件请求。
+  enable_file_manager: false
+  file_root: "/"                          # 读取落地根：裸机 "/"；容器挂宿主根到 /host 后填 "/host"
+  # 追加拒绝路径（宿主机逻辑路径前缀）；内置 /proc /sys /dev /var/lib/kubelet
+  # /var/lib/docker /var/lib/containerd 不可通过配置移除。
+  file_deny_paths: []
+  file_poll_interval_ms: 1000             # 活跃轮询间隔（毫秒，最小 200）
+  file_idle_poll_interval_ms: 3000        # 上一轮无请求时的空闲轮询间隔（毫秒）
+  file_download_max_bytes: 67108864       # 单文件下载上限（缺省 64 MiB，硬上限 512 MiB）
   command_poll_interval_sec: 5
   command_workers: 2
   command_work_dir: ""

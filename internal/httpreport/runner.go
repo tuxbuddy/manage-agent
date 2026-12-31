@@ -387,6 +387,49 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			"long_poll", cfg.TerminalLongPoll)
 	}
 
+	// 主机文件管理（只读）：独立门控 enable_file_manager（默认关），
+	// 轮询 file-work 执行 list / stat / read / download，所有路径限制在 file_root 内。
+	if cfg.EnableFileManager {
+		fileRoot := strings.TrimSpace(cfg.FileRoot)
+		if fileRoot == "" {
+			fileRoot = "/"
+		}
+		if info, err := os.Stat(fileRoot); err != nil || !info.IsDir() {
+			log.Warn("file_root is not a directory; file manager disabled",
+				"file_root", fileRoot, logx.ErrKey, err)
+		} else {
+			fileInterval := time.Duration(cfg.FilePollIntervalMs) * time.Millisecond
+			if fileInterval <= 0 {
+				fileInterval = defaultFilePollInterval
+			}
+			if fileInterval < minFilePollInterval {
+				fileInterval = minFilePollInterval
+			}
+			fileIdle := time.Duration(cfg.FileIdlePollIntervalMs) * time.Millisecond
+			maxDownload := cfg.FileDownloadMaxBytes
+			if maxDownload <= 0 {
+				maxDownload = fileDownloadDefaultMax
+			}
+			if maxDownload > fileDownloadHardMax {
+				maxDownload = fileDownloadHardMax
+			}
+			fileWorker := newFileWorker(client, ids.id, fileRoot, cfg.FileDenyPaths, maxDownload, log)
+			fileWorker.setPollOptions(fileInterval, fileIdle)
+			// 实际生效状态随心跳上报（file_manager_enabled）。
+			client.SetFileManagerEnabled(true)
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				fileWorker.loop(runCtx)
+			}()
+			log.Info("file manager enabled",
+				"file_root", fileRoot,
+				"poll_interval", fileInterval,
+				"idle_poll_interval", fileIdle,
+				"max_download_bytes", maxDownload)
+		}
+	}
+
 	// 仓库下发应用独立成环：ApplyRepository 会写文件并执行 shell 命令，
 	// 放主循环会阻塞心跳与退出响应（此前单轮最长可拖住约 60s）。
 	loops.Add(1)

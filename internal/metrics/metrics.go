@@ -281,6 +281,10 @@ func CPOp(method, path string) string {
 		return "terminal_poll"
 	case "terminal-output":
 		return "terminal_output"
+	case "file-work":
+		return "file_poll"
+	case "file-result":
+		return "file_result"
 	case "metrics":
 		return "metrics_push"
 	case "topk":
