@@ -148,7 +148,7 @@ class Gateway(BaseHTTPRequestHandler):
                 seen.stats["forced_503"] += 1
             self.send_error(503, "controlled interruption")
             return
-        c = http.client.HTTPConnection(self.server.backend, 18080, timeout=15)
+        c = http.client.HTTPConnection(self.server.backend, 8080, timeout=15)
         try:
             headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "accept-encoding")}
             c.request(self.command, self.path, body, headers)

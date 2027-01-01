@@ -48,7 +48,7 @@ func stamp() string {
 }
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:18080", "listen address")
+	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
 	flag.StringVar(&marksPath, "marks", "/smoke/work/marks.log", "marks file path")
 	flag.Parse()
 

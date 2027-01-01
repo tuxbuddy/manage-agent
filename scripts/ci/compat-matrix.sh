@@ -48,7 +48,7 @@ log:
   output: stdout
 control_plane:
   enabled: true
-  base_url: "http://127.0.0.1:18080"
+  base_url: "http://127.0.0.1:8080"
   register_token: "smoke-register-token"
   heartbeat_interval_sec: 5
   execute_commands: false

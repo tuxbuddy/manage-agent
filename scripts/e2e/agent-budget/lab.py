@@ -66,11 +66,11 @@ class Control:
 
     def __init__(self, ip, password):
         self.ip = ip
-        wait("service", lambda: get(ip, 18080, "/health"), 120)
+        wait("service", lambda: get(ip, 8080, "/readyz"), 120)
         self.token = self.api("auth/login", dict(username="admin", password=password))["token"]
 
     def api(self, path, data=None):
-        c = http.client.HTTPConnection(self.ip, 18080, timeout=10)
+        c = http.client.HTTPConnection(self.ip, 8080, timeout=10)
         try:
             headers = {"Content-Type": "application/json"}
             if self.token:
@@ -212,7 +212,7 @@ class Lab:
         self.stack = stack
         password = "Te!9" + secrets.token_hex(12)
         env = dict(CONFIG_PATH="/etc/manage/config.yaml", SERVER_MODE="release",
-                   SERVER_HOST="0.0.0.0", SERVER_PORT=18080, MIGRATION_MODE="auto",
+                   SERVER_HOST="0.0.0.0", SERVER_PORT=8080, MIGRATION_MODE="auto",
                    DB_DRIVER="sqlite", DB_NAME="/data/budget.db", REDIS_ADDR="", LOG_LEVEL="warn",
                    ARTIFACT_ROOT="/data/artifacts", REPOSITORY_PUBLISH_ROOT="/data/publish",
                    AI_ATTACHMENT_DIR="/data/ai-attachments", AI_SERVICE_BASE_URL="",
@@ -227,7 +227,7 @@ class Lab:
         self.echo = endpoint(stack, self.bridge, Echo)
 
     def histogram_counts(self):
-        c = http.client.HTTPConnection(self.api.ip, 18080, timeout=10)
+        c = http.client.HTTPConnection(self.api.ip, 8080, timeout=10)
         counts = dict(accepted=0, duplicate=0, stale=0)
         try:
             c.request("GET", "/metrics", headers={"Authorization": "Bearer " + self.meter_token})

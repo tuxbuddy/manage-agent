@@ -89,11 +89,11 @@ log "install phase OK (layout verified; systemd shimmed explicitly)"
 
 # --- 2. 桩控制面 + agent 运行时 -------------------------------------------
 rm -f "$MARKS"
-"$BIN/stub-control-plane" -addr 127.0.0.1:18080 -marks "$MARKS" > "$WORK/stub.log" 2>&1 &
+"$BIN/stub-control-plane" -addr 127.0.0.1:8080 -marks "$MARKS" > "$WORK/stub.log" 2>&1 &
 STUB_PID=$!
 # 等桩监听（bash /dev/tcp 探测，避免依赖 curl 这类非必装工具）。
 for i in $(seq 1 50); do
-    (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null && break
+    (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && break
     [ "$i" = 50 ] && fail "stub control plane did not start"
     sleep 0.2
 done

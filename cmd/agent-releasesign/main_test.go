@@ -53,7 +53,7 @@ func TestSignManifestRoundTrip(t *testing.T) {
 	manifestJSON, pubPEM, err := signManifest(options{
 		binary: bin, version: "0.3.0", os: "linux", arch: "arm64",
 		// https：本 PR 基于 main（validateReleaseURL 只认 https），且 https 在 #45 放行 http 后依然合法。
-		url: "https://10.0.0.1:18080/api/v1/agent-releases/artifacts/abc",
+		url: "https://10.0.0.1:8080/api/v1/agent-releases/artifacts/abc",
 		key: keyPath, channel: "stable", notes: "rc1",
 		now: now,
 	})
