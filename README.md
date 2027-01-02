@@ -264,6 +264,10 @@ control_plane:
   allow_upgrade: false          # 替换二进制并退出，由 systemd 拉起
   allow_restart: false          # 退出进程，由 supervisor 拉起
   allow_package_install: false  # dnf/apt 安装/卸载
+  allow_patch_apply: false  # 仅原生 Linux Agent，须同时开启 enable_inventory
+  allow_reboot: false       # 单独授权，重启后校验 boot_id
+  allow_file_distribute: false
+  distribution_roots: []    # 仅允许已存在的专用目录，例如 ["/srv/delivery"]
   enable_metrics: true          # 每 60s 上报 CPU/内存/磁盘/网络指标
   metrics_interval_sec: 60
   metrics_host_root: ""         # 容器内采集宿主机口径：宿主根只读挂载（/:/host:ro）后配 /host
@@ -283,6 +287,21 @@ control_plane:
 - `config_push` 只接受绝对路径且拒绝 `..`，刷新命令有 allowlist；
 - `package_install` 校验包名字符并只调用 apt-get/dnf/yum；
 - `run_artifact` 支持 sha256 校验、进程组超时与输出截断。
+
+### 控制台作业、文件分发和补丁
+
+升级二进制不会更改节点策略。`enable_ops` 控制任务轮询。开启 `enable_inventory` 后，节点在清单里发送 `workflow_capabilities`，每次领取任务还会报告当时可用的动作。关闭某个开关后重启 Agent，新清单会撤销相应能力。节点仍会检查本地路径、命令和超时策略。拒绝执行时上报 `denied` 及原因。
+
+| 能力 | 节点要求 | 执行与核验 |
+|---|---|---|
+| `patch.assess` | 原生 Linux，能识别 apt、dnf 或 yum | 只上传包清单。Manage 负责比较版本 |
+| `patch.apply` | 另开 `allow_patch_apply`，有相应系统权限 | 先核对已安装版本，固定目标版本安装。回传安装前后版本、退出码，并唤醒清单采集。RPM 包需要完整 release |
+| `reboot` | 原生 Linux、可读启动标识，另开 `allow_reboot` | 只响应单独审批的重启任务。延迟至少一分钟，重启后的新清单和心跳供 Manage 复核 |
+| `file.distribute` | 另开 `allow_file_distribute`，配置至少一个 `distribution_roots` 目录 | 只收受管物料和绝对路径，核对 SHA-256 后在同一目录原子替换。仅支持 `0600` 和 `0644` |
+
+文件分发目录应专用、预先创建，避免其他账号写入。按需给节点授权并等待新清单，默认关闭所有新增写操作。脚本沿用 `run_artifact`，该能力随运维轮询已有的执行策略生效。保留任务编号、版本和回执，用于检查执行时的配置及策略。包安装失败后先核对新清单，避免重复安装。
+
+仓内 `go test ./internal/httpreport` 覆盖开关、回执、路径和版本约束。Linux 原生测试用独立测试目录里的模拟包管理器及本地 HTTP 物料服务，测试期间无需在宿主机安装软件或重启。
 
 ## 许可证
 

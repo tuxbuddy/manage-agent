@@ -340,6 +340,14 @@ type ControlPlaneConfig struct {
 	AllowRestart bool `yaml:"allow_restart" json:"allow_restart,omitempty"`
 	// AllowPackageInstall 允许 package_install 动作（dnf/apt）。
 	AllowPackageInstall bool `yaml:"allow_package_install" json:"allow_package_install,omitempty"`
+	// AllowPatchApply 允许 patch_apply 动作（按版本安装补丁包并回执前后版本）。
+	// 与 allow_package_install 独立，默认关闭。
+	AllowPatchApply bool `yaml:"allow_patch_apply" json:"allow_patch_apply,omitempty"`
+	// AllowReboot 允许 reboot 动作（计划重启节点，供补丁治理使用）。默认关闭。
+	AllowReboot bool `yaml:"allow_reboot" json:"allow_reboot,omitempty"`
+	// AllowFileDistribute 允许 file_distribute 动作（下载制品并落盘到目标路径）。默认关闭。
+	AllowFileDistribute bool     `yaml:"allow_file_distribute" json:"allow_file_distribute,omitempty"`
+	DistributionRoots   []string `yaml:"distribution_roots" json:"distribution_roots,omitempty"`
 	// AllowPluginManagement 允许 plugin_action 动作（插件查询/运行/停止/启停/安装/卸载并回写 YAML）。
 	// 修改本地插件配置属于高危能力，默认关闭。
 	AllowPluginManagement bool `yaml:"allow_plugin_management" json:"allow_plugin_management,omitempty"`

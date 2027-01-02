@@ -27,7 +27,7 @@ var exitProcess = func(code int) { os.Exit(code) }
 
 func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
-	pol *policy.Engine, ob *outbox.Store,
+	pol *policy.Engine, ob *outbox.Store, refresh chan<- struct{},
 ) {
 	// 升级对账（issue #4）：进程启动后先结清上次升级留下的 pending
 	// 记录（确认新版本存活 / 恢复回滚点），再开始领任务。
@@ -54,7 +54,7 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 		if id == 0 {
 			return
 		}
-		tasks, err := client.OpsTasks(ctx, id, 5)
+		tasks, err := client.opsTasks(ctx, id, 5, workflowCapabilities(cfg))
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Warn("pull ops tasks failed", logx.ErrKey, err)
@@ -77,6 +77,12 @@ func runOpsLoop(ctx context.Context, client *Client, agentID func() uint64,
 			report, restart := executeOpsTask(ctx, cfg, dataDir, task, client, id, log, plugins, pol)
 			metrics.ObserveOps(report.Status, time.Since(opsStarted))
 			deliverOpsReport(ctx, ob, client, id, task.TargetID, report, log)
+			if cfg.EnableInventory && task.Action == "patch_apply" && report.Status != OpsStatusDenied {
+				select {
+				case refresh <- struct{}{}:
+				default:
+				}
+			}
 			if restart {
 				log.Info("restarting agent after ops task", "target_id", task.TargetID)
 				time.Sleep(500 * time.Millisecond)
@@ -333,7 +339,7 @@ func sleepAfter(ctx context.Context, d time.Duration) bool {
 // runInventoryLoop 周期采集并上传清单。
 func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64,
 	cfg config.ControlPlaneConfig, dataDir string, log logx.Logger, plugins PluginController,
-	pluginServer *dc.Server,
+	pluginServer *dc.Server, refresh <-chan struct{},
 ) {
 	interval := time.Duration(cfg.InventoryIntervalSec) * time.Second
 	if interval < 5*time.Minute {
@@ -342,11 +348,12 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 	go runInventoryCollectorLoop(ctx, client, agentID, interval, inventoryUploadRetryInit, log,
 		func() Inventory {
 			inventory := CollectInventory(dataDir, plugins)
+			inventory.WorkflowCapabilities = workflowCapabilities(cfg)
 			// 合并数据通道的实连握手登记（issue #6）：negotiated_sdk_version 让
 			// 控制面看到「manifest 声明版本 vs 实连协商版本」的对账结果。
 			mergeSDKRegistrations(inventory.Plugins, pluginServer)
 			return inventory
-		})
+		}, refresh)
 }
 
 // runInventoryCollectorLoop 采集与上传解耦的清单循环（#118）：上传失败只
@@ -354,8 +361,13 @@ func runInventoryLoop(ctx context.Context, client *Client, agentID func() uint64
 // 30 秒整轮重采集（rpm -qa ×2 的空转）；上传成功或常规采集间隔到期后才
 // 重新采集。agentID()==0 时按短退避等待身份就绪（#108 口径）。
 func runInventoryCollectorLoop(ctx context.Context, client *Client, agentID func() uint64,
-	interval, retryInit time.Duration, log logx.Logger, collect func() Inventory,
+	interval, retryInit time.Duration, log logx.Logger, collect func() Inventory, triggers ...<-chan struct{},
 ) {
+	var refresh <-chan struct{}
+	if len(triggers) > 0 {
+		refresh = triggers[0]
+	}
+
 	if interval <= 0 {
 		interval = 6 * time.Hour
 	}
@@ -366,6 +378,20 @@ func runInventoryCollectorLoop(ctx context.Context, client *Client, agentID func
 	var pending *Inventory    // 已采集待上传的清单；nil = 需要重新采集
 	var collectedAt time.Time // 本轮采集开始时间（时长指标口径：采集→上传）
 	var nextCollect time.Time
+	wait := func(delay time.Duration) bool {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-refresh:
+			pending = nil
+			backoff = retryInit
+			return true
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -387,13 +413,13 @@ func runInventoryCollectorLoop(ctx context.Context, client *Client, agentID func
 			pending = nil
 			backoff = retryInit
 			// 上传成功：睡到常规采集到期点，下一轮落回常规周期。
-			if !sleepAfter(ctx, time.Until(nextCollect)) {
+			if !wait(time.Until(nextCollect)) {
 				return
 			}
 			continue
 		}
 		// 仅重试上传：退避按指数拉长（+抖动），封顶 10 分钟。
-		if !sleepAfter(ctx, jitterInterval(backoff)) {
+		if !wait(jitterInterval(backoff)) {
 			return
 		}
 		backoff *= 2

@@ -36,7 +36,13 @@ type OpsReport struct {
 
 // OpsTasks 领取本节点待执行目标。
 func (c *Client) OpsTasks(ctx context.Context, agentID uint64, limit int) ([]OpsTask, error) {
+	return c.opsTasks(ctx, agentID, limit, WorkflowCapabilities{})
+}
+func (c *Client) opsTasks(ctx context.Context, agentID uint64, limit int, caps WorkflowCapabilities) ([]OpsTask, error) {
 	path := fmt.Sprintf("/api/v1/agents/%d/ops-tasks?limit=%d", agentID, limit)
+	if active := caps.manifest(); active != "" {
+		path += "&workflow_capabilities=" + active
+	}
 	var payload struct {
 		List []OpsTask `json:"list"`
 	}
@@ -146,14 +152,15 @@ type InventoryPCIDevice struct {
 
 // Inventory 是清单上报载荷。
 type Inventory struct {
-	OSKernel   string               `json:"os_kernel"`
-	CPUCount   int                  `json:"cpu_count"`
-	MemoryKB   uint64               `json:"memory_kb"`
-	DiskKB     uint64               `json:"disk_kb"`
-	Packages   []InventoryPackage   `json:"packages"`
-	Patches    []InventoryPatch     `json:"patches"`
-	Plugins    []InventoryPlugin    `json:"plugins"`
-	SystemArgs []InventorySystemArg `json:"system_args"`
+	WorkflowCapabilities WorkflowCapabilities `json:"workflow_capabilities"`
+	OSKernel             string               `json:"os_kernel"`
+	CPUCount             int                  `json:"cpu_count"`
+	MemoryKB             uint64               `json:"memory_kb"`
+	DiskKB               uint64               `json:"disk_kb"`
+	Packages             []InventoryPackage   `json:"packages"`
+	Patches              []InventoryPatch     `json:"patches"`
+	Plugins              []InventoryPlugin    `json:"plugins"`
+	SystemArgs           []InventorySystemArg `json:"system_args"`
 	// 主机资产四类（原版主机详情页签），采集见 inventory_assets.go。
 	Users []InventoryUser      `json:"users"`
 	NICs  []InventoryNIC       `json:"nics"`
