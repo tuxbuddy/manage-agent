@@ -2,6 +2,7 @@ package httpreport
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -116,6 +117,12 @@ func executeOpsTask(ctx context.Context, cfg config.ControlPlaneConfig, dataDir 
 		report, restartAfter = executeRunArtifact(runCtx, cfg, dataDir, task, client, agentID, log, pol)
 	case "package_install":
 		report, restartAfter = executePackageInstall(runCtx, cfg, task, pol)
+	case "patch_apply":
+		report, restartAfter = executePatchApply(runCtx, cfg, task, pol)
+	case "reboot":
+		report, restartAfter = executeReboot(runCtx, cfg, task, pol)
+	case "file_distribute":
+		report, restartAfter = executeFileDistribute(runCtx, cfg, dataDir, task, client, agentID, log, pol)
 	case "file_pull":
 		report, restartAfter = executeFilePull(runCtx, dataDir, task, client, agentID, log, pol)
 	case "plugin_action":
@@ -1337,4 +1344,382 @@ func killProcessGroup(cmd *exec.Cmd, done <-chan error) {
 		signalGroup(cmd, syscall.SIGKILL)
 		<-done
 	}
+}
+
+// patchPackageSpec contains a pinned release and the reviewed precondition.
+type patchPackageSpec struct {
+	Expected string `json:"expected"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+}
+
+type patchApplyPayload struct {
+	Packages   []patchPackageSpec `json:"packages"`
+	TimeoutSec int                `json:"timeout_sec"`
+}
+
+const bootArg = "kernel.random.boot_id"
+
+var bootIDPattern = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
+
+func bootID() string {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	id := strings.TrimSpace(string(raw))
+	if err != nil || !bootIDPattern.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+func disabledWorkflow(detail string) (OpsReport, bool) {
+	return deniedOps(policy.Decision{Reason: "action_disabled", Detail: detail}), false
+}
+
+var patchNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
+var patchVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+~-]{0,127}$`)
+
+// executePatchApply 精确版本安装补丁包：独立于 package_install 的开关与语义，
+// 返回安装前后版本作为证据。默认关闭，且需通过节点本地策略 CheckCommand。
+func executePatchApply(ctx context.Context, cfg config.ControlPlaneConfig, task OpsTask, pol *policy.Engine) (OpsReport, bool) {
+	if !cfg.AllowPatchApply {
+		return disabledWorkflow("patch_apply is disabled by control_plane.allow_patch_apply")
+	}
+	var payload patchApplyPayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid patch_apply payload: " + err.Error())
+	}
+	if !cfg.EnableInventory || hostRootEnv() != "" {
+		return disabledWorkflow("patch_apply requires a native agent with inventory enabled")
+	}
+	for _, p := range payload.Packages {
+		if !patchVersionPattern.MatchString(p.Expected) {
+			return failed("missing or invalid reviewed version")
+		}
+	}
+	pm := detectPackageManager()
+	if pm == "" {
+		return failed("no supported package manager (apt-get/dnf/yum)")
+	}
+	command, cerr := buildPatchInstallCommand(pm, payload.Packages)
+	if cerr != nil {
+		return failed(cerr.Error())
+	}
+	if d := pol.CheckCommand(command); !d.Allowed {
+		return deniedOps(d), false
+	}
+	before := queryInstalledVersions(ctx, pm, payload.Packages)
+	for _, p := range payload.Packages {
+		if before[p.Name] != p.Expected {
+			return failed("installed version differs from the approved inventory for " + p.Name)
+		}
+	}
+	timeout := 10 * time.Minute
+	if payload.TimeoutSec > 0 && payload.TimeoutSec <= 3600 {
+		timeout = time.Duration(payload.TimeoutSec) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	execution := ExecuteCommand(runCtx, os.TempDir(), command, timeout, 256<<10)
+	after := queryInstalledVersions(ctx, pm, payload.Packages)
+	result, _ := json.Marshal(map[string]any{
+		"command": command, "exit_code": execution.ExitCode, "output": execution.Output,
+		"truncated": strings.Contains(execution.Output, "[output truncated]"),
+		"before":    before, "after": after, "reboot_required": pathExists("/var/run/reboot-required"),
+	})
+	status := "success"
+	message := "patch apply finished"
+	for _, p := range payload.Packages {
+		if after[p.Name] != p.Version {
+			status = "failed"
+			message = "installed version differs from the pinned release for " + p.Name
+			break
+		}
+	}
+	if execution.ExitCode != 0 {
+		status = "failed"
+		message = fmt.Sprintf("package manager exited with code %d", execution.ExitCode)
+	}
+	return OpsReport{Status: status, Message: message, Result: result}, false
+}
+
+// queryInstalledVersions 查询当前已安装版本（rpm / dpkg），失败项留空不伪造。
+func queryInstalledVersions(ctx context.Context, pm string, pkgs []patchPackageSpec) map[string]string {
+	out := make(map[string]string, len(pkgs))
+	for _, p := range pkgs {
+		if ctx.Err() != nil || !patchNamePattern.MatchString(p.Name) {
+			break
+		}
+		q, cancel := context.WithTimeout(ctx, 10*time.Second)
+		cmd := exec.CommandContext(q, "rpm", "-q", "--qf", "%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n", "--", p.Name)
+		if pm == "apt" {
+			cmd = exec.CommandContext(q, "dpkg-query", "-W", "-f=${db:Status-Abbrev}|${Version}\n", "--", p.Name)
+		}
+		b, err := cmd.Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		version := strings.TrimSpace(string(b))
+		if pm == "apt" {
+			status, v, ok := strings.Cut(version, "|")
+			if !ok || !strings.HasPrefix(status, "ii") {
+				continue
+			}
+			version = v
+		} else {
+			version = strings.TrimPrefix(version, "0:")
+		}
+		if patchVersionPattern.MatchString(version) {
+			out[p.Name] = version
+		}
+	}
+	return out
+}
+
+// A scheduled shutdown is not a reboot confirmation. The next inventory must
+// carry a different kernel boot identifier.
+type rebootPayload struct {
+	DelaySec int `json:"delay_sec"`
+}
+
+// executeReboot 计划重启节点。默认关闭（allow_reboot），需过节点本地策略
+// CheckCommand；使用 shutdown -r 延迟执行，保证回执先送达控制面。
+func executeReboot(ctx context.Context, cfg config.ControlPlaneConfig, task OpsTask, pol *policy.Engine) (OpsReport, bool) {
+	if !cfg.AllowReboot {
+		return disabledWorkflow("reboot is disabled by control_plane.allow_reboot")
+	}
+	var payload rebootPayload
+	if len(task.Payload) > 0 && string(task.Payload) != "" {
+		if err := json.Unmarshal(task.Payload, &payload); err != nil {
+			return failed("invalid reboot payload: " + err.Error())
+		}
+	}
+	if payload.DelaySec < 60 || payload.DelaySec > 3600 {
+		return failed("delay_sec must be between 60 and 3600")
+	}
+	id := bootID()
+	if id == "" || !cfg.EnableInventory || hostRootEnv() != "" {
+		return disabledWorkflow("reboot requires a native agent with boot identity and inventory")
+	}
+	command := fmt.Sprintf("shutdown -r +%d", (payload.DelaySec+59)/60)
+	if d := pol.CheckCommand(command); !d.Allowed {
+		return deniedOps(d), false
+	}
+	execution := ExecuteCommand(ctx, os.TempDir(), command, 15*time.Second, 4096)
+	result, _ := json.Marshal(map[string]any{
+		"command": command, "exit_code": execution.ExitCode, "output": execution.Output,
+		"delay_sec": payload.DelaySec, "boot_id": id,
+	})
+	if execution.ExitCode != 0 {
+		return OpsReport{Status: "failed", Message: fmt.Sprintf("reboot schedule exited with code %d", execution.ExitCode), Result: result}, false
+	}
+	return OpsReport{Status: "success", Message: "reboot scheduled", Result: result}, false
+}
+
+// detectPackageManager 返回节点可用的包管理器：apt / dnf / yum，空 = 不支持。
+func detectPackageManager() string {
+	switch {
+	case pathExists("/usr/bin/apt-get") || pathExists("/bin/apt-get"):
+		return "apt"
+	case pathExists("/usr/bin/dnf") || pathExists("/bin/dnf"):
+		return "dnf"
+	case pathExists("/usr/bin/yum") || pathExists("/bin/yum"):
+		return "yum"
+	}
+	return ""
+}
+
+// buildPatchInstallCommand 根据包管理器与补丁清单构造安装命令（纯函数，便于单测）。
+// Never fall back to the unversioned package name.
+func buildPatchInstallCommand(pm string, pkgs []patchPackageSpec) (string, error) {
+	if len(pkgs) == 0 || len(pkgs) > 200 {
+		return "", errors.New("expected 1-200 pinned packages")
+	}
+	seen := map[string]bool{}
+	specs := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		if !patchNamePattern.MatchString(p.Name) || !patchVersionPattern.MatchString(p.Version) || seen[p.Name] {
+			return "", errors.New("invalid or duplicate pinned package")
+		}
+		seen[p.Name] = true
+		switch pm {
+		case "apt":
+			specs = append(specs, p.Name+"="+p.Version)
+		case "dnf", "yum":
+			_, rel, ok := strings.Cut(p.Version, "-")
+			if !ok || rel == "" {
+				return "", errors.New("rpm release is required")
+			}
+			specs = append(specs, p.Name+"-"+p.Version)
+		default:
+			return "", fmt.Errorf("unsupported package manager %q", pm)
+		}
+	}
+	if pm == "apt" {
+		return "DEBIAN_FRONTEND=noninteractive apt-get install -y -- " + strings.Join(specs, " "), nil
+	}
+	return pm + " install -y -- " + strings.Join(specs, " "), nil
+}
+
+// fileDistributePayload 文件分发入参：下载 artifact 并落盘到 target_path。
+type fileDistributePayload struct {
+	ArtifactID uint64 `json:"artifact_id"`
+	URL        string `json:"url"`
+	SHA256     string `json:"sha256"`
+	Filename   string `json:"filename"`
+	TargetPath string `json:"target_path"`
+	Mode       string `json:"mode"`
+	TimeoutSec int    `json:"timeout_sec"`
+}
+
+// executeFileDistribute 下载制品、校验 sha256、原子落盘到目标路径。
+// 默认关闭（allow_file_distribute），目标路径需过本地策略 CheckPathWrite。
+func executeFileDistribute(ctx context.Context, cfg config.ControlPlaneConfig, dataDir string, task OpsTask,
+	client *Client, agentID uint64, log logx.Logger, pol *policy.Engine,
+) (OpsReport, bool) {
+	if !cfg.AllowFileDistribute {
+		return disabledWorkflow("file_distribute is disabled by control_plane.allow_file_distribute")
+	}
+	var payload fileDistributePayload
+	if err := json.Unmarshal(task.Payload, &payload); err != nil {
+		return failed("invalid file_distribute payload: " + err.Error())
+	}
+	target := strings.TrimSpace(payload.TargetPath)
+	root, rel, ok := distributionPath(cfg.DistributionRoots, target)
+	if !ok {
+		return disabledWorkflow("target_path must be below a configured distribution root")
+	}
+	if digest, err := hex.DecodeString(payload.SHA256); err != nil || len(digest) != sha256.Size || payload.ArtifactID == 0 || payload.URL != "" {
+		return failed("managed artifact and SHA-256 are required")
+	}
+	mode := os.FileMode(0644)
+	switch payload.Mode {
+	case "", "0644":
+	case "0600":
+		mode = 0600
+	default:
+		return failed("mode must be 0600 or 0644")
+	}
+	if d := pol.CheckPathWrite(target); !d.Allowed {
+		return deniedOps(d), false
+	}
+	timeout := time.Duration(payload.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	if d := pol.CheckTimeout(timeout); !d.Allowed {
+		return deniedOps(d), false
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dir := artifactDirectory(cfg, dataDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return failed("create artifact directory: " + err.Error())
+	}
+	workDir, err := os.MkdirTemp(dir, "distribution-*")
+	if err != nil {
+		return failed("create work dir: " + err.Error())
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+	tmp := filepath.Join(workDir, "payload.bin")
+	if err := downloadTaskArtifact(runCtx, client, agentID, payload.ArtifactID, "", tmp); err != nil {
+		return failed("download artifact: " + err.Error())
+	}
+	if err := verifySHA256(tmp, payload.SHA256); err != nil {
+		return failed(err.Error())
+	}
+	size, err := placeArtifact(tmp, root, rel, mode)
+	if err != nil {
+		return failed("install artifact: " + err.Error())
+	}
+	result, _ := json.Marshal(map[string]any{
+		"target_path": target, "bytes": size, "mode": fmt.Sprintf("%04o", mode), "sha256": payload.SHA256,
+	})
+	log.Info("file_distribute finished", "target", target, "bytes", size)
+	return OpsReport{Status: "success", Message: "file distributed", Result: result}, false
+}
+
+// Both the allowlist and the local path policy must permit the destination.
+// Directory descriptors protect the final rename against concurrent path swaps.
+func distributionPath(roots []string, target string) (string, string, bool) {
+	if !filepath.IsAbs(target) || filepath.Clean(target) != target {
+		return "", "", false
+	}
+	for _, root := range roots {
+		root = filepath.Clean(root)
+		if !filepath.IsAbs(root) || filepath.Dir(root) == root {
+			continue
+		}
+		rel, err := filepath.Rel(root, target)
+		if err == nil && filepath.IsLocal(rel) && rel != "." {
+			return root, rel, true
+		}
+	}
+	return "", "", false
+}
+func placeArtifact(src, root, rel string, mode os.FileMode) (int64, error) {
+	if !filepath.IsLocal(rel) || rel == "." || filepath.Clean(rel) != rel {
+		return 0, errors.New("invalid path")
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil || canonical != root {
+		return 0, errors.New("distribution root must be an existing real directory")
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	// Refuse symlinked directories even inside root, so path deny rules remain meaningful.
+	dir := filepath.Dir(rel)
+	if dir != "." {
+		for _, part := range strings.Split(dir, string(filepath.Separator)) {
+			if err := r.Mkdir(part, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+				return 0, err
+			}
+			st, err := r.Lstat(part)
+			if err != nil || !st.IsDir() {
+				return 0, errors.New("invalid distribution directory")
+			}
+			child, err := r.OpenRoot(part)
+			if err != nil {
+				return 0, err
+			}
+			defer child.Close()
+			r = child
+		}
+	}
+	name := filepath.Base(rel)
+	if st, err := r.Lstat(name); err == nil && !st.Mode().IsRegular() {
+		return 0, errors.New("destination is not a regular file")
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return 0, err
+	}
+	temp := ".distribution-" + hex.EncodeToString(salt[:])
+	out, err := r.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = r.Remove(temp) }()
+	n, err := io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(mode)
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return 0, err
+	}
+	return n, r.Rename(temp, name)
 }

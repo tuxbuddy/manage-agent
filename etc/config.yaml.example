@@ -197,6 +197,10 @@ control_plane:
   upgrade_require_signature: false   # true = 未配置公钥时也拒绝无签名任务（fail closed）
   allow_restart: false
   allow_package_install: false
+  allow_patch_apply: false  # 仅原生 Linux Agent，须同时开启 enable_inventory
+  allow_reboot: false       # 单独授权，重启后校验 boot_id
+  allow_file_distribute: false
+  distribution_roots: []    # 仅允许已存在的专用目录，例如 ["/srv/delivery"]
   # run_artifact 工作目录保留（#117）：false = 执行后立即清理（缺省）；
   # true = 保留 <data_dir>/artifacts/task-* 交由 workdir cleaner 按 TTL 回收（排障用）。
   keep_artifact_workdir: false

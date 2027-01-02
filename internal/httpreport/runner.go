@@ -459,8 +459,9 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 		}
 		return edge.Snapshot{Status: st, PlanRuns: runs}
 	})
+	refreshInventory := make(chan struct{}, 1)
 	if cfg.EnableOps {
-		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol, reportOutbox)
+		go runOpsLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pol, reportOutbox, refreshInventory)
 		log.Info("ops task execution enabled", "poll_interval_sec", cfg.OpsPollIntervalSec)
 		// 诊断任务执行器（#66）：与 ops 同门控（同属高危远程执行面——挂载
 		// eBPF 探针不新增配置项，跟随 enable_ops 显式开启）。
@@ -491,7 +492,7 @@ func Run(quit <-chan struct{}, cfg config.ControlPlaneConfig, appCfg *config.Con
 			"interval_sec", cfg.ProcessTopKIntervalSec, "top_n", cfg.ProcessTopKTopN)
 	}
 	if cfg.EnableInventory {
-		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pluginServer)
+		go runInventoryLoop(runCtx, client, ids.id, cfg, dataDir, log, plugins, pluginServer, refreshInventory)
 		log.Info("inventory collection enabled", "interval_sec", cfg.InventoryIntervalSec)
 	}
 	// K8s 元数据上报（manage-service#40）：节点侧只读采集（CRI 容器 +

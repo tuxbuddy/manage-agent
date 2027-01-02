@@ -122,7 +122,7 @@ func collectPackages() ([]InventoryPackage, bool) {
 		}
 	}
 	if pathExists("/usr/bin/rpm") || pathExists("/bin/rpm") {
-		out, err := inventoryExecOutput("rpm", "-qa", "--qf", "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
+		out, err := inventoryExecOutput("rpm", "-qa", "--qf", "%{NAME}|%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}|%{RELEASE}|%{ARCH}\n")
 		if err != nil {
 			return nil, false
 		}
@@ -151,6 +151,7 @@ func parsePackageLines(raw, source string, hasRelease bool) []InventoryPackage {
 		}
 		item := InventoryPackage{Name: fields[0], Version: fields[1], Source: source}
 		if hasRelease && len(fields) >= 4 {
+			item.Version = strings.TrimPrefix(item.Version, "0:")
 			item.Release = fields[2]
 			item.Arch = fields[3]
 		} else if !hasRelease {
@@ -173,10 +174,15 @@ func collectSystemArgs() []InventorySystemArg {
 		return nil
 	}
 	args := strings.Fields(string(data))
-	out := make([]InventorySystemArg, 0, len(args))
+	out := make([]InventorySystemArg, 0, len(args)+1)
+	if id := bootID(); id != "" {
+		out = append(out, InventorySystemArg{Name: bootArg, Value: id})
+	}
 	for _, arg := range args {
 		name, value, _ := strings.Cut(arg, "=")
-		out = append(out, InventorySystemArg{Name: name, Value: value})
+		if name != bootArg {
+			out = append(out, InventorySystemArg{Name: name, Value: value})
+		}
 	}
 	return out
 }
